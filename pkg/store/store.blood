@@ -71,6 +71,7 @@ priv struct EntrySlot {
     expire_at_ms: i64
     version: u64
     lru_ms: i64
+    lfu_hits: u32
 }
 
 pub struct Database {
@@ -104,8 +105,13 @@ pub struct Store {
     pub keyspace_hits: u64
     pub keyspace_misses: u64
     pub expired_keys: u64
+    pub evicted_keys: u64
     pub total_commands_processed: u64
     pub start_wall_sec: i64
+}
+
+pub fn now_wall_ns() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns
 }
 
 pub fn now_wall_ms() -> i64 needs { std.sys.Clock } {
@@ -139,6 +145,7 @@ pub fn Store.new(num_dbs: u32) -> Store needs { std.sys.Clock } {
         keyspace_hits: 0u64
         keyspace_misses: 0u64
         expired_keys: 0u64
+        evicted_keys: 0u64
         total_commands_processed: 0u64
         start_wall_sec: sec
     }
@@ -175,6 +182,7 @@ priv fn insert_new_slot(
         expire_at_ms
         version: ver
         lru_ms: now_ms
+        lfu_hits: 5u32
     }
     let slot_idx: u64 = if s.dbs[db_idx].free_list.len() > 0u64 {
         let fi = s.dbs[db_idx].free_list.pop() ?? 0u64
@@ -383,6 +391,9 @@ pub fn Store.get_string(mut s: Store, db_idx: u64, key: Key, now_ms: i64) -> Get
     }
     s.keyspace_hits = s.keyspace_hits + 1u64
     s.dbs[db_idx].slots[idx].lru_ms = now_ms
+    if s.dbs[db_idx].slots[idx].lfu_hits < 255u32 {
+        s.dbs[db_idx].slots[idx].lfu_hits = s.dbs[db_idx].slots[idx].lfu_hits + 1u32
+    }
     match s.dbs[db_idx].slots[idx].val {
         .String { data } => .Hit { data: data.clone() }
         _ => .WrongType
@@ -474,6 +485,7 @@ pub fn Store.set_string(
             expire_at_ms: new_exp_ms
             version: ver
             lru_ms: now_ms
+            lfu_hits: 5u32
         }
         let slot_idx: u64 = if s.dbs[db_idx].free_list.len() > 0u64 {
             let fi = s.dbs[db_idx].free_list.pop() ?? 0u64
@@ -904,6 +916,7 @@ pub fn Store.rename(mut s: Store, db_idx: u64, src: Key, move dst: Key, nx: bool
         expire_at_ms: exp_ms
         version: ver
         lru_ms: now_ms
+        lfu_hits: 5u32
     }
     let slot_idx: u64 = if s.dbs[db_idx].free_list.len() > 0u64 {
         let fi = s.dbs[db_idx].free_list.pop() ?? 0u64
@@ -956,6 +969,7 @@ pub fn Store.copy_key(
         expire_at_ms: exp_ms
         version: ver
         lru_ms: now_ms
+        lfu_hits: 5u32
     }
     let slot_idx: u64 = if s.dbs[dst_db].free_list.len() > 0u64 {
         let fi = s.dbs[dst_db].free_list.pop() ?? 0u64

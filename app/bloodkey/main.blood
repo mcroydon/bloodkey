@@ -20,6 +20,13 @@ priv fn print_help() needs { std.sys.Stdio } {
     out_ln("  -p, --port <PORT>         Listen port (default: 6379)")
     out_ln("      --databases <N>       Number of logical databases (default: 16)")
     out_ln("      --requirepass <PASS>  Require password authentication")
+    out_ln("      --dir <DIR>           Persistence working directory (default: .)")
+    out_ln("      --dbfilename <FILE>   Snapshot filename (default: dump.rdb or dump.bkdb)")
+    out_ln("      --snapshot-format <F> Snapshot format: rdb (Valkey-compat) or bkdb (native fast)")
+    out_ln("      --no-valkey-compat    Enable native bloodkey mode (defaults to bkdb snapshots)")
+    out_ln("      --appendonly          Enable Append-Only File (AOF) persistence")
+    out_ln("      --maxmemory <SIZE>    Memory limit (e.g. 256mb, 1gb, 0=unlimited)")
+    out_ln("      --maxmemory-policy P  Eviction policy (noeviction, allkeys-lru, volatile-ttl, ...)")
     out_ln("      --tui                 Launch live pkg/tui dashboard against server")
     out_ln("      --host <HOST>         Target host for --tui (default: 127.0.0.1)")
     out_ln("  -V, --version             Print version and exit")
@@ -52,6 +59,13 @@ pub fn run(args: Vec<str>) -> u8 needs {
     let override_port: Option<u16> = .None
     let override_dbs: Option<u32> = .None
     let override_pass: Option<str> = .None
+    let override_dir: Option<str> = .None
+    let override_dbfile: Option<str> = .None
+    let override_snap_fmt: Option<str> = .None
+    let override_no_compat = false
+    let override_aof = false
+    let override_maxmem: Option<u64> = .None
+    let override_policy: Option<str> = .None
 
     let i: u64 = 0u64
     while i < args.len() {
@@ -122,6 +136,36 @@ pub fn run(args: Vec<str>) -> u8 needs {
             }
             override_pass = .Some(args[i + 1u64].clone())
             i = i + 2u64
+        } else if arg == "--dir" {
+            if i + 1u64 >= args.len() { std.sys.Stdio.eprintln("bloodkey: missing path after --dir"); return 2u8 }
+            override_dir = .Some(args[i + 1u64].clone())
+            i = i + 2u64
+        } else if arg == "--dbfilename" {
+            if i + 1u64 >= args.len() { std.sys.Stdio.eprintln("bloodkey: missing filename after --dbfilename"); return 2u8 }
+            override_dbfile = .Some(args[i + 1u64].clone())
+            i = i + 2u64
+        } else if arg == "--snapshot-format" {
+            if i + 1u64 >= args.len() { std.sys.Stdio.eprintln("bloodkey: missing format after --snapshot-format"); return 2u8 }
+            override_snap_fmt = .Some(args[i + 1u64].clone())
+            i = i + 2u64
+        } else if arg == "--no-valkey-compat" {
+            override_no_compat = true
+            i = i + 1u64
+        } else if arg == "--appendonly" {
+            override_aof = true
+            i = i + 1u64
+        } else if arg == "--maxmemory" {
+            if i + 1u64 >= args.len() { std.sys.Stdio.eprintln("bloodkey: missing size after --maxmemory"); return 2u8 }
+            let .Some(sz) = config.parse_byte_size(args[i + 1u64]) else {
+                std.sys.Stdio.eprintln("bloodkey: invalid --maxmemory '${args[i + 1u64]}'")
+                return 2u8
+            }
+            override_maxmem = .Some(sz)
+            i = i + 2u64
+        } else if arg == "--maxmemory-policy" {
+            if i + 1u64 >= args.len() { std.sys.Stdio.eprintln("bloodkey: missing policy after --maxmemory-policy"); return 2u8 }
+            override_policy = .Some(args[i + 1u64].clone())
+            i = i + 2u64
         } else {
             std.sys.Stdio.eprintln("bloodkey: unknown argument '${arg}' (try --help)")
             return 2u8
@@ -145,6 +189,24 @@ pub fn run(args: Vec<str>) -> u8 needs {
     if override_pass is .Some(pw) {
         if pw.len() == 0u64 { cfg.requirepass = .None } else { cfg.requirepass = .Some(pw) }
     }
+    if override_no_compat {
+        cfg.valkey_compat = false
+        if override_snap_fmt is .None && cfg.snapshot_format == "rdb" {
+            cfg.snapshot_format = "bkdb"
+            if cfg.dbfilename == "dump.rdb" { cfg.dbfilename = "dump.bkdb" }
+        }
+    }
+    if override_dir is .Some(d) { cfg.dir = d }
+    if override_snap_fmt is .Some(sf) {
+        cfg.snapshot_format = sf
+        if cfg.snapshot_format == "bkdb" && cfg.dbfilename == "dump.rdb" && (override_dbfile is .None) {
+            cfg.dbfilename = "dump.bkdb"
+        }
+    }
+    if override_dbfile is .Some(f) { cfg.dbfilename = f }
+    if override_aof { cfg.appendonly = true }
+    if override_maxmem is .Some(mm) { cfg.maxmemory = mm }
+    if override_policy is .Some(mp) { cfg.maxmemory_policy = mp }
     let valid = try { config.validate(cfg)?; true } catch {
         e => {
             std.sys.Stdio.eprintln("bloodkey: ${e.detail}")

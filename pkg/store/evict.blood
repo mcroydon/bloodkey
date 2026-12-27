@@ -1,0 +1,279 @@
+/// Snapshot export/import helpers and Valkey-compatible `maxmemory` eviction policies.
+namespace store
+
+/// Portable snapshot payload used by both Valkey RDB v11 and native BKDB encoders/decoders.
+pub enum SnapshotPayload {
+    String { data: std.bytes.Bytes }
+    List { items: Vec<std.bytes.Bytes> }
+    Set { members: Vec<std.bytes.Bytes> }
+    ZSet { items: Vec<(std.bytes.Bytes, f64)> }
+    Hash { entries: Vec<(std.bytes.Bytes, std.bytes.Bytes, Option<i64>)> }
+}
+
+pub struct SnapshotEntry {
+    pub key: std.bytes.Bytes
+    pub expire_at_ms: Option<i64>
+    pub payload: SnapshotPayload
+}
+
+@derive(Eq, Show, Copy)
+pub enum EvictionPolicy {
+    NoEviction
+    AllKeysLru
+    VolatileLru
+    AllKeysLfu
+    VolatileLfu
+    AllKeysRandom
+    VolatileRandom
+    VolatileTtl
+}
+
+pub fn parse_eviction_policy(s: str) -> Option<EvictionPolicy> {
+    if s == "noeviction" { .Some(.NoEviction) }
+    else if s == "allkeys-lru" { .Some(.AllKeysLru) }
+    else if s == "volatile-lru" { .Some(.VolatileLru) }
+    else if s == "allkeys-lfu" { .Some(.AllKeysLfu) }
+    else if s == "volatile-lfu" { .Some(.VolatileLfu) }
+    else if s == "allkeys-random" { .Some(.AllKeysRandom) }
+    else if s == "volatile-random" { .Some(.VolatileRandom) }
+    else if s == "volatile-ttl" { .Some(.VolatileTtl) }
+    else { .None }
+}
+
+priv fn slot_approx_bytes(slot: EntrySlot) -> u64 {
+    let total: u64 = 64u64 + slot.key.raw.len()
+    match slot.val {
+        .String { data } => total + data.len() + 16u64
+        .Hash { obj } => {
+            let htot = total + 64u64
+            for e in obj.fields.entries() {
+                htot = htot + e.0.raw.len() + e.1.len() + 32u64
+            }
+            htot
+        }
+        .List { obj } => {
+            let ltot = total + 64u64
+            for i in 0u64..obj.items.len() {
+                if obj.items.get(i) is .Some(v) {
+                    ltot = ltot + v.len() + 24u64
+                }
+            }
+            ltot
+        }
+        .Set { obj } => {
+            let stot = total + 64u64
+            for e in obj.members.entries() {
+                stot = stot + e.0.raw.len() + 24u64
+            }
+            stot
+        }
+        .ZSet { obj } => {
+            let ztot = total + 128u64
+            for e in obj.dict.entries() {
+                ztot = ztot + e.0.raw.len() + 64u64
+            }
+            ztot
+        }
+    }
+}
+
+/// Approximate total memory used across all live keys in all logical databases.
+pub fn Store.total_memory_bytes(mut s: Store, now_ms: i64) -> u64 {
+    let total: u64 = 0u64
+    for db_idx in 0u64..s.dbs.len() {
+        let n = s.dbs[db_idx].slots.len()
+        for i in 0u64..n {
+            if !s.dbs[db_idx].slots[i].alive { continue }
+            if s.dbs[db_idx].slots[i].has_expire && now_ms >= s.dbs[db_idx].slots[i].expire_at_ms {
+                remove_slot(mut s.dbs[db_idx], i)
+                s.expired_keys = s.expired_keys + 1u64
+                continue
+            }
+            total = total + slot_approx_bytes(s.dbs[db_idx].slots[i])
+        }
+    }
+    total
+}
+
+/// Enforce `maxmemory` using randomized candidate sampling (Valkey's eviction pool model).
+/// Returns `true` if memory is within budget (or eviction succeeded), `false` if OOM must be returned.
+pub fn Store.enforce_maxmemory(
+    mut s: Store,
+    maxmemory: u64,
+    policy: EvictionPolicy,
+    now_ms: i64,
+) -> bool {
+    if maxmemory == 0u64 { return true }
+    let used = s.total_memory_bytes(now_ms)
+    if used <= maxmemory { return true }
+    if policy == .NoEviction { return false }
+
+    let volatile_only = policy == .VolatileLru || policy == .VolatileLfu
+        || policy == .VolatileRandom || policy == .VolatileTtl
+
+    let rounds: u32 = 0u32
+    while used > maxmemory && rounds < 256u32 {
+        rounds = rounds + 1u32
+        let best_db: Option<u64> = .None
+        let best_idx: u64 = 0u64
+        let best_score: i64 = 9_223_372_036_854_775_807i64
+
+        for db_idx in 0u64..s.dbs.len() {
+            let n = s.dbs[db_idx].slots.len()
+            if s.dbs[db_idx].live_count == 0u64 || n == 0u64 { continue }
+            let start = next_rand(mut s) % n
+            let sampled: u64 = 0u64
+            for off in 0u64..n {
+                let idx = (start + off) % n
+                if !s.dbs[db_idx].slots[idx].alive { continue }
+                if volatile_only && !s.dbs[db_idx].slots[idx].has_expire { continue }
+                sampled = sampled + 1u64
+                let cand_score: i64 = match policy {
+                    .AllKeysLru => s.dbs[db_idx].slots[idx].lru_ms
+                    .VolatileLru => s.dbs[db_idx].slots[idx].lru_ms
+                    .AllKeysLfu => s.dbs[db_idx].slots[idx].lfu_hits.to_i64()
+                    .VolatileLfu => s.dbs[db_idx].slots[idx].lfu_hits.to_i64()
+                    .VolatileTtl => s.dbs[db_idx].slots[idx].expire_at_ms
+                    .AllKeysRandom => (next_rand(mut s) % 1_000_000u64).to_i64()
+                    .VolatileRandom => (next_rand(mut s) % 1_000_000u64).to_i64()
+                    .NoEviction => 9_223_372_036_854_775_807i64
+                }
+                if best_db is .None || cand_score < best_score {
+                    best_score = cand_score
+                    best_db = .Some(db_idx)
+                    best_idx = idx
+                }
+                if sampled >= 16u64 { break }
+            }
+        }
+        let .Some(ev_db) = best_db else {
+            // No evictable candidate found (e.g. volatile-* with no TTL keys)
+            return false
+        }
+        let freed = slot_approx_bytes(s.dbs[ev_db].slots[best_idx])
+        remove_slot(mut s.dbs[ev_db], best_idx)
+        s.evicted_keys = s.evicted_keys + 1u64
+        used = if freed >= used { 0u64 } else { used - freed }
+    }
+    used <= maxmemory
+}
+
+/// Export a single live key for `DUMP` or snapshot encoding.
+pub fn Store.export_key(mut s: Store, db_idx: u64, key: Key, now_ms: i64) -> Option<SnapshotEntry> {
+    let .Some(idx) = lookup_live(mut s, db_idx, key, now_ms) else {
+        return .None
+    }
+    let exp: Option<i64> = if s.dbs[db_idx].slots[idx].has_expire {
+        .Some(s.dbs[db_idx].slots[idx].expire_at_ms)
+    } else {
+        .None
+    }
+    let payload: SnapshotPayload = match s.dbs[db_idx].slots[idx].val {
+        .String { data } => .String { data: data.clone() }
+        .List { obj } => {
+            let items = Vec.with_capacity<std.bytes.Bytes>(obj.items.len())
+            for i in 0u64..obj.items.len() {
+                if obj.items.get(i) is .Some(v) { items.push(v.to_owned()) }
+            }
+            .List { items: move items }
+        }
+        .Set { obj } => {
+            let members = Vec.with_capacity<std.bytes.Bytes>(obj.members.len())
+            for e in obj.members.entries() { members.push(e.0.raw.clone()) }
+            .Set { members: move members }
+        }
+        .ZSet { obj } => {
+            let items = Vec.with_capacity<(std.bytes.Bytes, f64)>(obj.length)
+            let cur = obj.nodes[0].forward[0]
+            while cur != 0u64 {
+                items.push((obj.nodes[cur].member.raw.clone(), obj.nodes[cur].score))
+                cur = obj.nodes[cur].forward[0]
+            }
+            .ZSet { items: move items }
+        }
+        .Hash { obj } => {
+            let entries = Vec.with_capacity<(std.bytes.Bytes, std.bytes.Bytes, Option<i64>)>(obj.fields.len())
+            for e in obj.fields.entries() {
+                let fexp = obj.expires.get_cloned(e.0)
+                if fexp is .Some(at_ms) {
+                    if now_ms >= at_ms { continue }
+                }
+                entries.push((e.0.raw.clone(), e.1.clone(), fexp))
+            }
+            .Hash { entries: move entries }
+        }
+    }
+    .Some(SnapshotEntry {
+        key: s.dbs[db_idx].slots[idx].key.raw.clone()
+        expire_at_ms: exp
+        payload: move payload
+    })
+}
+
+/// Export all live entries in `db_idx` for snapshot/AOF rewrite.
+pub fn Store.export_db(mut s: Store, db_idx: u64, now_ms: i64) -> Vec<SnapshotEntry> {
+    let out: Vec<SnapshotEntry> = []
+    if db_idx >= s.dbs.len() { return out }
+    let n = s.dbs[db_idx].slots.len()
+    for i in 0u64..n {
+        if !s.dbs[db_idx].slots[i].alive { continue }
+        if s.dbs[db_idx].slots[i].has_expire && now_ms >= s.dbs[db_idx].slots[i].expire_at_ms {
+            remove_slot(mut s.dbs[db_idx], i)
+            s.expired_keys = s.expired_keys + 1u64
+            continue
+        }
+        let k = s.dbs[db_idx].slots[i].key.clone()
+        if s.export_key(db_idx, k, now_ms) is .Some(entry) {
+            out.push(move entry)
+        }
+    }
+    out
+}
+
+/// Import one `SnapshotEntry` into `db_idx`, skipping entries already expired at `now_ms`.
+pub fn Store.import_entry(mut s: Store, db_idx: u64, move entry: SnapshotEntry, now_ms: i64) {
+    if db_idx >= s.dbs.len() { return }
+    if entry.expire_at_ms is .Some(at_ms) {
+        if now_ms >= at_ms { return }
+    }
+    let key = Key { raw: entry.key.clone() }
+    let _ = s.del_key(db_idx, key, now_ms)
+    match move entry.payload {
+        .String { data } => {
+            let _ = s.set_string(db_idx, Key { raw: entry.key.clone() }, move data, SetOptions {}, now_ms)
+        }
+        .List { items } => {
+            if items.len() > 0u64 {
+                let _ = s.lpush_or_rpush(db_idx, Key { raw: entry.key.clone() }, items.view_of(), .Right, false, now_ms)
+            }
+        }
+        .Set { members } => {
+            if members.len() > 0u64 {
+                let _ = s.sadd(db_idx, Key { raw: entry.key.clone() }, members.view_of(), now_ms)
+            }
+        }
+        .ZSet { items } => {
+            if items.len() > 0u64 {
+                let pairs = Vec.with_capacity<(f64, std.bytes.Bytes)>(items.len())
+                for p in items { pairs.push((p.1, p.0.clone())) }
+                let _ = s.zadd(db_idx, Key { raw: entry.key.clone() }, pairs.view_of(), ZAddOptions {}, now_ms)
+            }
+        }
+        .Hash { entries } => {
+            if entries.len() > 0u64 {
+                let kvs = Vec.with_capacity<(std.bytes.Bytes, std.bytes.Bytes)>(entries.len())
+                for e in entries { kvs.push((e.0.clone(), e.1.clone())) }
+                let _ = s.hset(db_idx, Key { raw: entry.key.clone() }, kvs.view_of(), now_ms)
+                for e in entries {
+                    if e.2 is .Some(fexp) {
+                        let one: [std.bytes.Bytes; 1] = [e.0.clone()]
+                        let _ = s.hexpire_fields(db_idx, Key { raw: entry.key.clone() }, one, fexp, .None, now_ms)
+                    }
+                }
+            }
+        }
+    }
+    if entry.expire_at_ms is .Some(at_ms) {
+        let _ = s.set_expire_at_ms(db_idx, Key { raw: entry.key.clone() }, at_ms, .None, now_ms)
+    }
+}

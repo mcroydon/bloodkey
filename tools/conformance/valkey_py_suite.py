@@ -238,6 +238,33 @@ def run_suite_for_protocol(port: int, protocol: int) -> list[tuple[str, bool, st
             captured = ms.recv(1024)
             assert b'"mon:key"' in captured and b'"monval"' in captured
 
+    def test_dump_restore_and_eviction() -> None:
+        client.set("dr:src", "binary-val")
+        blob = client.dump("dr:src")
+        assert blob is not None and len(blob) >= 11
+        client.restore("dr:dst", 5000, blob, replace=True)
+        assert client.get("dr:dst") == "binary-val"
+        assert 0 < client.pttl("dr:dst") <= 5000
+        # Eviction: noeviction raises OutOfMemoryError, allkeys-lru evicts cleanly
+        try:
+            client.config_set("maxmemory", "1024")
+            client.config_set("maxmemory-policy", "noeviction")
+            oom_hit = False
+            try:
+                for i in range(40):
+                    client.set(f"oom:{i}", "A" * 200)
+            except (valkey.OutOfMemoryError, valkey.ResponseError) as e:
+                if isinstance(e, valkey.OutOfMemoryError) or "OOM" in str(e) or "maxmemory" in str(e):
+                    oom_hit = True
+            assert oom_hit
+            client.config_set("maxmemory-policy", "allkeys-lru")
+            client.set("evict:ok", "B" * 200)
+            info = client.info("stats")
+            assert int(info["evicted_keys"]) > 0
+        finally:
+            client.config_set("maxmemory", "0")
+            client.config_set("maxmemory-policy", "noeviction")
+
     check("Strings + LCS", test_strings)
     check("Hashes + Valkey 8/9 HEXPIRE", test_hashes_and_hexpire)
     check("Lists", test_lists)
@@ -249,8 +276,116 @@ def run_suite_for_protocol(port: int, protocol: int) -> list[tuple[str, bool, st
     check("Pub/Sub (SUBSCRIBE/PSUBSCRIBE/PUBLISH)", test_pubsub)
     check("Blocking Ops (BLPOP/BZPOPMIN)", test_blocking_ops)
     check("SLOWLOG & MONITOR", test_slowlog_and_monitor)
+    check("DUMP/RESTORE & maxmemory eviction", test_dump_restore_and_eviction)
     client.close()
     return results
+
+
+def test_persistence_modes(binary: str) -> list[tuple[str, bool, str]]:
+    out: list[tuple[str, bool, str]] = []
+    # 1. Valkey-compatible RDB v11 restart round-trip
+    for mode_name, extra_flags, expected_file, expected_magic in [
+        ("Persistence: Valkey RDB v11 (valkey_compat=true)", ["--snapshot-format", "rdb"], "dump.rdb", b"REDIS0011"),
+        ("Persistence: Native BKDB0001 (--no-valkey-compat)", ["--no-valkey-compat"], "dump.bkdb", b"BKDB0001"),
+    ]:
+        port = 16586
+        tmpdir = tempfile.mkdtemp(prefix="bk_persist_")
+        try:
+            p1 = subprocess.Popen([binary, "--port", str(port), "--dir", tmpdir] + extra_flags, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                wait_port(port)
+                c1 = valkey.Valkey(host="127.0.0.1", port=port, protocol=2, decode_responses=True)
+                c1.set("p:str", "survived", px=60000)
+                c1.rpush("p:list", "x", "y")
+                c1.sadd("p:set", "m1", "m2")
+                c1.hset("p:hash", mapping={"f1": "v1", "f2": "v2"})
+                c1.execute_command("HPEXPIRE", "p:hash", 60000, "FIELDS", 1, "f1")
+                c1.zadd("p:zset", {"alice": 42.5, "bob": 99.0})
+                assert c1.save() is True
+                assert c1.lastsave() is not None
+                c1.close()
+            finally:
+                p1.terminate()
+                p1.wait(timeout=2.0)
+
+            snap_path = os.path.join(tmpdir, expected_file)
+            with open(snap_path, "rb") as sf:
+                hdr = sf.read(len(expected_magic))
+            assert hdr == expected_magic, f"expected {expected_magic!r}, got {hdr!r}"
+
+            p2 = subprocess.Popen([binary, "--port", str(port), "--dir", tmpdir] + extra_flags, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                wait_port(port)
+                c2 = valkey.Valkey(host="127.0.0.1", port=port, protocol=2, decode_responses=True)
+                assert c2.get("p:str") == "survived"
+                assert c2.pttl("p:str") > 1000
+                assert c2.lrange("p:list", 0, -1) == ["x", "y"]
+                assert set(c2.smembers("p:set")) == {"m1", "m2"}
+                assert c2.hgetall("p:hash") == {"f1": "v1", "f2": "v2"}
+                assert c2.zscore("p:zset", "alice") == 42.5
+                if expected_magic == b"BKDB0001":
+                    fttl = c2.execute_command("HPTTL", "p:hash", "FIELDS", 1, "f1")[0]
+                    assert fttl > 1000, f"expected BKDB per-field TTL preserved, got {fttl}"
+                c2.close()
+            finally:
+                p2.terminate()
+                p2.wait(timeout=2.0)
+            out.append((mode_name, True, ""))
+        except Exception as exc:
+            out.append((mode_name, False, repr(exc)))
+        finally:
+            for fn in os.listdir(tmpdir):
+                try:
+                    os.unlink(os.path.join(tmpdir, fn))
+                except OSError:
+                    pass
+            try:
+                os.rmdir(tmpdir)
+            except OSError:
+                pass
+
+    # 2. AOF append + BGREWRITEAOF + restart replay
+    port = 16587
+    tmpdir = tempfile.mkdtemp(prefix="bk_aof_")
+    try:
+        p1 = subprocess.Popen([binary, "--port", str(port), "--dir", tmpdir, "--appendonly"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            wait_port(port)
+            c1 = valkey.Valkey(host="127.0.0.1", port=port, protocol=2, decode_responses=True)
+            c1.config_set("appendfsync", "always")
+            c1.set("aof:k", "v1")
+            c1.set("aof:k", "v2")
+            c1.rpush("aof:l", "1", "2", "3")
+            c1.bgrewriteaof()
+            c1.close()
+        finally:
+            p1.terminate()
+            p1.wait(timeout=2.0)
+
+        p2 = subprocess.Popen([binary, "--port", str(port), "--dir", tmpdir, "--appendonly"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            wait_port(port)
+            c2 = valkey.Valkey(host="127.0.0.1", port=port, protocol=2, decode_responses=True)
+            assert c2.get("aof:k") == "v2"
+            assert c2.lrange("aof:l", 0, -1) == ["1", "2", "3"]
+            c2.close()
+        finally:
+            p2.terminate()
+            p2.wait(timeout=2.0)
+        out.append(("Persistence: AOF + BGREWRITEAOF restart replay", True, ""))
+    except Exception as exc:
+        out.append(("Persistence: AOF + BGREWRITEAOF restart replay", False, repr(exc)))
+    finally:
+        for fn in os.listdir(tmpdir):
+            try:
+                os.unlink(os.path.join(tmpdir, fn))
+            except OSError:
+                pass
+        try:
+            os.rmdir(tmpdir)
+        except OSError:
+            pass
+    return out
 
 
 def test_sighup_reload(binary: str) -> tuple[str, bool, str]:
@@ -305,6 +440,7 @@ def main() -> int:
         except subprocess.TimeoutExpired:
             proc.kill()
     all_results.append(test_sighup_reload(binary))
+    all_results.extend(test_persistence_modes(binary))
 
     passed = 0
     failed = 0

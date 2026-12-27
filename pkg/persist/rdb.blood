@@ -1,0 +1,355 @@
+/// Valkey-compatible RDB v11 binary encoder/decoder and `DUMP`/`RESTORE` serializer.
+namespace persist
+
+priv const RDB_OP_AUX: u8 = 250u8        // 0xFA
+priv const RDB_OP_RESIZEDB: u8 = 251u8   // 0xFB
+priv const RDB_OP_EXPIRE_MS: u8 = 252u8  // 0xFC
+priv const RDB_OP_EXPIRE_SEC: u8 = 253u8 // 0xFD
+priv const RDB_OP_SELECTDB: u8 = 254u8   // 0xFE
+priv const RDB_OP_EOF: u8 = 255u8        // 0xFF
+
+priv const RDB_TYPE_STRING: u8 = 0u8
+priv const RDB_TYPE_LIST: u8 = 1u8
+priv const RDB_TYPE_SET: u8 = 2u8
+priv const RDB_TYPE_HASH: u8 = 4u8
+priv const RDB_TYPE_ZSET_2: u8 = 5u8
+
+priv const RDB_VERSION_U16: u16 = 11u16
+
+priv fn rdb_write_len(mut out: std.bytes.Bytes, len: u64) {
+    if len < 64u64 {
+        out.push_byte(len.to_u8())
+    } else if len < 16_384u64 {
+        out.push_byte((64u64 | (len >> 8u64)).to_u8())
+        out.push_byte((len & 255u64).to_u8())
+    } else if len <= 4_294_967_295u64 {
+        out.push_byte(128u8)
+        push_u32_be(mut out, len.to_u32())
+    } else {
+        out.push_byte(129u8)
+        push_u64_be(mut out, len)
+    }
+}
+
+priv fn rdb_write_str(mut out: std.bytes.Bytes, data: [u8]) {
+    rdb_write_len(mut out, data.len())
+    out.push_bytes(data)
+}
+
+priv fn rdb_write_str_lit(mut out: std.bytes.Bytes, s: str) {
+    rdb_write_len(mut out, s.len())
+    out.push_str(s)
+}
+
+priv fn rdb_read_len(buf: [u8], mut pos: u64) -> Option<(bool, u64)> {
+    // Returns (is_special_encoding, value)
+    if pos >= buf.len() { return .None }
+    let first = buf[pos]
+    pos = pos + 1u64
+    let tag = (first >> 6u8) & 3u8
+    if tag == 0u8 {
+        .Some((false, (first & 63u8).to_u64()))
+    } else if tag == 1u8 {
+        if pos >= buf.len() { return .None }
+        let next = buf[pos]
+        pos = pos + 1u64
+        .Some((false, (((first & 63u8).to_u64()) << 8u64) | next.to_u64()))
+    } else if tag == 2u8 {
+        if first == 128u8 {
+            let .Some(v) = read_u32_be(buf, pos) else { return .None }
+            pos = pos + 4u64
+            .Some((false, v.to_u64()))
+        } else if first == 129u8 {
+            let .Some(v) = read_u64_be(buf, pos) else { return .None }
+            pos = pos + 8u64
+            .Some((false, v))
+        } else {
+            .None
+        }
+    } else {
+        .Some((true, (first & 63u8).to_u64()))
+    }
+}
+
+priv fn rdb_read_string(buf: [u8], mut pos: u64) -> Option<std.bytes.Bytes> {
+    let .Some((is_enc, val)) = rdb_read_len(buf, mut pos) else { return .None }
+    if !is_enc {
+        if pos + val > buf.len() { return .None }
+        let out = std.bytes.Bytes.with_capacity(val)
+        out.push_bytes(buf[pos..(pos + val)])
+        pos = pos + val
+        .Some(move out)
+    } else if val == 0u64 {
+        // Signed 8-bit integer
+        if pos >= buf.len() { return .None }
+        let raw = buf[pos]
+        pos = pos + 1u64
+        let iv: i64 = if raw >= 128u8 { raw.to_i64() - 256i64 } else { raw.to_i64() }
+        let out = std.bytes.Bytes.new()
+        out.push_i64(iv)
+        .Some(move out)
+    } else if val == 1u64 {
+        // Signed 16-bit LE integer
+        let .Some(raw) = read_u16_le(buf, pos) else { return .None }
+        pos = pos + 2u64
+        let iv: i64 = if raw >= 32768u16 { raw.to_i64() - 65536i64 } else { raw.to_i64() }
+        let out = std.bytes.Bytes.new()
+        out.push_i64(iv)
+        .Some(move out)
+    } else if val == 2u64 {
+        // Signed 32-bit LE integer
+        let .Some(raw) = read_u32_le(buf, pos) else { return .None }
+        pos = pos + 4u64
+        let iv: i64 = if raw >= 2_147_483_648u32 { raw.to_i64() - 4_294_967_296i64 } else { raw.to_i64() }
+        let out = std.bytes.Bytes.new()
+        out.push_i64(iv)
+        .Some(move out)
+    } else {
+        .None
+    }
+}
+
+priv fn rdb_encode_payload(mut out: std.bytes.Bytes, payload: store.SnapshotPayload) {
+    match payload {
+        .String { data } => {
+            out.push_byte(RDB_TYPE_STRING)
+            rdb_write_str(mut out, data.view_of())
+        }
+        .List { items } => {
+            out.push_byte(RDB_TYPE_LIST)
+            rdb_write_len(mut out, items.len())
+            for it in items { rdb_write_str(mut out, it.view_of()) }
+        }
+        .Set { members } => {
+            out.push_byte(RDB_TYPE_SET)
+            rdb_write_len(mut out, members.len())
+            for m in members { rdb_write_str(mut out, m.view_of()) }
+        }
+        .Hash { entries } => {
+            out.push_byte(RDB_TYPE_HASH)
+            rdb_write_len(mut out, entries.len())
+            for e in entries {
+                rdb_write_str(mut out, e.0.view_of())
+                rdb_write_str(mut out, e.1.view_of())
+            }
+        }
+        .ZSet { items } => {
+            out.push_byte(RDB_TYPE_ZSET_2)
+            rdb_write_len(mut out, items.len())
+            for p in items {
+                rdb_write_str(mut out, p.0.view_of())
+                push_u64_le(mut out, p.1.to_bits())
+            }
+        }
+    }
+}
+
+priv fn rdb_decode_payload(buf: [u8], mut pos: u64, type_byte: u8) -> Option<store.SnapshotPayload> {
+    if type_byte == RDB_TYPE_STRING {
+        let .Some(data) = rdb_read_string(buf, mut pos) else { return .None }
+        .Some(.String { data: move data })
+    } else if type_byte == RDB_TYPE_LIST {
+        let .Some((is_enc, cnt)) = rdb_read_len(buf, mut pos) else { return .None }
+        if is_enc { return .None }
+        let items = Vec.with_capacity<std.bytes.Bytes>(cnt)
+        for _ in 0u64..cnt {
+            let .Some(it) = rdb_read_string(buf, mut pos) else { return .None }
+            items.push(move it)
+        }
+        .Some(.List { items: move items })
+    } else if type_byte == RDB_TYPE_SET {
+        let .Some((is_enc, cnt)) = rdb_read_len(buf, mut pos) else { return .None }
+        if is_enc { return .None }
+        let members = Vec.with_capacity<std.bytes.Bytes>(cnt)
+        for _ in 0u64..cnt {
+            let .Some(m) = rdb_read_string(buf, mut pos) else { return .None }
+            members.push(move m)
+        }
+        .Some(.Set { members: move members })
+    } else if type_byte == RDB_TYPE_HASH {
+        let .Some((is_enc, cnt)) = rdb_read_len(buf, mut pos) else { return .None }
+        if is_enc { return .None }
+        let entries = Vec.with_capacity<(std.bytes.Bytes, std.bytes.Bytes, Option<i64>)>(cnt)
+        for _ in 0u64..cnt {
+            let .Some(f) = rdb_read_string(buf, mut pos) else { return .None }
+            let .Some(v) = rdb_read_string(buf, mut pos) else { return .None }
+            entries.push((move f, move v, .None))
+        }
+        .Some(.Hash { entries: move entries })
+    } else if type_byte == RDB_TYPE_ZSET_2 {
+        let .Some((is_enc, cnt)) = rdb_read_len(buf, mut pos) else { return .None }
+        if is_enc { return .None }
+        let items = Vec.with_capacity<(std.bytes.Bytes, f64)>(cnt)
+        for _ in 0u64..cnt {
+            let .Some(m) = rdb_read_string(buf, mut pos) else { return .None }
+            let .Some(bits) = read_u64_le(buf, pos) else { return .None }
+            pos = pos + 8u64
+            items.push((move m, f64.from_bits(bits)))
+        }
+        .Some(.ZSet { items: move items })
+    } else {
+        .None
+    }
+}
+
+/// Encode the entire `Store` as a Valkey-compatible RDB v11 binary snapshot with CRC64.
+pub fn encode_rdb(mut st: store.Store, now_ms: i64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    out.push_str("REDIS0011")
+    // AUX metadata
+    out.push_byte(RDB_OP_AUX)
+    rdb_write_str_lit(mut out, "redis-ver")
+    rdb_write_str_lit(mut out, "8.1.0")
+    out.push_byte(RDB_OP_AUX)
+    rdb_write_str_lit(mut out, "bloodkey-ver")
+    rdb_write_str_lit(mut out, dispatch.SERVER_VERSION)
+    out.push_byte(RDB_OP_AUX)
+    rdb_write_str_lit(mut out, "redis-bits")
+    rdb_write_str_lit(mut out, "64")
+
+    for db_idx in 0u64..st.dbs.len() {
+        let entries = st.export_db(db_idx, now_ms)
+        if entries.len() == 0u64 { continue }
+        let exp_cnt: u64 = 0u64
+        for e in entries {
+            if e.expire_at_ms is .Some(_) { exp_cnt = exp_cnt + 1u64 }
+        }
+        out.push_byte(RDB_OP_SELECTDB)
+        rdb_write_len(mut out, db_idx)
+        out.push_byte(RDB_OP_RESIZEDB)
+        rdb_write_len(mut out, entries.len())
+        rdb_write_len(mut out, exp_cnt)
+        for e in entries {
+            if e.expire_at_ms is .Some(at_ms) {
+                out.push_byte(RDB_OP_EXPIRE_MS)
+                push_u64_le(mut out, at_ms.to_u64())
+            }
+            // Write type byte, then key, then payload body (RDB layout: [EXPIRE] [TYPE] [KEY] [VAL])
+            match e.payload {
+                .String { data } => {
+                    out.push_byte(RDB_TYPE_STRING)
+                    rdb_write_str(mut out, e.key.view_of())
+                    rdb_write_str(mut out, data.view_of())
+                }
+                .List { items } => {
+                    out.push_byte(RDB_TYPE_LIST)
+                    rdb_write_str(mut out, e.key.view_of())
+                    rdb_write_len(mut out, items.len())
+                    for it in items { rdb_write_str(mut out, it.view_of()) }
+                }
+                .Set { members } => {
+                    out.push_byte(RDB_TYPE_SET)
+                    rdb_write_str(mut out, e.key.view_of())
+                    rdb_write_len(mut out, members.len())
+                    for m in members { rdb_write_str(mut out, m.view_of()) }
+                }
+                .Hash { entries: hentries } => {
+                    out.push_byte(RDB_TYPE_HASH)
+                    rdb_write_str(mut out, e.key.view_of())
+                    rdb_write_len(mut out, hentries.len())
+                    for he in hentries {
+                        rdb_write_str(mut out, he.0.view_of())
+                        rdb_write_str(mut out, he.1.view_of())
+                    }
+                }
+                .ZSet { items } => {
+                    out.push_byte(RDB_TYPE_ZSET_2)
+                    rdb_write_str(mut out, e.key.view_of())
+                    rdb_write_len(mut out, items.len())
+                    for p in items {
+                        rdb_write_str(mut out, p.0.view_of())
+                        push_u64_le(mut out, p.1.to_bits())
+                    }
+                }
+            }
+        }
+    }
+
+    out.push_byte(RDB_OP_EOF)
+    let sum = crc64(out.view_of())
+    push_u64_le(mut out, sum)
+    out
+}
+
+/// Decode a Valkey RDB binary snapshot into `st`, verifying its CRC64 checksum.
+pub fn decode_rdb(mut st: store.Store, data: [u8], now_ms: i64) -> Result<(), str> {
+    if data.len() < 18u64 { return .Err("RDB file too short") }
+    if data[0] != 82u8 || data[1] != 69u8 || data[2] != 68u8 || data[3] != 73u8 || data[4] != 83u8 {
+        return .Err("invalid RDB magic header")
+    }
+    let body_len = data.len() - 8u64
+    let expected_crc = read_u64_le(data, body_len) ?? 0u64
+    if expected_crc != 0u64 {
+        let actual = crc64(data[0u64..body_len])
+        if actual != expected_crc {
+            return .Err("RDB CRC64 checksum mismatch")
+        }
+    }
+
+    let pos: u64 = 9u64
+    let cur_db: u64 = 0u64
+    let pending_exp: Option<i64> = .None
+
+    while pos < body_len {
+        let op = data[pos]
+        pos = pos + 1u64
+        if op == RDB_OP_EOF {
+            break
+        } else if op == RDB_OP_AUX {
+            let .Some(_) = rdb_read_string(data, mut pos) else { return .Err("corrupt RDB AUX key") }
+            let .Some(_) = rdb_read_string(data, mut pos) else { return .Err("corrupt RDB AUX val") }
+        } else if op == RDB_OP_SELECTDB {
+            let .Some((_, db_id)) = rdb_read_len(data, mut pos) else { return .Err("corrupt RDB SELECTDB") }
+            cur_db = db_id
+        } else if op == RDB_OP_RESIZEDB {
+            let .Some(_) = rdb_read_len(data, mut pos) else { return .Err("corrupt RDB RESIZEDB") }
+            let .Some(_) = rdb_read_len(data, mut pos) else { return .Err("corrupt RDB RESIZEDB expires") }
+        } else if op == RDB_OP_EXPIRE_MS {
+            let .Some(ms) = read_u64_le(data, pos) else { return .Err("corrupt RDB EXPIRE_MS") }
+            pos = pos + 8u64
+            pending_exp = .Some(ms.to_i64())
+        } else if op == RDB_OP_EXPIRE_SEC {
+            let .Some(sec) = read_u32_le(data, pos) else { return .Err("corrupt RDB EXPIRE_SEC") }
+            pos = pos + 4u64
+            pending_exp = .Some(sec.to_i64() * 1000i64)
+        } else {
+            let .Some(key_b) = rdb_read_string(data, mut pos) else { return .Err("corrupt RDB key") }
+            let .Some(payload) = rdb_decode_payload(data, mut pos, op) else { return .Err("unsupported or corrupt RDB value type") }
+            st.import_entry(cur_db, store.SnapshotEntry {
+                key: move key_b
+                expire_at_ms: pending_exp
+                payload: move payload
+            }, now_ms)
+            pending_exp = .None
+        }
+    }
+    .Ok(())
+}
+
+/// Serialize one key in Valkey's `DUMP` wire format: `[type][payload][rdb_ver_u16_le][crc64_le]`.
+pub fn dump_encode(entry: store.SnapshotEntry) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    rdb_encode_payload(mut out, entry.payload)
+    push_u16_le(mut out, RDB_VERSION_U16)
+    let sum = crc64(out.view_of())
+    push_u64_le(mut out, sum)
+    out
+}
+
+/// Deserialize a Valkey `DUMP` blob for `RESTORE`, verifying its CRC64 checksum.
+pub fn dump_decode(raw: [u8]) -> Result<store.SnapshotPayload, str> {
+    if raw.len() < 11u64 { return .Err("ERR DUMP payload version or checksum are wrong") }
+    let body_len = raw.len() - 8u64
+    let expected_crc = read_u64_le(raw, body_len) ?? 0u64
+    let actual = crc64(raw[0u64..body_len])
+    if actual != expected_crc {
+        return .Err("ERR DUMP payload version or checksum are wrong")
+    }
+    let payload_end = body_len - 2u64
+    let type_byte = raw[0]
+    let pos: u64 = 1u64
+    let .Some(payload) = rdb_decode_payload(raw[0u64..payload_end], mut pos, type_byte) else {
+        return .Err("ERR DUMP payload version or checksum are wrong")
+    }
+    .Ok(move payload)
+}

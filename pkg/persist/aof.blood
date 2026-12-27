@@ -1,0 +1,138 @@
+/// Append-Only File (AOF) RESP2 command log writer, startup replayer, and atomic `BGREWRITEAOF`.
+namespace persist
+
+/// Encode current `Store` contents into a compact RESP2 AOF command log (used by `BGREWRITEAOF`).
+pub fn encode_aof_rewrite(mut st: store.Store, now_ms: i64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    for db_idx in 0u64..st.dbs.len() {
+        let entries = st.export_db(db_idx, now_ms)
+        if entries.len() == 0u64 { continue }
+        resp.encode_command_args(mut out, ["SELECT", "${db_idx}"])
+        for e in entries {
+            match e.payload {
+                .String { data } => {
+                    resp.encode_array_header(mut out, 3u64)
+                    resp.encode_bulk_str(mut out, "SET")
+                    resp.encode_bulk_slice(mut out, e.key.view_of())
+                    resp.encode_bulk_slice(mut out, data.view_of())
+                }
+                .List { items } => {
+                    if items.len() > 0u64 {
+                        resp.encode_array_header(mut out, 2u64 + items.len())
+                        resp.encode_bulk_str(mut out, "RPUSH")
+                        resp.encode_bulk_slice(mut out, e.key.view_of())
+                        for it in items { resp.encode_bulk_slice(mut out, it.view_of()) }
+                    }
+                }
+                .Set { members } => {
+                    if members.len() > 0u64 {
+                        resp.encode_array_header(mut out, 2u64 + members.len())
+                        resp.encode_bulk_str(mut out, "SADD")
+                        resp.encode_bulk_slice(mut out, e.key.view_of())
+                        for m in members { resp.encode_bulk_slice(mut out, m.view_of()) }
+                    }
+                }
+                .ZSet { items } => {
+                    if items.len() > 0u64 {
+                        resp.encode_array_header(mut out, 2u64 + items.len() * 2u64)
+                        resp.encode_bulk_str(mut out, "ZADD")
+                        resp.encode_bulk_slice(mut out, e.key.view_of())
+                        for p in items {
+                            resp.encode_bulk_str(mut out, resp.format_f64_resp(p.1))
+                            resp.encode_bulk_slice(mut out, p.0.view_of())
+                        }
+                    }
+                }
+                .Hash { entries: hentries } => {
+                    if hentries.len() > 0u64 {
+                        resp.encode_array_header(mut out, 2u64 + hentries.len() * 2u64)
+                        resp.encode_bulk_str(mut out, "HSET")
+                        resp.encode_bulk_slice(mut out, e.key.view_of())
+                        for he in hentries {
+                            resp.encode_bulk_slice(mut out, he.0.view_of())
+                            resp.encode_bulk_slice(mut out, he.1.view_of())
+                        }
+                        for he in hentries {
+                            if he.2 is .Some(fexp) {
+                                resp.encode_array_header(mut out, 6u64)
+                                resp.encode_bulk_str(mut out, "HPEXPIREAT")
+                                resp.encode_bulk_slice(mut out, e.key.view_of())
+                                resp.encode_bulk_str(mut out, "${fexp}")
+                                resp.encode_bulk_str(mut out, "FIELDS")
+                                resp.encode_bulk_str(mut out, "1")
+                                resp.encode_bulk_slice(mut out, he.0.view_of())
+                            }
+                        }
+                    }
+                }
+            }
+            if e.expire_at_ms is .Some(at_ms) {
+                resp.encode_array_header(mut out, 3u64)
+                resp.encode_bulk_str(mut out, "PEXPIREAT")
+                resp.encode_bulk_slice(mut out, e.key.view_of())
+                resp.encode_bulk_str(mut out, "${at_ms}")
+            }
+        }
+    }
+    out
+}
+
+/// Replay a RESP2 AOF byte buffer into `st`. Safely stops at a truncated trailing command.
+pub fn replay_aof_bytes(mut st: store.Store, raw: [u8]) -> u64 needs { std.sys.Clock } {
+    let sess = dispatch.Session.new(0u64, false)
+    let opts = dispatch.RuntimeOptions.default()
+    let limits = resp.Limits.default()
+    let scratch = std.bytes.Bytes.new()
+    let pos: u64 = 0u64
+    let count: u64 = 0u64
+    while pos < raw.len() {
+        match resp.parse_command(raw[pos..raw.len()], limits) {
+            .Incomplete => break
+            .Error { .. } => break
+            .Empty { consumed } => {
+                if consumed == 0u64 { break }
+                pos = pos + consumed
+            }
+            .Command { args, consumed } => {
+                pos = pos + consumed
+                scratch.clear()
+                dispatch.execute(mut st, mut sess, mut opts, args.view_of(), mut scratch)
+                count = count + 1u64
+            }
+        }
+    }
+    count
+}
+
+/// Returns `true` if `cmd_upper` mutates the store and should be appended to the AOF log.
+pub fn is_aof_write_command(cmd_upper: str) -> bool {
+    cmd_upper == "SET" || cmd_upper == "SETNX" || cmd_upper == "SETEX" || cmd_upper == "PSETEX"
+        || cmd_upper == "MSET" || cmd_upper == "MSETNX" || cmd_upper == "GETSET" || cmd_upper == "GETDEL"
+        || cmd_upper == "GETEX" || cmd_upper == "APPEND" || cmd_upper == "SETRANGE"
+        || cmd_upper == "INCR" || cmd_upper == "DECR" || cmd_upper == "INCRBY"
+        || cmd_upper == "DECRBY" || cmd_upper == "INCRBYFLOAT"
+        || cmd_upper == "DEL" || cmd_upper == "UNLINK" || cmd_upper == "RENAME"
+        || cmd_upper == "RENAMENX" || cmd_upper == "COPY" || cmd_upper == "EXPIRE"
+        || cmd_upper == "PEXPIRE" || cmd_upper == "EXPIREAT" || cmd_upper == "PEXPIREAT"
+        || cmd_upper == "PERSIST" || cmd_upper == "FLUSHDB" || cmd_upper == "FLUSHALL"
+        || cmd_upper == "SWAPDB" || cmd_upper == "RESTORE"
+        || cmd_upper == "HSET" || cmd_upper == "HMSET" || cmd_upper == "HSETNX"
+        || cmd_upper == "HDEL" || cmd_upper == "HINCRBY" || cmd_upper == "HINCRBYFLOAT"
+        || cmd_upper == "HEXPIRE" || cmd_upper == "HPEXPIRE" || cmd_upper == "HEXPIREAT"
+        || cmd_upper == "HPEXPIREAT" || cmd_upper == "HPERSIST"
+        || cmd_upper == "LPUSH" || cmd_upper == "RPUSH" || cmd_upper == "LPUSHX"
+        || cmd_upper == "RPUSHX" || cmd_upper == "LPOP" || cmd_upper == "RPOP"
+        || cmd_upper == "LSET" || cmd_upper == "LTRIM" || cmd_upper == "LREM"
+        || cmd_upper == "LINSERT" || cmd_upper == "LMOVE" || cmd_upper == "RPOPLPUSH"
+        || cmd_upper == "LMPOP"
+        || cmd_upper == "SADD" || cmd_upper == "SREM" || cmd_upper == "SPOP"
+        || cmd_upper == "SMOVE" || cmd_upper == "SINTERSTORE" || cmd_upper == "SUNIONSTORE"
+        || cmd_upper == "SDIFFSTORE"
+        || cmd_upper == "ZADD" || cmd_upper == "ZREM" || cmd_upper == "ZINCRBY"
+        || cmd_upper == "ZPOPMIN" || cmd_upper == "ZPOPMAX" || cmd_upper == "ZMPOP"
+        || cmd_upper == "ZRANGESTORE" || cmd_upper == "ZREMRANGEBYRANK"
+        || cmd_upper == "ZREMRANGEBYSCORE" || cmd_upper == "ZREMRANGEBYLEX"
+        || cmd_upper == "ZUNIONSTORE" || cmd_upper == "ZINTERSTORE" || cmd_upper == "ZDIFFSTORE"
+        || cmd_upper == "SETBIT" || cmd_upper == "BITOP" || cmd_upper == "BITFIELD"
+        || cmd_upper == "SORT"
+}

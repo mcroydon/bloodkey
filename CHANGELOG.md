@@ -5,6 +5,23 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.4.0] — 2026-12-27
+
+Phase 4 release: dual-mode Persistence (interoperable Valkey RDB v11 + native fast `BKDB0001` snapshots + AOF & `BGREWRITEAOF`), `DUMP`/`RESTORE`, `maxmemory` eviction policies, hot-path reactor optimizations, and published benchmarks (`181 / 243` top-level Valkey 8.1 commands, 74.5% overall parity).
+
+### Added
+- **Dual-Mode Binary Snapshot Engine (`pkg/persist/rdb.blood`, `pkg/persist/bkdb.blood`, `pkg/persist/crc64.blood`)**:
+  - **Valkey-compatible RDB v11** (`valkey_compat = true`, `snapshot_format = "rdb"`, default): standard `REDIS0011` binary encoding with Jones/Valkey CRC64 checksums (`0xe9c6d914c4b8d9ca` verified), interoperable across Strings, Lists, Sets, Hashes, and ZSet2 IEEE-754 scores.
+  - **Native Fast `BKDB0001`** (`valkey_compat = false` / `--no-valkey-compat` or `snapshot_format = "bkdb"`): zero-varint-branching little-endian binary snapshots with CRC64 integrity that also preserve Valkey 8/9 per-field Hash TTLs (`HEXPIRE`/`HPEXPIRE`) losslessly.
+  - Auto-detects RDB vs BKDB headers on startup; atomic `<file>.tmp` + rename writes; `SAVE`, `BGSAVE`, `LASTSAVE`, `DUMP`, and `RESTORE` (`REPLACE`, `ABSTTL`).
+- **Append-Only File (`pkg/persist/aof.blood`)**: RESP2 mutation logging with `appendonly`, `appendfilename`, `appendfsync` (`always`/`everysec`/`no`), crash-safe startup replay, graceful shutdown flush, and atomic `BGREWRITEAOF` compaction.
+- **`maxmemory` Eviction Policies (`pkg/store/evict.blood`)**: Approximate memory accounting and 8 Valkey eviction policies (`noeviction`, `allkeys-lru`, `volatile-lru`, `allkeys-lfu`, `volatile-lfu`, `allkeys-random`, `volatile-random`, `volatile-ttl`) exposed via `CONFIG GET/SET`, `INFO memory`, and CLI flags (`--maxmemory`, `--maxmemory-policy`).
+- **Multi-Format Config & Examples**: Extended `.toml`, `.yml`/`.yaml`, `.json`, and `.conf` parsers plus `examples/bloodkey.{toml,yaml,json,conf}` for all persistence and eviction settings.
+
+### Performance
+- Collapsed 3 per-command `Clock.wall()` calls down to 1 single monotonic/wall timestamp read on the dispatch hot path.
+- Added O(1) `active_monitors == 0` and `blocked_clients == 0` fast-path guards in `pkg/server` and raised `MAX_CMDS_PER_WAKE` to 256 for deeper pipeline draining.
+
 ## [0.3.0] — 2026-12-27
 
 Phase 3 release: Pub/Sub (RESP2 + RESP3 push frames), Transactions (`MULTI`/`EXEC`/`DISCARD`/`WATCH`/`UNWATCH`), Blocking List/ZSet ops, `SLOWLOG`, `MONITOR`, `SIGHUP` live config reload, `bloodkey --tui` live dashboard, and `bloodkey-cli --bench` (`175 / 243` top-level commands, 100% parity across Connection, String, Hash, List, Set, Sorted Set, Bitmap, Pub/Sub, and Transactions).

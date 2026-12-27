@@ -1,0 +1,109 @@
+/// Valkey / Redis standard Jones CRC64 checksum (reflected polynomial `0xad93d23594c935a9`).
+/// Produces bit-identical checksums to `valkey-server` RDB and `DUMP`/`RESTORE` frames.
+namespace persist
+
+priv const CRC64_POLY: u64 = 0x95ac_9329_ac4b_c9b5u64 // bit-reversed 0xad93d23594c935a9
+
+/// Compute the Valkey/Jones CRC64 over `data` starting from `init` (pass `0u64` for fresh CRC).
+pub fn crc64_update(init: u64, data: [u8]) -> u64 {
+    // Build 256-entry reflected lookup table (~2048 ops once per call, 1 op/byte over payload)
+    let table = Vec.filled<u64>(256u64, 0u64)
+    for i in 0u64..256u64 {
+        let c = i
+        for _ in 0u32..8u32 {
+            if (c & 1u64) != 0u64 {
+                c = (c >> 1u64) ^ CRC64_POLY
+            } else {
+                c = c >> 1u64
+            }
+        }
+        table[i] = c
+    }
+    let crc = init
+    for i in 0u64..data.len() {
+        let idx = (crc ^ data[i].to_u64()) & 255u64
+        crc = table[idx] ^ (crc >> 8u64)
+    }
+    crc
+}
+
+pub fn crc64(data: [u8]) -> u64 {
+    crc64_update(0u64, data)
+}
+
+pub fn push_u16_le(mut out: std.bytes.Bytes, v: u16) {
+    out.push_byte((v & 255u16).to_u8())
+    out.push_byte(((v >> 8u16) & 255u16).to_u8())
+}
+
+pub fn push_u32_le(mut out: std.bytes.Bytes, v: u32) {
+    out.push_byte((v & 255u32).to_u8())
+    out.push_byte(((v >> 8u32) & 255u32).to_u8())
+    out.push_byte(((v >> 16u32) & 255u32).to_u8())
+    out.push_byte(((v >> 24u32) & 255u32).to_u8())
+}
+
+pub fn push_u32_be(mut out: std.bytes.Bytes, v: u32) {
+    out.push_byte(((v >> 24u32) & 255u32).to_u8())
+    out.push_byte(((v >> 16u32) & 255u32).to_u8())
+    out.push_byte(((v >> 8u32) & 255u32).to_u8())
+    out.push_byte((v & 255u32).to_u8())
+}
+
+pub fn push_u64_le(mut out: std.bytes.Bytes, v: u64) {
+    for sh in 0u64..8u64 {
+        out.push_byte(((v >> (sh * 8u64)) & 255u64).to_u8())
+    }
+}
+
+pub fn push_u64_be(mut out: std.bytes.Bytes, v: u64) {
+    let sh: u64 = 56u64
+    loop {
+        out.push_byte(((v >> sh) & 255u64).to_u8())
+        if sh == 0u64 { break }
+        sh = sh - 8u64
+    }
+}
+
+pub fn read_u16_le(buf: [u8], pos: u64) -> Option<u16> {
+    if pos + 2u64 > buf.len() { return .None }
+    .Some(buf[pos].to_u16() | (buf[pos + 1u64].to_u16() << 8u16))
+}
+
+pub fn read_u32_le(buf: [u8], pos: u64) -> Option<u32> {
+    if pos + 4u64 > buf.len() { return .None }
+    .Some(
+        buf[pos].to_u32()
+            | (buf[pos + 1u64].to_u32() << 8u32)
+            | (buf[pos + 2u64].to_u32() << 16u32)
+            | (buf[pos + 3u64].to_u32() << 24u32)
+    )
+}
+
+pub fn read_u32_be(buf: [u8], pos: u64) -> Option<u32> {
+    if pos + 4u64 > buf.len() { return .None }
+    .Some(
+        (buf[pos].to_u32() << 24u32)
+            | (buf[pos + 1u64].to_u32() << 16u32)
+            | (buf[pos + 2u64].to_u32() << 8u32)
+            | buf[pos + 3u64].to_u32()
+    )
+}
+
+pub fn read_u64_le(buf: [u8], pos: u64) -> Option<u64> {
+    if pos + 8u64 > buf.len() { return .None }
+    let acc: u64 = 0u64
+    for i in 0u64..8u64 {
+        acc = acc | (buf[pos + i].to_u64() << (i * 8u64))
+    }
+    .Some(acc)
+}
+
+pub fn read_u64_be(buf: [u8], pos: u64) -> Option<u64> {
+    if pos + 8u64 > buf.len() { return .None }
+    let acc: u64 = 0u64
+    for i in 0u64..8u64 {
+        acc = (acc << 8u64) | buf[pos + i].to_u64()
+    }
+    .Some(acc)
+}

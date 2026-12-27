@@ -11,3 +11,12 @@ max_resp_depth: 128
 slowlog_log_slower_than_us: 10000
 slowlog_max_len: 128
 log_level: info
+valkey_compat: true
+snapshot_format: rdb
+dir: "."
+dbfilename: dump.rdb
+appendonly: false
+appendfilename: appendonly.aof
+appendfsync: everysec
+maxmemory: 0
+maxmemory_policy: noeviction

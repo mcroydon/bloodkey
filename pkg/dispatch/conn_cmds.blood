@@ -292,6 +292,15 @@ priv fn handle_config(mut opts: RuntimeOptions, args: [std.bytes.Bytes], mut out
             ("slowlog-log-slower-than", "${opts.slowlog_log_slower_than_us}")
             ("slowlog-max-len", "${opts.slowlog_max_len}")
             ("loglevel", opts.log_level.clone())
+            ("dir", opts.dir.clone())
+            ("dbfilename", opts.dbfilename.clone())
+            ("snapshot-format", opts.snapshot_format.clone())
+            ("valkey-compat", if opts.valkey_compat { "yes" } else { "no" })
+            ("appendonly", if opts.appendonly { "yes" } else { "no" })
+            ("appendfilename", opts.appendfilename.clone())
+            ("appendfsync", opts.appendfsync.clone())
+            ("maxmemory", "${opts.maxmemory}")
+            ("maxmemory-policy", opts.maxmemory_policy.clone())
         ]
         let compat_keys: [str; 17] = [
             "save", "appendonly", "activerehashing",
@@ -367,6 +376,39 @@ priv fn handle_config(mut opts: RuntimeOptions, args: [std.bytes.Bytes], mut out
                 opts.slowlog_max_len = ml.to_u64()
             } else if resp.bytes_eq_ascii_ci(k, "loglevel") {
                 opts.log_level = resp.bytes_to_str_lossy(v)
+            } else if resp.bytes_eq_ascii_ci(k, "maxmemory") {
+                let .Some(mm) = resp.parse_i64_strict(v) else {
+                    resp.encode_error(mut out, "ERR Invalid argument for CONFIG SET 'maxmemory'")
+                    return
+                }
+                if mm < 0i64 {
+                    resp.encode_error(mut out, "ERR Invalid argument for CONFIG SET 'maxmemory'")
+                    return
+                }
+                opts.maxmemory = mm.to_u64()
+            } else if resp.bytes_eq_ascii_ci(k, "maxmemory-policy") {
+                let ps = resp.bytes_to_str_lossy(v)
+                let .Some(_) = store.parse_eviction_policy(ps) else {
+                    resp.encode_error(mut out, "ERR Invalid argument for CONFIG SET 'maxmemory-policy'")
+                    return
+                }
+                opts.maxmemory_policy = ps
+            } else if resp.bytes_eq_ascii_ci(k, "snapshot-format") {
+                let sf = resp.bytes_to_str_lossy(v)
+                if sf != "rdb" && sf != "bkdb" {
+                    resp.encode_error(mut out, "ERR snapshot-format must be 'rdb' or 'bkdb'")
+                    return
+                }
+                opts.snapshot_format = sf
+            } else if resp.bytes_eq_ascii_ci(k, "dbfilename") {
+                opts.dbfilename = resp.bytes_to_str_lossy(v)
+            } else if resp.bytes_eq_ascii_ci(k, "appendfsync") {
+                let fs = resp.bytes_to_str_lossy(v)
+                if fs != "always" && fs != "everysec" && fs != "no" {
+                    resp.encode_error(mut out, "ERR appendfsync must be 'always', 'everysec', or 'no'")
+                    return
+                }
+                opts.appendfsync = fs
             } else if is_compat_config_key(k) {
                 let kn = resp.bytes_to_str_lossy(k)
                 // Normalize ASCII lowercase
@@ -391,9 +433,11 @@ priv fn handle_config(mut opts: RuntimeOptions, args: [std.bytes.Bytes], mut out
     }
 }
 
-priv fn handle_info(st: store.Store, opts: RuntimeOptions, mut out: std.bytes.Bytes) needs { std.sys.Clock } {
+priv fn handle_info(mut st: store.Store, opts: RuntimeOptions, mut out: std.bytes.Bytes) needs { std.sys.Clock } {
     let (now_sec, _) = store.now_wall_sec_usec()
+    let now_ms = store.now_wall_ms()
     let uptime = if now_sec > st.start_wall_sec { now_sec - st.start_wall_sec } else { 0i64 }
+    let used_mem = st.total_memory_bytes(now_ms)
     let body = std.bytes.Bytes.new()
     body.push_str("# Server\r\n")
     body.push_str("valkey_version:${VALKEY_COMPAT_VERSION}\r\n")
@@ -403,9 +447,19 @@ priv fn handle_info(st: store.Store, opts: RuntimeOptions, mut out: std.bytes.By
     body.push_str("uptime_in_seconds:${uptime}\r\n")
     body.push_str("\r\n# Clients\r\n")
     body.push_str("connected_clients:${opts.connected_clients}\r\n")
+    body.push_str("\r\n# Memory\r\n")
+    body.push_str("used_memory:${used_mem}\r\n")
+    body.push_str("maxmemory:${opts.maxmemory}\r\n")
+    body.push_str("maxmemory_policy:${opts.maxmemory_policy}\r\n")
+    body.push_str("\r\n# Persistence\r\n")
+    body.push_str("valkey_compat:${if opts.valkey_compat { 1u8 } else { 0u8 }}\r\n")
+    body.push_str("snapshot_format:${opts.snapshot_format}\r\n")
+    body.push_str("rdb_last_save_time:${opts.last_save_sec}\r\n")
+    body.push_str("aof_enabled:${if opts.appendonly { 1u8 } else { 0u8 }}\r\n")
     body.push_str("\r\n# Stats\r\n")
     body.push_str("total_commands_processed:${st.total_commands_processed}\r\n")
     body.push_str("expired_keys:${st.expired_keys}\r\n")
+    body.push_str("evicted_keys:${st.evicted_keys}\r\n")
     body.push_str("keyspace_hits:${st.keyspace_hits}\r\n")
     body.push_str("keyspace_misses:${st.keyspace_misses}\r\n")
     body.push_str("\r\n# Keyspace\r\n")

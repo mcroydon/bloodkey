@@ -11,7 +11,7 @@ namespace server
 priv const TOKEN_LISTENER: u64 = 1u64
 priv const TOKEN_CLIENT_BASE: u64 = 16u64
 priv const IO_READ_CHUNK: u64 = 65_536u64
-priv const MAX_CMDS_PER_WAKE: u32 = 64u32
+priv const MAX_CMDS_PER_WAKE: u32 = 256u32
 priv const POLL_TIMEOUT_NS: u64 = 50_000_000u64 // 50 ms tick
 priv const ACTIVE_EXPIRE_INTERVAL_MS: i64 = 100i64
 
@@ -75,6 +75,15 @@ priv fn runtime_opts_from_config(cfg: config.Config) -> dispatch.RuntimeOptions 
         slowlog_log_slower_than_us: cfg.slowlog_log_slower_than_us
         slowlog_max_len: cfg.slowlog_max_len
         log_level: cfg.log_level.clone()
+        valkey_compat: cfg.valkey_compat
+        snapshot_format: cfg.snapshot_format.clone()
+        dir: cfg.dir.clone()
+        dbfilename: cfg.dbfilename.clone()
+        appendonly: cfg.appendonly
+        appendfilename: cfg.appendfilename.clone()
+        appendfsync: cfg.appendfsync.clone()
+        maxmemory: cfg.maxmemory
+        maxmemory_policy: cfg.maxmemory_policy.clone()
     }
 }
 
@@ -180,13 +189,16 @@ priv fn flush_slot_tx(mut slot: ClientSlot) -> bool needs { std.sys.Net } {
 priv fn process_slot_rx(
     mut st: store.Store,
     mut opts: dispatch.RuntimeOptions,
+    mut aof: persist.AofWriter,
     limits: resp.Limits,
     mut slots: Vec<ClientSlot>,
     sidx: u64,
     mut poller: std.sys.Poller,
     now_ms: i64,
     mut block_seq: u64,
-) -> (bool, bool) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    mut active_monitors: u32,
+    mut blocked_clients: u32,
+) -> (bool, bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
     // Returns (ok_to_keep_open, woken_other_has_rx)
     let processed: u32 = 0u32
     let woken_rx = false
@@ -224,8 +236,8 @@ priv fn process_slot_rx(
                 if args.len() == 0u64 { continue }
                 let cmd = resp.bytes_to_ascii_upper(args[0].view_of())
 
-                // Broadcast to MONITOR clients (skip AUTH/HELLO to avoid leaking passwords)
-                if cmd != "AUTH" && cmd != "HELLO" && cmd != "MONITOR" {
+                // Broadcast to MONITOR clients only when active_monitors > 0 (O(1) fast-path skip)
+                if active_monitors > 0u32 && cmd != "AUTH" && cmd != "HELLO" && cmd != "MONITOR" {
                     let db_num = slots[sidx].session.db
                     broadcast_monitor(mut slots, sidx, db_num, args.view_of(), mut poller)
                 }
@@ -235,7 +247,10 @@ priv fn process_slot_rx(
                     if args.len() != 1u64 {
                         resp.encode_error(mut slots[sidx].tx, "ERR wrong number of arguments for 'monitor' command")
                     } else {
-                        slots[sidx].session.monitoring = true
+                        if !slots[sidx].session.monitoring {
+                            slots[sidx].session.monitoring = true
+                            active_monitors = active_monitors + 1u32
+                        }
                         resp.encode_ok(mut slots[sidx].tx)
                     }
                     processed = processed + 1u32
@@ -254,11 +269,23 @@ priv fn process_slot_rx(
 
                 // Blocking List & ZSet commands
                 if try_handle_blocking(mut st, mut slots, sidx, cmd, args.view_of(), now_ms, mut block_seq) {
+                    if slots[sidx].blocked is .Some(_) {
+                        blocked_clients = blocked_clients + 1u32
+                    }
+                    processed = processed + 1u32
+                    continue
+                }
+
+                // Persistence & DUMP/RESTORE commands
+                if try_handle_persist_cmd(mut st, mut opts, mut aof, mut slots, sidx, cmd, args.view_of(), now_ms) {
                     processed = processed + 1u32
                     continue
                 }
 
                 // Standard Valkey command dispatch
+                let db_before = slots[sidx].session.db
+                let was_in_multi = slots[sidx].session.in_multi
+                let tx_before = slots[sidx].tx.len()
                 let may_wake = dispatch.execute_with_mutation(
                     mut st,
                     mut slots[sidx].session,
@@ -267,10 +294,22 @@ priv fn process_slot_rx(
                     mut slots[sidx].tx,
                 )
                 processed = processed + 1u32
-                if may_wake {
+                if aof.enabled && !was_in_multi && persist.is_aof_write_command(cmd) {
+                    // Only log writes that did not fail with an error reply ('-')
+                    if slots[sidx].tx.len() > tx_before && slots[sidx].tx.view_of()[tx_before] != 45u8 {
+                        aof.append_cmd(db_before, args.view_of(), now_ms)
+                    }
+                }
+                if may_wake && blocked_clients > 0u32 {
                     if wake_blocked_waiters(mut st, mut slots, mut poller, now_ms) {
                         woken_rx = true
                     }
+                    // Refresh blocked count cheaply
+                    let rem_b: u32 = 0u32
+                    for bi in 0u64..slots.len() {
+                        if slots[bi].active && (slots[bi].blocked is .Some(_)) { rem_b = rem_b + 1u32 }
+                    }
+                    blocked_clients = rem_b
                 }
                 if slots[sidx].session.should_close {
                     slots[sidx].closing = true
@@ -292,6 +331,10 @@ priv fn apply_reloaded_config(mut opts: dispatch.RuntimeOptions, cfg: config.Con
     opts.slowlog_max_len = cfg.slowlog_max_len
     opts.log_level = cfg.log_level.clone()
     opts.requirepass = cfg.requirepass.clone()
+    opts.maxmemory = cfg.maxmemory
+    opts.maxmemory_policy = cfg.maxmemory_policy.clone()
+    opts.snapshot_format = cfg.snapshot_format.clone()
+    opts.appendfsync = cfg.appendfsync.clone()
 }
 
 /// Bind a TCP listener for `cfg` and run the non-blocking `Poll` event loop.
@@ -343,11 +386,26 @@ pub fn serve_bounded_with_config(
 
     let st = store.Store.new(initial_config.databases)
     let opts = runtime_opts_from_config(initial_config)
+    let boot_ms = store.now_wall_ms()
+    // Startup persistence recovery: AOF takes precedence when enabled and present, else snapshot (RDB or BKDB).
+    let loaded_aof = false
+    if opts.appendonly {
+        match persist.load_aof(mut st, opts.dir, opts.appendfilename) {
+            .Ok(.Some(_)) => { loaded_aof = true }
+            _ => {}
+        }
+    }
+    if !loaded_aof {
+        let _ = persist.load_snapshot(mut st, opts.dir, opts.dbfilename, boot_ms)
+    }
+    let aof = persist.AofWriter.new(opts.appendonly, opts.dir, opts.appendfilename, opts.appendfsync, boot_ms)
     let slots: Vec<ClientSlot> = []
     let free_slots: Vec<u64> = []
     let events = Vec.with_capacity<std.sys.PollEvent>(128u64)
     let next_client_id: u64 = 1u64
     let active_clients: u32 = 0u32
+    let active_monitors: u32 = 0u32
+    let blocked_clients: u32 = 0u32
     let block_seq: u64 = 0u64
     let last_expire_ms = store.now_wall_ms()
     let ticks: u64 = 0u64
@@ -406,15 +464,28 @@ pub fn serve_bounded_with_config(
         if stop_requested { break }
         opts.connected_clients = active_clients
         let pre_ms = store.now_wall_ms()
-        let wait_ns: u64 = if has_pending_rx { 0u64 } else { next_poll_timeout_ns(slots.view_of(), pre_ms, POLL_TIMEOUT_NS) }
+        let wait_ns: u64 = if has_pending_rx {
+            0u64
+        } else if blocked_clients > 0u32 {
+            next_poll_timeout_ns(slots.view_of(), pre_ms, POLL_TIMEOUT_NS)
+        } else {
+            POLL_TIMEOUT_NS
+        }
         let _ = try {
             std.sys.Poll.wait(mut poller, mut events, .Some(wait_ns))?
         } catch {
             std.sys.IoError { .. } => 0u64
         }
         let now_ms = store.now_wall_ms()
-        if expire_blocked_waiters(mut slots, mut poller, now_ms) {
-            has_pending_rx = true
+        if blocked_clients > 0u32 {
+            if expire_blocked_waiters(mut slots, mut poller, now_ms) {
+                has_pending_rx = true
+            }
+            let rem_b: u32 = 0u32
+            for bi in 0u64..slots.len() {
+                if slots[bi].active && (slots[bi].blocked is .Some(_)) { rem_b = rem_b + 1u32 }
+            }
+            blocked_clients = rem_b
         }
         let limits = resp.Limits {
             max_bulk_len: opts.proto_max_bulk_len
@@ -429,11 +500,13 @@ pub fn serve_bounded_with_config(
             for sidx in 0u64..slots.len() {
                 if slots[sidx].active && !slots[sidx].closing && (slots[sidx].blocked is .None) && slots[sidx].rx.len() > 0u64 {
                     let before = slots[sidx].rx.len()
-                    let (_, woken_rx) = process_slot_rx(mut st, mut opts, limits, mut slots, sidx, mut poller, now_ms, mut block_seq)
+                    let (_, woken_rx) = process_slot_rx(mut st, mut opts, mut aof, limits, mut slots, sidx, mut poller, now_ms, mut block_seq, mut active_monitors, mut blocked_clients)
                     if woken_rx { has_pending_rx = true }
                     let drop_c = !flush_slot_tx(mut slots[sidx])
                         || (slots[sidx].closing && slots[sidx].tx_off >= slots[sidx].tx.len())
                     if drop_c {
+                        if slots[sidx].session.monitoring && active_monitors > 0u32 { active_monitors = active_monitors - 1u32 }
+                        if (slots[sidx].blocked is .Some(_)) && blocked_clients > 0u32 { blocked_clients = blocked_clients - 1u32 }
                         close_slot(mut poller, mut slots[sidx], mut active_clients)
                         free_slots.push(sidx)
                     } else {
@@ -532,7 +605,7 @@ pub fn serve_bounded_with_config(
                         drop_conn = true
                     } else {
                         let before_rx = slots[sidx].rx.len()
-                        let (_, woken_rx) = process_slot_rx(mut st, mut opts, limits, mut slots, sidx, mut poller, now_ms, mut block_seq)
+                        let (_, woken_rx) = process_slot_rx(mut st, mut opts, mut aof, limits, mut slots, sidx, mut poller, now_ms, mut block_seq, mut active_monitors, mut blocked_clients)
                         if woken_rx { has_pending_rx = true }
                         if slots[sidx].rx.len() > 0u64 && slots[sidx].rx.len() < before_rx && !slots[sidx].closing && (slots[sidx].blocked is .None) {
                             has_pending_rx = true
@@ -557,6 +630,8 @@ pub fn serve_bounded_with_config(
                 }
 
                 if drop_conn {
+                    if slots[sidx].session.monitoring && active_monitors > 0u32 { active_monitors = active_monitors - 1u32 }
+                    if (slots[sidx].blocked is .Some(_)) && blocked_clients > 0u32 { blocked_clients = blocked_clients - 1u32 }
                     close_slot(mut poller, mut slots[sidx], mut active_clients)
                     free_slots.push(sidx)
                 } else {
@@ -565,9 +640,11 @@ pub fn serve_bounded_with_config(
             }
         }
 
-        // Periodic active TTL expiration & idle timeout sweep
+        // Periodic active TTL expiration, AOF tick flush & idle timeout sweep
         if now_ms - last_expire_ms >= ACTIVE_EXPIRE_INTERVAL_MS {
             last_expire_ms = now_ms
+            aof.fsync_policy = opts.appendfsync.clone()
+            aof.maybe_tick_flush(now_ms)
             let _ = st.active_expire_cycle(now_ms, 20u64)
             if opts.timeout_secs > 0u64 {
                 let timeout_ms = (opts.timeout_secs * 1000u64).to_i64()
@@ -581,7 +658,8 @@ pub fn serve_bounded_with_config(
         }
     }
 
-    // Clean shutdown
+    // Clean shutdown: flush pending AOF buffer before closing sockets
+    aof.flush(store.now_wall_ms())
     for sidx in 0u64..slots.len() {
         if slots[sidx].active {
             close_slot(mut poller, mut slots[sidx], mut active_clients)

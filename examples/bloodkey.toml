@@ -12,3 +12,16 @@ slowlog_log_slower_than_us = 10000
 slowlog_max_len = 128
 log_level = "info"
 # requirepass = "change-me"
+
+# Persistence: set valkey_compat = false (or snapshot_format = "bkdb") for fast native BKDB snapshots
+valkey_compat = true
+snapshot_format = "rdb"
+dir = "."
+dbfilename = "dump.rdb"
+appendonly = false
+appendfilename = "appendonly.aof"
+appendfsync = "everysec"
+
+# Memory limit & eviction policy (0 = unlimited)
+maxmemory = 0
+maxmemory_policy = "noeviction"

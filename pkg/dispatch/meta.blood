@@ -1,7 +1,7 @@
 /// Command metadata, client session state, and runtime options for bloodkey dispatch.
 namespace dispatch
 
-pub const SERVER_VERSION: str = "0.3.0"
+pub const SERVER_VERSION: str = "0.4.0"
 pub const VALKEY_COMPAT_VERSION: str = "8.1.0"
 
 /// Watched key snapshot recorded by `WATCH` for optimistic CAS on `EXEC`.
@@ -89,6 +89,17 @@ pub struct RuntimeOptions {
     pub slowlog: Vec<SlowlogEntry> = []
     pub slowlog_next_id: u64 = 0u64
     pub connected_clients: u32 = 0u32
+    // Phase 4: Persistence & Eviction
+    pub valkey_compat: bool = true
+    pub snapshot_format: str = "rdb"
+    pub dir: str = "."
+    pub dbfilename: str = "dump.rdb"
+    pub appendonly: bool = false
+    pub appendfilename: str = "appendonly.aof"
+    pub appendfsync: str = "everysec"
+    pub last_save_sec: i64 = 0i64
+    pub maxmemory: u64 = 0u64
+    pub maxmemory_policy: str = "noeviction"
 }
 
 pub fn RuntimeOptions.record_slowlog(
@@ -356,6 +367,13 @@ pub fn all_commands() -> Vec<CommandMeta> {
     // Observability
     cmds.push(CommandMeta { name: "slowlog", arity: -2, first_key: 0, last_key: 0, step: 0, is_write: false, is_fast: false, is_admin: true })
     cmds.push(CommandMeta { name: "monitor", arity: 1, first_key: 0, last_key: 0, step: 0, is_write: false, is_fast: false, is_admin: true })
+    // Persistence & Serialization
+    cmds.push(CommandMeta { name: "save", arity: 1, first_key: 0, last_key: 0, step: 0, is_write: false, is_fast: false, is_admin: true })
+    cmds.push(CommandMeta { name: "bgsave", arity: -1, first_key: 0, last_key: 0, step: 0, is_write: false, is_fast: false, is_admin: true })
+    cmds.push(CommandMeta { name: "lastsave", arity: 1, first_key: 0, last_key: 0, step: 0, is_write: false, is_fast: true, is_admin: false })
+    cmds.push(CommandMeta { name: "bgrewriteaof", arity: 1, first_key: 0, last_key: 0, step: 0, is_write: false, is_fast: false, is_admin: true })
+    cmds.push(CommandMeta { name: "dump", arity: 2, first_key: 1, last_key: 1, step: 1, is_write: false, is_fast: false, is_admin: false })
+    cmds.push(CommandMeta { name: "restore", arity: -4, first_key: 1, last_key: 1, step: 1, is_write: true, is_fast: false, is_admin: false })
     cmds
 }
 

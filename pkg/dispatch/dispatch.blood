@@ -22,8 +22,9 @@ pub fn execute_with_mutation(
     mut out: std.bytes.Bytes,
 ) -> bool needs { std.sys.Clock } {
     if args.len() == 0u64 { return false }
-    let t0_us = store.now_wall_us()
-    let (sec0, _) = store.now_wall_sec_usec()
+    let t0_ns = store.now_wall_ns()
+    let now_ms = t0_ns / 1_000_000i64
+    let t0_us = t0_ns / 1_000i64
     st.total_commands_processed = st.total_commands_processed + 1u64
     let cmd = resp.bytes_to_ascii_upper(args[0].view_of())
 
@@ -59,8 +60,6 @@ pub fn execute_with_mutation(
         resp.encode_error(mut out, "NOAUTH Authentication required.")
         return false
     }
-
-    let now_ms = store.now_wall_ms()
 
     // Transaction control commands
     if cmd == "MULTI" {
@@ -120,8 +119,12 @@ pub fn execute_with_mutation(
                 }
             }
         }
-        let dur_us = store.now_wall_us() - t0_us
-        options.record_slowlog(sec0, dur_us, args, sess.name)
+        if options.slowlog_log_slower_than_us >= 0i64 && options.slowlog_max_len > 0u64 {
+            let dur_us = store.now_wall_us() - t0_us
+            if dur_us >= options.slowlog_log_slower_than_us {
+                options.record_slowlog(t0_ns / 1_000_000_000i64, dur_us, args, sess.name)
+            }
+        }
         return any_mut
     }
 
@@ -139,12 +142,35 @@ pub fn execute_with_mutation(
         return false
     }
 
+    // Enforce maxmemory eviction policy before write commands
+    if options.maxmemory > 0u64 && is_memory_growing_command(cmd) {
+        let pol = store.parse_eviction_policy(options.maxmemory_policy) ?? store.EvictionPolicy.NoEviction
+        if !st.enforce_maxmemory(options.maxmemory, pol, now_ms) {
+            resp.encode_error(mut out, "OOM command not allowed when used memory > 'maxmemory'.")
+            return false
+        }
+    }
+
     execute_direct(mut st, mut sess, mut options, cmd, args, now_ms, mut out)
-    let dur_us = store.now_wall_us() - t0_us
-    if cmd != "SLOWLOG" {
-        options.record_slowlog(sec0, dur_us, args, sess.name)
+    if cmd != "SLOWLOG" && options.slowlog_log_slower_than_us >= 0i64 && options.slowlog_max_len > 0u64 {
+        let dur_us = store.now_wall_us() - t0_us
+        if dur_us >= options.slowlog_log_slower_than_us {
+            options.record_slowlog(t0_ns / 1_000_000_000i64, dur_us, args, sess.name)
+        }
     }
     is_waking_command(cmd)
+}
+
+priv fn is_memory_growing_command(cmd: str) -> bool {
+    cmd == "SET" || cmd == "SETNX" || cmd == "SETEX" || cmd == "PSETEX"
+        || cmd == "MSET" || cmd == "MSETNX" || cmd == "APPEND" || cmd == "SETRANGE"
+        || cmd == "INCR" || cmd == "DECR" || cmd == "INCRBY" || cmd == "DECRBY" || cmd == "INCRBYFLOAT"
+        || cmd == "HSET" || cmd == "HMSET" || cmd == "HSETNX" || cmd == "HINCRBY" || cmd == "HINCRBYFLOAT"
+        || cmd == "LPUSH" || cmd == "RPUSH" || cmd == "LINSERT" || cmd == "LSET"
+        || cmd == "SADD" || cmd == "SINTERSTORE" || cmd == "SUNIONSTORE" || cmd == "SDIFFSTORE"
+        || cmd == "ZADD" || cmd == "ZINCRBY" || cmd == "ZUNIONSTORE" || cmd == "ZINTERSTORE"
+        || cmd == "ZDIFFSTORE" || cmd == "ZRANGESTORE"
+        || cmd == "SETBIT" || cmd == "BITOP" || cmd == "BITFIELD" || cmd == "COPY" || cmd == "RESTORE"
 }
 
 priv fn is_waking_command(cmd: str) -> bool {
@@ -178,7 +204,7 @@ priv fn execute_direct(
     } else if cmd == "CONFIG" {
         handle_config(mut options, args, mut out)
     } else if cmd == "INFO" {
-        handle_info(st, options, mut out)
+        handle_info(mut st, options, mut out)
     } else if cmd == "SLOWLOG" {
         handle_slowlog(mut options, args, mut out)
     } else if cmd == "TIME" {

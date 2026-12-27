@@ -1,0 +1,189 @@
+/// Top-level filesystem persistence manager supporting dual Valkey RDB v11 & native BKDB snapshots
+/// plus Append-Only File (AOF) durability with atomic temp-file writes.
+namespace persist
+
+@derive(Eq, Show, Copy)
+pub enum SnapshotFormat {
+    Rdb
+    Bkdb
+}
+
+pub fn parse_snapshot_format(s: str) -> SnapshotFormat {
+    if s == "bkdb" { .Bkdb } else { .Rdb }
+}
+
+pub fn join_path(dir: str, filename: str) -> str {
+    if dir.len() == 0u64 || dir == "." {
+        filename.clone()
+    } else if dir.byte(dir.len() - 1u64) == 47u8 {
+        "${dir}${filename}"
+    } else {
+        "${dir}/${filename}"
+    }
+}
+
+/// Write `data` atomically to `path` via `<path>.tmp` + rename.
+pub fn write_atomic(path: str, data: [u8]) -> Result<(), str> needs { std.sys.Fs } {
+    let tmp = "${path}.tmp"
+    let buf = Vec.with_capacity<u8>(data.len())
+    for i in 0u64..data.len() { buf.push(data[i]) }
+    let ok_w = try {
+        std.sys.Fs.write(tmp, buf)?
+        true
+    } catch {
+        err => return .Err("failed to write '${tmp}': ${err.kind}")
+    }
+    if !ok_w { return .Err("failed to write '${tmp}'") }
+    let ok_r = try {
+        std.sys.Fs.rename(tmp, path)?
+        true
+    } catch {
+        err => return .Err("failed to rename '${tmp}' -> '${path}': ${err.kind}")
+    }
+    if !ok_r { return .Err("failed to rename '${tmp}'") }
+    .Ok(())
+}
+
+/// Save a snapshot in either Valkey-compatible RDB v11 or native fast BKDB format.
+pub fn save_snapshot(
+    mut st: store.Store,
+    dir: str,
+    filename: str,
+    format: SnapshotFormat,
+    now_ms: i64,
+) -> Result<u64, str> needs { std.sys.Fs } {
+    let path = join_path(dir, filename)
+    let bytes = match format {
+        .Rdb => encode_rdb(mut st, now_ms)
+        .Bkdb => encode_bkdb(mut st, now_ms)
+    }
+    let sz = bytes.len()
+    match write_atomic(path, bytes.view_of()) {
+        .Ok(()) => .Ok(sz)
+        .Err(m) => .Err(m)
+    }
+}
+
+/// Load a snapshot from disk, auto-detecting `REDIS...` (RDB) vs `BKDB0001` (native BKDB).
+/// Returns `.Ok(true)` if loaded, `.Ok(false)` if file does not exist yet.
+pub fn load_snapshot(
+    mut st: store.Store,
+    dir: str,
+    filename: str,
+    now_ms: i64,
+) -> Result<bool, str> needs { std.sys.Fs } {
+    let path = join_path(dir, filename)
+    let raw_opt: Option<Vec<u8>> = try {
+        .Some(std.sys.Fs.read(path)?)
+    } catch {
+        err => {
+            if err.kind is .NotFound { .None } else { return .Err("failed to read '${path}': ${err.kind}") }
+        }
+    }
+    let .Some(raw) = raw_opt else { return .Ok(false) }
+    let v = raw.view_of()
+    if v.len() >= 8u64 && v[0] == 66u8 && v[1] == 75u8 && v[2] == 68u8 && v[3] == 66u8 {
+        match decode_bkdb(mut st, v, now_ms) {
+            .Ok(()) => .Ok(true)
+            .Err(m) => .Err(m)
+        }
+    } else if v.len() >= 5u64 && v[0] == 82u8 && v[1] == 69u8 && v[2] == 68u8 && v[3] == 73u8 && v[4] == 83u8 {
+        match decode_rdb(mut st, v, now_ms) {
+            .Ok(()) => .Ok(true)
+            .Err(m) => .Err(m)
+        }
+    } else {
+        .Err("unrecognized snapshot header in '${path}'")
+    }
+}
+
+/// Atomically compact current `Store` state into `dir/appendfilename`.
+pub fn rewrite_aof(
+    mut st: store.Store,
+    dir: str,
+    filename: str,
+    now_ms: i64,
+) -> Result<u64, str> needs { std.sys.Fs } {
+    let path = join_path(dir, filename)
+    let bytes = encode_aof_rewrite(mut st, now_ms)
+    let sz = bytes.len()
+    match write_atomic(path, bytes.view_of()) {
+        .Ok(()) => .Ok(sz)
+        .Err(m) => .Err(m)
+    }
+}
+
+/// Load and replay `dir/appendfilename` into `st` if it exists.
+pub fn load_aof(
+    mut st: store.Store,
+    dir: str,
+    filename: str,
+) -> Result<Option<u64>, str> needs { std.sys.Clock, std.sys.Fs } {
+    let path = join_path(dir, filename)
+    let raw_opt: Option<Vec<u8>> = try {
+        .Some(std.sys.Fs.read(path)?)
+    } catch {
+        err => {
+            if err.kind is .NotFound { .None } else { return .Err("failed to read AOF '${path}': ${err.kind}") }
+        }
+    }
+    let .Some(raw) = raw_opt else { return .Ok(.None) }
+    .Ok(.Some(replay_aof_bytes(mut st, raw.view_of())))
+}
+
+/// Buffered AOF appender managing `SELECT <db>` tracking and `always` / `everysec` / `no` flush policy.
+pub struct AofWriter {
+    pub enabled: bool
+    pub path: str
+    pub fsync_policy: str
+    pub last_db: u64
+    pub has_db: bool
+    pub pending: std.bytes.Bytes
+    pub last_flush_ms: i64
+}
+
+pub fn AofWriter.new(enabled: bool, dir: str, filename: str, fsync_policy: str, now_ms: i64) -> AofWriter {
+    AofWriter {
+        enabled
+        path: join_path(dir, filename)
+        fsync_policy: fsync_policy.clone()
+        last_db: 0u64
+        has_db: false
+        pending: std.bytes.Bytes.with_capacity(4096u64)
+        last_flush_ms: now_ms
+    }
+}
+
+pub fn AofWriter.append_cmd(mut w: AofWriter, db_idx: u64, args: [std.bytes.Bytes], now_ms: i64) needs { std.sys.Fs } {
+    if !w.enabled { return }
+    if !w.has_db || w.last_db != db_idx {
+        resp.encode_command_args(mut w.pending, ["SELECT", "${db_idx}"])
+        w.last_db = db_idx
+        w.has_db = true
+    }
+    resp.encode_command_bytes(mut w.pending, args)
+    if w.fsync_policy == "always" || w.pending.len() >= 65_536u64 {
+        w.flush(now_ms)
+    }
+}
+
+pub fn AofWriter.flush(mut w: AofWriter, now_ms: i64) needs { std.sys.Fs } {
+    if !w.enabled || w.pending.len() == 0u64 { return }
+    let existing: Vec<u8> = try { std.sys.Fs.read(w.path)? } catch { std.sys.IoError { .. } => [] }
+    let pv = w.pending.view_of()
+    let merged = Vec.with_capacity<u8>(existing.len() + pv.len())
+    for i in 0u64..existing.len() { merged.push(existing[i]) }
+    for i in 0u64..pv.len() { merged.push(pv[i]) }
+    let _ = try { std.sys.Fs.write(w.path, merged)?; true } catch { std.sys.IoError { .. } => false }
+    w.pending.clear()
+    w.last_flush_ms = now_ms
+}
+
+pub fn AofWriter.maybe_tick_flush(mut w: AofWriter, now_ms: i64) needs { std.sys.Fs } {
+    if !w.enabled || w.pending.len() == 0u64 { return }
+    if w.fsync_policy == "everysec" && (now_ms - w.last_flush_ms) >= 1000i64 {
+        w.flush(now_ms)
+    } else if w.fsync_policy == "no" && (now_ms - w.last_flush_ms) >= 5000i64 {
+        w.flush(now_ms)
+    }
+}

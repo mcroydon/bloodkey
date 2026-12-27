@@ -1,0 +1,193 @@
+/// Native fast `bloodkey` binary snapshot format (`BKDB0001`).
+///
+/// Optimized for zero-varint-branching encode/decode speed and full Valkey 8/9 feature fidelity,
+/// including lossless persistence of per-field Hash TTLs (`HEXPIRE`/`HPEXPIRE`).
+namespace persist
+
+priv const BKDB_TAG_STRING: u8 = 0u8
+priv const BKDB_TAG_LIST: u8 = 1u8
+priv const BKDB_TAG_SET: u8 = 2u8
+priv const BKDB_TAG_ZSET: u8 = 3u8
+priv const BKDB_TAG_HASH: u8 = 4u8
+priv const BKDB_DB_MARKER: u8 = 1u8
+priv const BKDB_EOF: u8 = 255u8
+
+priv fn bkdb_write_bytes(mut out: std.bytes.Bytes, data: [u8]) {
+    push_u32_le(mut out, data.len().to_u32())
+    out.push_bytes(data)
+}
+
+priv fn bkdb_read_bytes(buf: [u8], mut pos: u64) -> Option<std.bytes.Bytes> {
+    let .Some(n32) = read_u32_le(buf, pos) else { return .None }
+    pos = pos + 4u64
+    let n = n32.to_u64()
+    if pos + n > buf.len() { return .None }
+    let out = std.bytes.Bytes.with_capacity(n)
+    out.push_bytes(buf[pos..(pos + n)])
+    pos = pos + n
+    .Some(move out)
+}
+
+/// Encode the entire `Store` in native fast `BKDB0001` format with CRC64 integrity checksum.
+pub fn encode_bkdb(mut st: store.Store, now_ms: i64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    out.push_str("BKDB0001")
+    push_u32_le(mut out, st.dbs.len().to_u32())
+    push_u64_le(mut out, now_ms.to_u64())
+
+    for db_idx in 0u64..st.dbs.len() {
+        let entries = st.export_db(db_idx, now_ms)
+        if entries.len() == 0u64 { continue }
+        out.push_byte(BKDB_DB_MARKER)
+        push_u32_le(mut out, db_idx.to_u32())
+        push_u32_le(mut out, entries.len().to_u32())
+        for e in entries {
+            let exp_val: i64 = match e.expire_at_ms { .Some(ms) => ms, .None => -1i64 }
+            match e.payload {
+                .String { data } => {
+                    out.push_byte(BKDB_TAG_STRING)
+                    push_u64_le(mut out, exp_val.to_u64())
+                    bkdb_write_bytes(mut out, e.key.view_of())
+                    bkdb_write_bytes(mut out, data.view_of())
+                }
+                .List { items } => {
+                    out.push_byte(BKDB_TAG_LIST)
+                    push_u64_le(mut out, exp_val.to_u64())
+                    bkdb_write_bytes(mut out, e.key.view_of())
+                    push_u32_le(mut out, items.len().to_u32())
+                    for it in items { bkdb_write_bytes(mut out, it.view_of()) }
+                }
+                .Set { members } => {
+                    out.push_byte(BKDB_TAG_SET)
+                    push_u64_le(mut out, exp_val.to_u64())
+                    bkdb_write_bytes(mut out, e.key.view_of())
+                    push_u32_le(mut out, members.len().to_u32())
+                    for m in members { bkdb_write_bytes(mut out, m.view_of()) }
+                }
+                .ZSet { items } => {
+                    out.push_byte(BKDB_TAG_ZSET)
+                    push_u64_le(mut out, exp_val.to_u64())
+                    bkdb_write_bytes(mut out, e.key.view_of())
+                    push_u32_le(mut out, items.len().to_u32())
+                    for p in items {
+                        bkdb_write_bytes(mut out, p.0.view_of())
+                        push_u64_le(mut out, p.1.to_bits())
+                    }
+                }
+                .Hash { entries: hentries } => {
+                    out.push_byte(BKDB_TAG_HASH)
+                    push_u64_le(mut out, exp_val.to_u64())
+                    bkdb_write_bytes(mut out, e.key.view_of())
+                    push_u32_le(mut out, hentries.len().to_u32())
+                    for he in hentries {
+                        bkdb_write_bytes(mut out, he.0.view_of())
+                        bkdb_write_bytes(mut out, he.1.view_of())
+                        let fexp: i64 = match he.2 { .Some(ms) => ms, .None => -1i64 }
+                        push_u64_le(mut out, fexp.to_u64())
+                    }
+                }
+            }
+        }
+    }
+
+    out.push_byte(BKDB_EOF)
+    let sum = crc64(out.view_of())
+    push_u64_le(mut out, sum)
+    out
+}
+
+/// Decode a native `BKDB0001` snapshot into `st`, verifying its CRC64 checksum.
+pub fn decode_bkdb(mut st: store.Store, data: [u8], now_ms: i64) -> Result<(), str> {
+    if data.len() < 29u64 { return .Err("BKDB file too short") }
+    if data[0] != 66u8 || data[1] != 75u8 || data[2] != 68u8 || data[3] != 66u8
+        || data[4] != 48u8 || data[5] != 48u8 || data[6] != 48u8 || data[7] != 49u8
+    {
+        return .Err("invalid BKDB magic header")
+    }
+    let body_len = data.len() - 8u64
+    let expected_crc = read_u64_le(data, body_len) ?? 0u64
+    let actual = crc64(data[0u64..body_len])
+    if actual != expected_crc {
+        return .Err("BKDB CRC64 checksum mismatch")
+    }
+
+    let pos: u64 = 20u64 // 8 magic + 4 db_count + 8 saved_ms
+    while pos < body_len {
+        let marker = data[pos]
+        pos = pos + 1u64
+        if marker == BKDB_EOF { break }
+        if marker != BKDB_DB_MARKER { return .Err("corrupt BKDB db marker") }
+        let .Some(db32) = read_u32_le(data, pos) else { return .Err("corrupt BKDB db index") }
+        pos = pos + 4u64
+        let .Some(cnt32) = read_u32_le(data, pos) else { return .Err("corrupt BKDB entry count") }
+        pos = pos + 4u64
+        let db_idx = db32.to_u64()
+        for _ in 0u64..cnt32.to_u64() {
+            if pos >= body_len { return .Err("truncated BKDB entry") }
+            let tag = data[pos]
+            pos = pos + 1u64
+            let .Some(exp_u) = read_u64_le(data, pos) else { return .Err("corrupt BKDB expire") }
+            pos = pos + 8u64
+            let exp_i = exp_u.to_i64()
+            let exp_opt: Option<i64> = if exp_i < 0i64 { .None } else { .Some(exp_i) }
+            let .Some(key_b) = bkdb_read_bytes(data, mut pos) else { return .Err("corrupt BKDB key") }
+
+            let payload: store.SnapshotPayload = if tag == BKDB_TAG_STRING {
+                let .Some(v) = bkdb_read_bytes(data, mut pos) else { return .Err("corrupt BKDB string") }
+                .String { data: move v }
+            } else if tag == BKDB_TAG_LIST {
+                let .Some(n32) = read_u32_le(data, pos) else { return .Err("corrupt BKDB list len") }
+                pos = pos + 4u64
+                let items = Vec.with_capacity<std.bytes.Bytes>(n32.to_u64())
+                for _ in 0u64..n32.to_u64() {
+                    let .Some(it) = bkdb_read_bytes(data, mut pos) else { return .Err("corrupt BKDB list item") }
+                    items.push(move it)
+                }
+                .List { items: move items }
+            } else if tag == BKDB_TAG_SET {
+                let .Some(n32) = read_u32_le(data, pos) else { return .Err("corrupt BKDB set len") }
+                pos = pos + 4u64
+                let members = Vec.with_capacity<std.bytes.Bytes>(n32.to_u64())
+                for _ in 0u64..n32.to_u64() {
+                    let .Some(m) = bkdb_read_bytes(data, mut pos) else { return .Err("corrupt BKDB set member") }
+                    members.push(move m)
+                }
+                .Set { members: move members }
+            } else if tag == BKDB_TAG_ZSET {
+                let .Some(n32) = read_u32_le(data, pos) else { return .Err("corrupt BKDB zset len") }
+                pos = pos + 4u64
+                let items = Vec.with_capacity<(std.bytes.Bytes, f64)>(n32.to_u64())
+                for _ in 0u64..n32.to_u64() {
+                    let .Some(m) = bkdb_read_bytes(data, mut pos) else { return .Err("corrupt BKDB zset member") }
+                    let .Some(bits) = read_u64_le(data, pos) else { return .Err("corrupt BKDB zset score") }
+                    pos = pos + 8u64
+                    items.push((move m, f64.from_bits(bits)))
+                }
+                .ZSet { items: move items }
+            } else if tag == BKDB_TAG_HASH {
+                let .Some(n32) = read_u32_le(data, pos) else { return .Err("corrupt BKDB hash len") }
+                pos = pos + 4u64
+                let hentries = Vec.with_capacity<(std.bytes.Bytes, std.bytes.Bytes, Option<i64>)>(n32.to_u64())
+                for _ in 0u64..n32.to_u64() {
+                    let .Some(f) = bkdb_read_bytes(data, mut pos) else { return .Err("corrupt BKDB hash field") }
+                    let .Some(v) = bkdb_read_bytes(data, mut pos) else { return .Err("corrupt BKDB hash val") }
+                    let .Some(fu) = read_u64_le(data, pos) else { return .Err("corrupt BKDB hash field ttl") }
+                    pos = pos + 8u64
+                    let fi = fu.to_i64()
+                    let fopt: Option<i64> = if fi < 0i64 { .None } else { .Some(fi) }
+                    hentries.push((move f, move v, fopt))
+                }
+                .Hash { entries: move hentries }
+            } else {
+                return .Err("unknown BKDB entry tag")
+            }
+
+            st.import_entry(db_idx, store.SnapshotEntry {
+                key: move key_b
+                expire_at_ms: exp_opt
+                payload: move payload
+            }, now_ms)
+        }
+    }
+    .Ok(())
+}

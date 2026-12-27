@@ -34,6 +34,17 @@ pub struct Config {
     pub slowlog_max_len: u64 = 128u64
     pub log_level: str = "info"
     pub requirepass: Option<str> = .None
+    // Persistence & Valkey compatibility mode
+    pub valkey_compat: bool = true
+    pub snapshot_format: str = "rdb" // "rdb" (Valkey RDB v11) or "bkdb" (native fast binary)
+    pub dir: str = "."
+    pub dbfilename: str = "dump.rdb"
+    pub appendonly: bool = false
+    pub appendfilename: str = "appendonly.aof"
+    pub appendfsync: str = "everysec" // "always" | "everysec" | "no"
+    // Memory limit & eviction policy
+    pub maxmemory: u64 = 0u64
+    pub maxmemory_policy: str = "noeviction"
 }
 
 pub fn Config.default() -> Config {
@@ -178,6 +189,19 @@ pub fn validate(config: Config) fails { Error } {
     if config.max_resp_depth < 8u32 {
         fail Error { detail: "config error: max_resp_depth must be >= 8" }
     }
+    if config.snapshot_format != "rdb" && config.snapshot_format != "bkdb" {
+        fail Error { detail: "config error: snapshot_format must be 'rdb' or 'bkdb'" }
+    }
+    if config.appendfsync != "always" && config.appendfsync != "everysec" && config.appendfsync != "no" {
+        fail Error { detail: "config error: appendfsync must be 'always', 'everysec', or 'no'" }
+    }
+    let mp = config.maxmemory_policy
+    if mp != "noeviction" && mp != "allkeys-lru" && mp != "volatile-lru"
+        && mp != "allkeys-lfu" && mp != "volatile-lfu"
+        && mp != "allkeys-random" && mp != "volatile-random" && mp != "volatile-ttl"
+    {
+        fail Error { detail: "config error: unsupported maxmemory_policy '${mp}'" }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -214,8 +238,27 @@ priv fn apply_kv_int(mut cfg: Config, key: str, v: i64) fails { Error } {
     } else if key == "slowlog_max_len" || key == "slowlog-max-len" {
         if v < 0i64 { fail Error { detail: "invalid slowlog_max_len: ${v}" } }
         cfg.slowlog_max_len = v.to_u64()
+    } else if key == "maxmemory" {
+        if v < 0i64 { fail Error { detail: "invalid maxmemory: ${v}" } }
+        cfg.maxmemory = v.to_u64()
     } else {
         fail Error { detail: "unknown integer config key '${key}'" }
+    }
+}
+
+priv fn apply_kv_bool(mut cfg: Config, key: str, v: bool) fails { Error } {
+    if key == "valkey_compat" || key == "valkey-compat" {
+        cfg.valkey_compat = v
+        if !v && cfg.snapshot_format == "rdb" {
+            cfg.snapshot_format = "bkdb"
+            if cfg.dbfilename == "dump.rdb" {
+                cfg.dbfilename = "dump.bkdb"
+            }
+        }
+    } else if key == "appendonly" {
+        cfg.appendonly = v
+    } else {
+        fail Error { detail: "unknown boolean config key '${key}'" }
     }
 }
 
@@ -226,6 +269,33 @@ priv fn apply_kv_str(mut cfg: Config, key: str, v: str) fails { Error } {
         cfg.log_level = v.clone()
     } else if key == "requirepass" {
         if v.len() == 0u64 { cfg.requirepass = .None } else { cfg.requirepass = .Some(v.clone()) }
+    } else if key == "dir" {
+        cfg.dir = v.clone()
+    } else if key == "dbfilename" {
+        cfg.dbfilename = v.clone()
+    } else if key == "snapshot_format" || key == "snapshot-format" {
+        cfg.snapshot_format = to_ascii_lower(v)
+        if cfg.snapshot_format == "bkdb" && cfg.dbfilename == "dump.rdb" {
+            cfg.dbfilename = "dump.bkdb"
+        }
+    } else if key == "appendfilename" {
+        cfg.appendfilename = v.clone()
+    } else if key == "appendfsync" {
+        cfg.appendfsync = to_ascii_lower(v)
+    } else if key == "appendonly" {
+        let lv = to_ascii_lower(v)
+        cfg.appendonly = lv == "yes" || lv == "true" || lv == "1"
+    } else if key == "valkey_compat" || key == "valkey-compat" {
+        let lv = to_ascii_lower(v)
+        let b = lv == "yes" || lv == "true" || lv == "1"
+        apply_kv_bool(mut cfg, "valkey_compat", b)?
+    } else if key == "maxmemory_policy" || key == "maxmemory-policy" {
+        cfg.maxmemory_policy = to_ascii_lower(v)
+    } else if key == "maxmemory" {
+        let .Some(sz) = parse_byte_size(v) else {
+            fail Error { detail: "invalid byte size for 'maxmemory': '${v}'" }
+        }
+        cfg.maxmemory = sz
     } else if key == "proto_max_bulk_len" || key == "proto-max-bulk-len" {
         let .Some(sz) = parse_byte_size(v) else {
             fail Error { detail: "invalid byte size for '${key}': '${v}'" }
@@ -252,6 +322,7 @@ priv fn parse_toml_config(text: str) -> Config fails { Error } {
                 match e.value {
                     .Str { v } => apply_kv_str(mut cfg, e.key, v)?
                     .Int { v } => apply_kv_int(mut cfg, e.key, v)?
+                    .Bool { v } => apply_kv_bool(mut cfg, e.key, v)?
                     _ => fail Error { detail: "TOML key '${e.key}' has unsupported value type" }
                 }
             }
@@ -275,7 +346,11 @@ priv fn parse_yaml_config(text: str) -> Config fails { Error } {
         validate(cfg)?
         return cfg
     }
-    let str_keys: [str; 4] = ["bind", "log_level", "loglevel", "requirepass"]
+    let str_keys: [str; 12] = [
+        "bind", "log_level", "loglevel", "requirepass",
+        "dir", "dbfilename", "snapshot_format", "snapshot-format",
+        "appendfilename", "appendfsync", "maxmemory_policy", "maxmemory-policy",
+    ]
     for k in str_keys {
         if doc.get(root, k) is .Some(nid) {
             if doc.as_str(nid) is .Some(sv) {
@@ -283,6 +358,23 @@ priv fn parse_yaml_config(text: str) -> Config fails { Error } {
             } else {
                 fail Error { detail: "YAML key '${k}' must be a string" }
             }
+        }
+    }
+    let bool_keys: [str; 3] = ["valkey_compat", "valkey-compat", "appendonly"]
+    for k in bool_keys {
+        if doc.get(root, k) is .Some(nid) {
+            if doc.as_bool(nid) is .Some(bv) {
+                apply_kv_bool(mut cfg, k, bv)?
+            } else if doc.as_str(nid) is .Some(sv) {
+                apply_kv_str(mut cfg, k, sv)?
+            }
+        }
+    }
+    if doc.get(root, "maxmemory") is .Some(nid) {
+        if doc.as_i64(nid) is .Some(iv) {
+            apply_kv_int(mut cfg, "maxmemory", iv)?
+        } else if doc.as_str(nid) is .Some(sv) {
+            apply_kv_str(mut cfg, "maxmemory", sv)?
         }
     }
     let int_keys: [str; 16] = [
@@ -350,6 +442,28 @@ priv fn parse_json_config(text: str) -> Config fails { Error } {
                             } else {
                                 err_msg = .Some("invalid byte size for '${key}': '${sv}'")
                             }
+                        } else if key == "dir" { cfg.dir = sv }
+                        else if key == "dbfilename" { cfg.dbfilename = sv }
+                        else if key == "snapshot_format" || key == "snapshot-format" {
+                            cfg.snapshot_format = to_ascii_lower(sv)
+                            if cfg.snapshot_format == "bkdb" && cfg.dbfilename == "dump.rdb" { cfg.dbfilename = "dump.bkdb" }
+                        } else if key == "appendfilename" { cfg.appendfilename = sv }
+                        else if key == "appendfsync" { cfg.appendfsync = to_ascii_lower(sv) }
+                        else if key == "maxmemory_policy" || key == "maxmemory-policy" { cfg.maxmemory_policy = to_ascii_lower(sv) }
+                        else if key == "maxmemory" {
+                            if parse_byte_size(sv) is .Some(sz) { cfg.maxmemory = sz }
+                            else { err_msg = .Some("invalid byte size for 'maxmemory': '${sv}'") }
+                        }
+                    }
+                    .Bool => {
+                        let bv = f.value.as_bool()?
+                        if key == "appendonly" { cfg.appendonly = bv }
+                        else if key == "valkey_compat" || key == "valkey-compat" {
+                            cfg.valkey_compat = bv
+                            if !bv && cfg.snapshot_format == "rdb" {
+                                cfg.snapshot_format = "bkdb"
+                                if cfg.dbfilename == "dump.rdb" { cfg.dbfilename = "dump.bkdb" }
+                            }
                         }
                     }
                     .Number => {
@@ -364,6 +478,7 @@ priv fn parse_json_config(text: str) -> Config fails { Error } {
                         else if key == "max_resp_depth" && iv >= 8i64 { cfg.max_resp_depth = iv.to_u32() }
                         else if key == "slowlog_log_slower_than_us" || key == "slowlog-log-slower-than" { cfg.slowlog_log_slower_than_us = iv }
                         else if (key == "slowlog_max_len" || key == "slowlog-max-len") && iv >= 0i64 { cfg.slowlog_max_len = iv.to_u64() }
+                        else if key == "maxmemory" && iv >= 0i64 { cfg.maxmemory = iv.to_u64() }
                     }
                     .Null => {
                         if key == "requirepass" { cfg.requirepass = .None }
@@ -499,6 +614,30 @@ priv fn parse_conf_config(text: str) -> Config fails { Error } {
                 cfg.log_level = val
             } else if key == "requirepass" {
                 if val.len() == 0u64 { cfg.requirepass = .None } else { cfg.requirepass = .Some(val) }
+            } else if key == "dir" {
+                cfg.dir = val
+            } else if key == "dbfilename" {
+                cfg.dbfilename = val
+            } else if key == "snapshot-format" || key == "snapshot_format" {
+                cfg.snapshot_format = to_ascii_lower(val)
+                if cfg.snapshot_format == "bkdb" && cfg.dbfilename == "dump.rdb" { cfg.dbfilename = "dump.bkdb" }
+            } else if key == "valkey-compat" || key == "valkey_compat" {
+                let lv = to_ascii_lower(val)
+                apply_kv_bool(mut cfg, "valkey_compat", lv == "yes" || lv == "true" || lv == "1")?
+            } else if key == "appendonly" {
+                let lv = to_ascii_lower(val)
+                cfg.appendonly = lv == "yes" || lv == "true" || lv == "1"
+            } else if key == "appendfilename" {
+                cfg.appendfilename = val
+            } else if key == "appendfsync" {
+                cfg.appendfsync = to_ascii_lower(val)
+            } else if key == "maxmemory" {
+                let .Some(sz) = parse_byte_size(val) else {
+                    fail Error { detail: "valkey.conf line ${line_no}: invalid maxmemory '${val}'" }
+                }
+                cfg.maxmemory = sz
+            } else if key == "maxmemory-policy" || key == "maxmemory_policy" {
+                cfg.maxmemory_policy = to_ascii_lower(val)
             }
         }
         if i < n { i = i + 1u64 }

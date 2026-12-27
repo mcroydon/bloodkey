@@ -1,0 +1,88 @@
+/// Unit tests for CRC64, Valkey RDB v11, native BKDB0001, DUMP/RESTORE, AOF rewrite/replay, and eviction.
+namespace persist
+
+test "CRC64 matches standard Valkey/Jones check value for '123456789'" {
+    let b = resp.bytes_from_str("123456789")
+    assert crc64(b.view_of()) == 0xe9c6_d914_c4b8_d9cau64
+}
+
+test "Valkey RDB v11 and native BKDB0001 lossless round-trip across all 5 types" {
+    provide { std.sys.Clock.Test } {
+        let now_ms: i64 = 1_700_000_000_000i64
+        let src = store.Store.new(4u32)
+        let _ = src.set_string(0u64, store.Key.from_str("s:1"), resp.bytes_from_str("hello-rdb"), store.SetOptions { expire: .AtMs { at_ms: now_ms + 60_000i64 } }, now_ms)
+        let _ = src.lpush_or_rpush(0u64, store.Key.from_str("l:1"), [resp.bytes_from_str("a"), resp.bytes_from_str("b")], .Right, false, now_ms)
+        let _ = src.sadd(0u64, store.Key.from_str("set:1"), [resp.bytes_from_str("x"), resp.bytes_from_str("y")], now_ms)
+        let _ = src.hset(0u64, store.Key.from_str("h:1"), [(resp.bytes_from_str("f1"), resp.bytes_from_str("v1")), (resp.bytes_from_str("f2"), resp.bytes_from_str("v2"))], now_ms)
+        let _ = src.hexpire_fields(0u64, store.Key.from_str("h:1"), [resp.bytes_from_str("f1")], now_ms + 30_000i64, .None, now_ms)
+        let _ = src.zadd(1u64, store.Key.from_str("z:1"), [(10.5, resp.bytes_from_str("m1")), (25.0, resp.bytes_from_str("m2"))], store.ZAddOptions {}, now_ms)
+
+        // 1. Valkey RDB v11 round-trip
+        let rdb_bytes = encode_rdb(mut src, now_ms)
+        let dst_rdb = store.Store.new(4u32)
+        assert decode_rdb(mut dst_rdb, rdb_bytes.view_of(), now_ms) is .Ok(())
+        assert dst_rdb.dbsize(0u64, now_ms) == 4u64
+        assert dst_rdb.dbsize(1u64, now_ms) == 1u64
+        assert dst_rdb.pttl(0u64, store.Key.from_str("s:1"), now_ms) == 60_000i64
+        match dst_rdb.zscore(1u64, store.Key.from_str("z:1"), resp.bytes_from_str("m1").view_of(), now_ms) {
+            .Hit { value } => assert value == 10.5
+            _ => assert false
+        }
+
+        // Corrupt 1 byte in RDB -> CRC64 must reject!
+        let bad = rdb_bytes.clone()
+        let bad_v = std.bytes.Bytes.with_capacity(bad.len())
+        let bv = bad.view_of()
+        for i in 0u64..bv.len() {
+            bad_v.push_byte(if i == 12u64 { bv[i] ^ 255u8 } else { bv[i] })
+        }
+        let dst_bad = store.Store.new(4u32)
+        assert decode_rdb(mut dst_bad, bad_v.view_of(), now_ms) is .Err(_)
+
+        // 2. Native BKDB0001 round-trip (including Valkey 8/9 per-field Hash TTL!)
+        let bkdb_bytes = encode_bkdb(mut src, now_ms)
+        let dst_bk = store.Store.new(4u32)
+        assert decode_bkdb(mut dst_bk, bkdb_bytes.view_of(), now_ms) is .Ok(())
+        assert dst_bk.dbsize(0u64, now_ms) == 4u64
+        assert dst_bk.dbsize(1u64, now_ms) == 1u64
+        // Verify per-field TTL survived in BKDB
+        let fttls = dst_bk.hfield_ttl_op(0u64, store.Key.from_str("h:1"), [resp.bytes_from_str("f1"), resp.bytes_from_str("f2")], 1u8, now_ms)
+        match fttls {
+            .Ok { results } => {
+                assert results.len() == 2u64 && results[0] == 30_000i64 && results[1] == -1i64
+            }
+            _ => assert false
+        }
+
+        // 3. DUMP / RESTORE single-key round-trip
+        let .Some(ent) = src.export_key(1u64, store.Key.from_str("z:1"), now_ms) else { assert false; return }
+        let dumped = dump_encode(ent)
+        assert dump_decode(dumped.view_of()) is .Ok(.ZSet { .. })
+
+        // 4. AOF rewrite + replay round-trip
+        let aof_bytes = encode_aof_rewrite(mut src, now_ms)
+        let dst_aof = store.Store.new(4u32)
+        let replayed = replay_aof_bytes(mut dst_aof, aof_bytes.view_of())
+        assert replayed >= 6u64
+        assert dst_aof.dbsize(0u64, now_ms) == 4u64
+        assert dst_aof.dbsize(1u64, now_ms) == 1u64
+    }
+}
+
+test "maxmemory eviction enforces noeviction and allkeys-lru" {
+    provide { std.sys.Clock.Test } {
+        let st = store.Store.new(2u32)
+        let big = std.bytes.Bytes.with_capacity(512u64)
+        for _ in 0u64..512u64 { big.push_byte(65u8) }
+        let _ = st.set_string(0u64, store.Key.from_str("k1"), big.clone(), store.SetOptions {}, 100i64)
+        let _ = st.set_string(0u64, store.Key.from_str("k2"), big.clone(), store.SetOptions {}, 200i64)
+        let _ = st.set_string(0u64, store.Key.from_str("k3"), big.clone(), store.SetOptions {}, 300i64)
+        assert st.total_memory_bytes(350i64) > 1500u64
+        // noeviction returns false when over budget
+        assert !st.enforce_maxmemory(1000u64, .NoEviction, 350i64)
+        // allkeys-lru evicts oldest keys until under budget
+        assert st.enforce_maxmemory(1000u64, .AllKeysLru, 350i64)
+        assert st.evicted_keys >= 2u64
+        assert st.total_memory_bytes(350i64) <= 1000u64
+    }
+}

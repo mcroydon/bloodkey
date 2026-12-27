@@ -1,0 +1,143 @@
+/// Persistence command handlers (`SAVE`, `BGSAVE`, `LASTSAVE`, `BGREWRITEAOF`, `DUMP`, `RESTORE`)
+/// wired inside the server reactor with filesystem access via `pkg/persist`.
+namespace server
+
+/// Returns `true` if `cmd` was handled as a persistence/serialization command.
+priv fn try_handle_persist_cmd(
+    mut st: store.Store,
+    mut opts: dispatch.RuntimeOptions,
+    mut aof: persist.AofWriter,
+    mut slots: Vec<ClientSlot>,
+    sidx: u64,
+    cmd: str,
+    args: [std.bytes.Bytes],
+    now_ms: i64,
+) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    if !slots[sidx].session.authed || slots[sidx].session.in_multi || slots[sidx].session.is_subscribed() {
+        return false
+    }
+    let proto = slots[sidx].session.proto
+    let db = slots[sidx].session.db
+
+    if cmd == "SAVE" || cmd == "BGSAVE" {
+        if cmd == "SAVE" && args.len() != 1u64 {
+            resp.encode_error(mut slots[sidx].tx, "ERR wrong number of arguments for 'save' command")
+            return true
+        }
+        let fmt = persist.parse_snapshot_format(opts.snapshot_format)
+        match persist.save_snapshot(mut st, opts.dir, opts.dbfilename, fmt, now_ms) {
+            .Ok(_) => {
+                let (sec, _) = store.now_wall_sec_usec()
+                opts.last_save_sec = sec
+                if cmd == "SAVE" {
+                    resp.encode_ok(mut slots[sidx].tx)
+                } else {
+                    resp.encode_simple(mut slots[sidx].tx, "Background saving started")
+                }
+            }
+            .Err(msg) => resp.encode_error(mut slots[sidx].tx, "ERR ${msg}")
+        }
+        return true
+    }
+
+    if cmd == "LASTSAVE" {
+        if args.len() != 1u64 {
+            resp.encode_error(mut slots[sidx].tx, "ERR wrong number of arguments for 'lastsave' command")
+            return true
+        }
+        resp.encode_int(mut slots[sidx].tx, opts.last_save_sec)
+        return true
+    }
+
+    if cmd == "BGREWRITEAOF" {
+        if args.len() != 1u64 {
+            resp.encode_error(mut slots[sidx].tx, "ERR wrong number of arguments for 'bgrewriteaof' command")
+            return true
+        }
+        match persist.rewrite_aof(mut st, opts.dir, opts.appendfilename, now_ms) {
+            .Ok(_) => {
+                aof.pending.clear()
+                aof.has_db = false
+                resp.encode_simple(mut slots[sidx].tx, "Background append only file rewriting started")
+            }
+            .Err(msg) => resp.encode_error(mut slots[sidx].tx, "ERR ${msg}")
+        }
+        return true
+    }
+
+    if cmd == "DUMP" {
+        if args.len() != 2u64 {
+            resp.encode_error(mut slots[sidx].tx, "ERR wrong number of arguments for 'dump' command")
+            return true
+        }
+        match st.export_key(db, store.Key.from_slice(args[1].view_of()), now_ms) {
+            .Some(ent) => {
+                let dumped = persist.dump_encode(ent)
+                resp.encode_bulk_slice(mut slots[sidx].tx, dumped.view_of())
+            }
+            .None => resp.encode_null(mut slots[sidx].tx, proto)
+        }
+        return true
+    }
+
+    if cmd == "RESTORE" {
+        // RESTORE key ttl serialized-value [REPLACE] [ABSTTL]
+        if args.len() < 4u64 {
+            resp.encode_error(mut slots[sidx].tx, "ERR wrong number of arguments for 'restore' command")
+            return true
+        }
+        let .Some(ttl) = resp.parse_i64_strict(args[2].view_of()) else {
+            resp.encode_error(mut slots[sidx].tx, "ERR value is not an integer or out of range")
+            return true
+        }
+        if ttl < 0i64 {
+            resp.encode_error(mut slots[sidx].tx, "ERR Invalid TTL value, must be >= 0")
+            return true
+        }
+        let replace = false
+        let absttl = false
+        let i: u64 = 4u64
+        while i < args.len() {
+            let tok = args[i].view_of()
+            if resp.bytes_eq_ascii_ci(tok, "REPLACE") { replace = true; i = i + 1u64 }
+            else if resp.bytes_eq_ascii_ci(tok, "ABSTTL") { absttl = true; i = i + 1u64 }
+            else if resp.bytes_eq_ascii_ci(tok, "IDLETIME") || resp.bytes_eq_ascii_ci(tok, "FREQ") {
+                if i + 1u64 >= args.len() {
+                    resp.encode_error(mut slots[sidx].tx, "ERR syntax error")
+                    return true
+                }
+                i = i + 2u64
+            } else {
+                resp.encode_error(mut slots[sidx].tx, "ERR syntax error")
+                return true
+            }
+        }
+        let key = store.Key.from_slice(args[1].view_of())
+        if !replace && st.exists_key(db, key, now_ms) {
+            resp.encode_error(mut slots[sidx].tx, "BUSYKEY Target key name already exists.")
+            return true
+        }
+        match persist.dump_decode(args[3].view_of()) {
+            .Err(msg) => resp.encode_error(mut slots[sidx].tx, msg)
+            .Ok(payload) => {
+                let exp_opt: Option<i64> = if ttl == 0i64 {
+                    .None
+                } else if absttl {
+                    .Some(ttl)
+                } else {
+                    .Some(now_ms + ttl)
+                }
+                st.import_entry(db, store.SnapshotEntry {
+                    key: args[1].clone()
+                    expire_at_ms: exp_opt
+                    payload: move payload
+                }, now_ms)
+                aof.append_cmd(db, args, now_ms)
+                resp.encode_ok(mut slots[sidx].tx)
+            }
+        }
+        return true
+    }
+
+    false
+}
