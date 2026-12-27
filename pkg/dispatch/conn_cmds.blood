@@ -1,0 +1,335 @@
+/// Connection, authentication, and server introspection command handlers.
+namespace dispatch
+
+priv fn err_arity(mut out: std.bytes.Bytes, cmd: str) {
+    resp.encode_error(mut out, "ERR wrong number of arguments for '${cmd}' command")
+}
+
+priv fn err_syntax(mut out: std.bytes.Bytes) {
+    resp.encode_error(mut out, "ERR syntax error")
+}
+
+priv fn err_not_int(mut out: std.bytes.Bytes) {
+    resp.encode_error(mut out, "ERR value is not an integer or out of range")
+}
+
+priv fn err_not_float(mut out: std.bytes.Bytes) {
+    resp.encode_error(mut out, "ERR value is not a valid float")
+}
+
+priv fn err_overflow(mut out: std.bytes.Bytes) {
+    resp.encode_error(mut out, "ERR increment or decrement would overflow")
+}
+
+priv fn err_wrongtype(mut out: std.bytes.Bytes) {
+    resp.encode_error(mut out, "WRONGTYPE Operation against a key holding the wrong kind of value")
+}
+
+priv fn handle_ping(sess: Session, args: [std.bytes.Bytes], mut out: std.bytes.Bytes) {
+    if args.len() == 1u64 {
+        resp.encode_pong(mut out)
+    } else if args.len() == 2u64 {
+        resp.encode_bulk_slice(mut out, args[1].view_of())
+    } else {
+        err_arity(mut out, "ping")
+    }
+    let _ = sess
+}
+
+priv fn handle_echo(args: [std.bytes.Bytes], mut out: std.bytes.Bytes) {
+    if args.len() != 2u64 {
+        err_arity(mut out, "echo")
+        return
+    }
+    resp.encode_bulk_slice(mut out, args[1].view_of())
+}
+
+priv fn handle_auth(mut sess: Session, opts: RuntimeOpts, args: [std.bytes.Bytes], mut out: std.bytes.Bytes) {
+    if args.len() != 2u64 && args.len() != 3u64 {
+        err_arity(mut out, "auth")
+        return
+    }
+    let .Some(expected) = opts.requirepass else {
+        resp.encode_error(mut out, "ERR AUTH called without any password configured for the default user")
+        return
+    }
+    let pass_idx: u64 = if args.len() == 3u64 { 2u64 } else { 1u64 }
+    if args.len() == 3u64 && !resp.bytes_eq_ascii_ci(args[1].view_of(), "default") {
+        resp.encode_error(mut out, "WRONGPASS invalid username-password pair or user is disabled.")
+        return
+    }
+    if constant_time_eq(args[pass_idx].view_of(), expected) {
+        sess.authed = true
+        resp.encode_ok(mut out)
+    } else {
+        resp.encode_error(mut out, "WRONGPASS invalid username-password pair or user is disabled.")
+    }
+}
+
+priv fn handle_hello(mut sess: Session, opts: RuntimeOpts, args: [std.bytes.Bytes], mut out: std.bytes.Bytes) {
+    let target_proto = sess.proto
+    let i: u64 = 1u64
+    if i < args.len() {
+        let .Some(pv) = resp.parse_i64_strict(args[i].view_of()) else {
+            resp.encode_error(mut out, "ERR Protocol version is not an integer or out of range")
+            return
+        }
+        if pv == 2i64 {
+            target_proto = .Resp2
+        } else if pv == 3i64 {
+            target_proto = .Resp3
+        } else {
+            resp.encode_error(mut out, "NOPROTO unsupported protocol version")
+            return
+        }
+        i = i + 1u64
+    }
+    let pending_name: Option<str> = .None
+    while i < args.len() {
+        let opt = args[i].view_of()
+        if resp.bytes_eq_ascii_ci(opt, "AUTH") {
+            if i + 2u64 >= args.len() {
+                err_syntax(mut out)
+                return
+            }
+            if opts.requirepass is .Some(expected) {
+                if !resp.bytes_eq_ascii_ci(args[i + 1u64].view_of(), "default")
+                    || !constant_time_eq(args[i + 2u64].view_of(), expected)
+                {
+                    resp.encode_error(mut out, "WRONGPASS invalid username-password pair or user is disabled.")
+                    return
+                }
+                sess.authed = true
+            }
+            i = i + 3u64
+        } else if resp.bytes_eq_ascii_ci(opt, "SETNAME") {
+            if i + 1u64 >= args.len() {
+                err_syntax(mut out)
+                return
+            }
+            pending_name = .Some(resp.bytes_to_str_lossy(args[i + 1u64].view_of()))
+            i = i + 2u64
+        } else {
+            err_syntax(mut out)
+            return
+        }
+    }
+    if !sess.authed {
+        resp.encode_error(mut out, "NOAUTH Authentication required.")
+        return
+    }
+    sess.proto = target_proto
+    if pending_name is .Some(nm) {
+        sess.name = nm
+    }
+    let proto_num: i64 = match sess.proto {
+        .Resp2 => 2i64
+        .Resp3 => 3i64
+    }
+    let entries: Vec<resp.RespPair> = []
+    entries.push(resp.RespPair { key: .BulkString { data: resp.bytes_from_str("server") }, val: .BulkString { data: resp.bytes_from_str("valkey") } })
+    entries.push(resp.RespPair { key: .BulkString { data: resp.bytes_from_str("version") }, val: .BulkString { data: resp.bytes_from_str(VALKEY_COMPAT_VERSION) } })
+    entries.push(resp.RespPair { key: .BulkString { data: resp.bytes_from_str("proto") }, val: .Integer { value: proto_num } })
+    entries.push(resp.RespPair { key: .BulkString { data: resp.bytes_from_str("id") }, val: .Integer { value: sess.id.to_i64() } })
+    entries.push(resp.RespPair { key: .BulkString { data: resp.bytes_from_str("mode") }, val: .BulkString { data: resp.bytes_from_str("standalone") } })
+    entries.push(resp.RespPair { key: .BulkString { data: resp.bytes_from_str("role") }, val: .BulkString { data: resp.bytes_from_str("master") } })
+    entries.push(resp.RespPair { key: .BulkString { data: resp.bytes_from_str("modules") }, val: .Array { items: [] } })
+    resp.encode_value(mut out, .Map { entries: move entries }, sess.proto)
+}
+
+priv fn handle_select(mut sess: Session, st: store.Store, args: [std.bytes.Bytes], mut out: std.bytes.Bytes) {
+    if args.len() != 2u64 {
+        err_arity(mut out, "select")
+        return
+    }
+    let .Some(idx) = resp.parse_i64_strict(args[1].view_of()) else {
+        err_not_int(mut out)
+        return
+    }
+    if idx < 0i64 || idx.to_u64() >= st.dbs.len() {
+        resp.encode_error(mut out, "ERR DB index is out of range")
+        return
+    }
+    sess.db = idx.to_u64()
+    resp.encode_ok(mut out)
+}
+
+priv fn handle_client(mut sess: Session, args: [std.bytes.Bytes], mut out: std.bytes.Bytes) {
+    if args.len() < 2u64 {
+        err_arity(mut out, "client")
+        return
+    }
+    let sub = args[1].view_of()
+    if resp.bytes_eq_ascii_ci(sub, "ID") {
+        if args.len() != 2u64 { err_arity(mut out, "client|id"); return }
+        resp.encode_int(mut out, sess.id.to_i64())
+    } else if resp.bytes_eq_ascii_ci(sub, "GETNAME") {
+        if args.len() != 2u64 { err_arity(mut out, "client|getname"); return }
+        if sess.name.len() == 0u64 {
+            resp.encode_null(mut out, sess.proto)
+        } else {
+            resp.encode_bulk_str(mut out, sess.name)
+        }
+    } else if resp.bytes_eq_ascii_ci(sub, "SETNAME") {
+        if args.len() != 3u64 { err_arity(mut out, "client|setname"); return }
+        let nv = args[2].view_of()
+        for i in 0u64..nv.len() {
+            let b = nv[i]
+            if b <= 32u8 || b == 127u8 {
+                resp.encode_error(mut out, "ERR Client names cannot contain spaces, newlines or special characters.")
+                return
+            }
+        }
+        sess.name = resp.bytes_to_str_lossy(nv)
+        resp.encode_ok(mut out)
+    } else if resp.bytes_eq_ascii_ci(sub, "SETINFO") {
+        // Valkey/redis-py handshake sends CLIENT SETINFO LIB-NAME / LIB-VER
+        if args.len() != 4u64 { err_arity(mut out, "client|setinfo"); return }
+        resp.encode_ok(mut out)
+    } else {
+        resp.encode_error(mut out, "ERR unknown subcommand for CLIENT")
+    }
+}
+
+priv fn handle_command(sess: Session, args: [std.bytes.Bytes], mut out: std.bytes.Bytes) {
+    let cmds = all_commands()
+    if args.len() == 1u64 {
+        resp.encode_array_header(mut out, cmds.len())
+        for m in cmds {
+            encode_command_meta(mut out, m, sess.proto)
+        }
+        return
+    }
+    let sub = args[1].view_of()
+    if resp.bytes_eq_ascii_ci(sub, "COUNT") {
+        resp.encode_int(mut out, cmds.len().to_i64())
+    } else if resp.bytes_eq_ascii_ci(sub, "LIST") {
+        resp.encode_array_header(mut out, cmds.len())
+        for m in cmds {
+            resp.encode_bulk_str(mut out, m.name)
+        }
+    } else if resp.bytes_eq_ascii_ci(sub, "INFO") {
+        let count = if args.len() > 2u64 { args.len() - 2u64 } else { cmds.len() }
+        resp.encode_array_header(mut out, count)
+        if args.len() == 2u64 {
+            for m in cmds {
+                encode_command_meta(mut out, m, sess.proto)
+            }
+        } else {
+            for i in 2u64..args.len() {
+                let target = args[i].view_of()
+                let found = false
+                for m in cmds {
+                    if resp.bytes_eq_ascii_ci(target, m.name) {
+                        encode_command_meta(mut out, m, sess.proto)
+                        found = true
+                        break
+                    }
+                }
+                if !found {
+                    resp.encode_null(mut out, sess.proto)
+                }
+            }
+        }
+    } else {
+        resp.encode_error(mut out, "ERR unknown subcommand for COMMAND")
+    }
+}
+
+priv fn handle_config(mut opts: RuntimeOpts, args: [std.bytes.Bytes], mut out: std.bytes.Bytes) {
+    if args.len() < 2u64 {
+        err_arity(mut out, "config")
+        return
+    }
+    let sub = args[1].view_of()
+    if resp.bytes_eq_ascii_ci(sub, "GET") {
+        if args.len() < 3u64 { err_arity(mut out, "config|get"); return }
+        let pat = args[2].view_of()
+        let pairs: Vec<(str, str)> = []
+        let candidates: [(str, str); 7] = [
+            ("bind", opts.bind.clone())
+            ("port", "${opts.port}")
+            ("databases", "${opts.databases}")
+            ("timeout", "${opts.timeout_secs}")
+            ("maxclients", "${opts.max_clients}")
+            ("proto-max-bulk-len", "${opts.proto_max_bulk_len}")
+            ("loglevel", opts.log_level.clone())
+        ]
+        for pair in candidates {
+            let kb = resp.bytes_from_str(pair.0)
+            if store.glob_match(pat, kb.view_of()) {
+                pairs.push((pair.0.clone(), pair.1.clone()))
+            }
+        }
+        resp.encode_array_header(mut out, pairs.len() * 2u64)
+        for p in pairs {
+            resp.encode_bulk_str(mut out, p.0)
+            resp.encode_bulk_str(mut out, p.1)
+        }
+    } else if resp.bytes_eq_ascii_ci(sub, "SET") {
+        if args.len() < 4u64 || (args.len() % 2u64) != 0u64 {
+            err_arity(mut out, "config|set")
+            return
+        }
+        let i: u64 = 2u64
+        while i + 1u64 < args.len() {
+            let k = args[i].view_of()
+            let v = args[i + 1u64].view_of()
+            if resp.bytes_eq_ascii_ci(k, "timeout") {
+                let .Some(t) = resp.parse_i64_strict(v) else {
+                    resp.encode_error(mut out, "ERR Invalid argument for CONFIG SET 'timeout'")
+                    return
+                }
+                if t < 0i64 {
+                    resp.encode_error(mut out, "ERR Invalid argument for CONFIG SET 'timeout'")
+                    return
+                }
+                opts.timeout_secs = t.to_u64()
+            } else if resp.bytes_eq_ascii_ci(k, "proto-max-bulk-len") {
+                let .Some(sz) = resp.parse_i64_strict(v) else {
+                    resp.encode_error(mut out, "ERR Invalid argument for CONFIG SET 'proto-max-bulk-len'")
+                    return
+                }
+                if sz < 1024i64 {
+                    resp.encode_error(mut out, "ERR Invalid argument for CONFIG SET 'proto-max-bulk-len'")
+                    return
+                }
+                opts.proto_max_bulk_len = sz.to_u64()
+            } else if resp.bytes_eq_ascii_ci(k, "loglevel") {
+                opts.log_level = resp.bytes_to_str_lossy(v)
+            } else {
+                let kn = resp.bytes_to_str_lossy(k)
+                resp.encode_error(mut out, "ERR Unknown or read-only CONFIG parameter: ${kn}")
+                return
+            }
+            i = i + 2u64
+        }
+        resp.encode_ok(mut out)
+    } else {
+        resp.encode_error(mut out, "ERR unknown subcommand for CONFIG")
+    }
+}
+
+priv fn handle_info(st: store.Store, opts: RuntimeOpts, mut out: std.bytes.Bytes) needs { std.sys.Clock } {
+    let (now_sec, _) = store.now_wall_sec_usec()
+    let uptime = if now_sec > st.start_wall_sec { now_sec - st.start_wall_sec } else { 0i64 }
+    let body = std.bytes.Bytes.new()
+    body.push_str("# Server\r\n")
+    body.push_str("valkey_version:${VALKEY_COMPAT_VERSION}\r\n")
+    body.push_str("bloodkey_version:${SERVER_VERSION}\r\n")
+    body.push_str("server_name:bloodkey\r\n")
+    body.push_str("tcp_port:${opts.port}\r\n")
+    body.push_str("uptime_in_seconds:${uptime}\r\n")
+    body.push_str("\r\n# Stats\r\n")
+    body.push_str("total_commands_processed:${st.total_commands_processed}\r\n")
+    body.push_str("expired_keys:${st.expired_keys}\r\n")
+    body.push_str("keyspace_hits:${st.keyspace_hits}\r\n")
+    body.push_str("keyspace_misses:${st.keyspace_misses}\r\n")
+    body.push_str("\r\n# Keyspace\r\n")
+    for i in 0u64..st.dbs.len() {
+        if st.dbs[i].live_count > 0u64 {
+            body.push_str("db${i}:keys=${st.dbs[i].live_count},expires=${st.dbs[i].expire_count}\r\n")
+        }
+    }
+    resp.encode_bulk_slice(mut out, body.view_of())
+}

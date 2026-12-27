@@ -1,0 +1,154 @@
+/// Keyspace and TTL command handlers (DEL, EXISTS, EXPIRE, TTL, KEYS, SCAN, RENAME, COPY, OBJECT).
+namespace dispatch
+
+priv fn handle_del(mut st: store.Store, sess: Session, args: [std.bytes.Bytes], now_ms: i64, mut out: std.bytes.Bytes) {
+    if args.len() < 2u64 { err_arity(mut out, "del"); return }
+    let removed: i64 = 0i64
+    for i in 1u64..args.len() {
+        if st.del_key(sess.db, store.Key.from_slice(args[i].view_of()), now_ms) {
+            removed = removed + 1i64
+        }
+    }
+    resp.encode_int(mut out, removed)
+}
+
+priv fn handle_exists(mut st: store.Store, sess: Session, args: [std.bytes.Bytes], now_ms: i64, mut out: std.bytes.Bytes) {
+    if args.len() < 2u64 { err_arity(mut out, "exists"); return }
+    let count: i64 = 0i64
+    for i in 1u64..args.len() {
+        if st.exists_key(sess.db, store.Key.from_slice(args[i].view_of()), now_ms) {
+            count = count + 1i64
+        }
+    }
+    resp.encode_int(mut out, count)
+}
+
+priv fn handle_expire_family(
+    mut st: store.Store,
+    sess: Session,
+    args: [std.bytes.Bytes],
+    is_ms: bool,
+    is_abs: bool,
+    now_ms: i64,
+    mut out: std.bytes.Bytes,
+) {
+    if args.len() < 3u64 || args.len() > 4u64 {
+        err_arity(mut out, "expire")
+        return
+    }
+    let .Some(val) = resp.parse_i64_strict(args[2].view_of()) else {
+        err_not_int(mut out)
+        return
+    }
+    let flags = store.ExpireFlags.None
+    if args.len() == 4u64 {
+        let f = args[3].view_of()
+        if resp.bytes_eq_ascii_ci(f, "NX") { flags = .Nx }
+        else if resp.bytes_eq_ascii_ci(f, "XX") { flags = .Xx }
+        else if resp.bytes_eq_ascii_ci(f, "GT") { flags = .Gt }
+        else if resp.bytes_eq_ascii_ci(f, "LT") { flags = .Lt }
+        else {
+            resp.encode_error(mut out, "ERR Unsupported option")
+            return
+        }
+    }
+    let at_ms: i64 = if is_abs {
+        if is_ms { val } else { val * 1000i64 }
+    } else {
+        if is_ms { now_ms + val } else { now_ms + val * 1000i64 }
+    }
+    let ok = st.set_expire_at_ms(sess.db, store.Key.from_slice(args[1].view_of()), at_ms, flags, now_ms)
+    resp.encode_int(mut out, if ok { 1i64 } else { 0i64 })
+}
+
+priv fn handle_scan(mut st: store.Store, sess: Session, args: [std.bytes.Bytes], now_ms: i64, mut out: std.bytes.Bytes) {
+    if args.len() < 2u64 { err_arity(mut out, "scan"); return }
+    let .Some(cur_i) = resp.parse_i64_strict(args[1].view_of()) else {
+        resp.encode_error(mut out, "ERR invalid cursor")
+        return
+    }
+    if cur_i < 0i64 {
+        resp.encode_error(mut out, "ERR invalid cursor")
+        return
+    }
+    let match_idx: Option<u64> = .None
+    let type_filter: Option<str> = .None
+    let count_hint: u64 = 10u64
+    let i: u64 = 2u64
+    while i < args.len() {
+        let opt = args[i].view_of()
+        if resp.bytes_eq_ascii_ci(opt, "MATCH") {
+            if i + 1u64 >= args.len() { err_syntax(mut out); return }
+            match_idx = .Some(i + 1u64)
+            i = i + 2u64
+        } else if resp.bytes_eq_ascii_ci(opt, "COUNT") {
+            if i + 1u64 >= args.len() { err_syntax(mut out); return }
+            let .Some(c) = resp.parse_i64_strict(args[i + 1u64].view_of()) else { err_not_int(mut out); return }
+            if c <= 0i64 { err_syntax(mut out); return }
+            count_hint = c.to_u64()
+            i = i + 2u64
+        } else if resp.bytes_eq_ascii_ci(opt, "TYPE") {
+            if i + 1u64 >= args.len() { err_syntax(mut out); return }
+            type_filter = .Some(resp.bytes_to_str_lossy(args[i + 1u64].view_of()))
+            i = i + 2u64
+        } else {
+            err_syntax(mut out)
+            return
+        }
+    }
+    let pat: Option<[u8]> = match match_idx {
+        .Some(mi) => .Some(args[mi].view_of())
+        .None => .None
+    }
+    let (next_cur, keys) = st.scan(sess.db, cur_i.to_u64(), pat, type_filter, count_hint, now_ms)
+    resp.encode_array_header(mut out, 2u64)
+    resp.encode_bulk_str(mut out, "${next_cur}")
+    resp.encode_array_header(mut out, keys.len())
+    for k in keys {
+        resp.encode_bulk_slice(mut out, k.view_of())
+    }
+}
+
+priv fn handle_copy(mut st: store.Store, sess: Session, args: [std.bytes.Bytes], now_ms: i64, mut out: std.bytes.Bytes) {
+    if args.len() < 3u64 { err_arity(mut out, "copy"); return }
+    let dst_db = sess.db
+    let replace = false
+    let i: u64 = 3u64
+    while i < args.len() {
+        let opt = args[i].view_of()
+        if resp.bytes_eq_ascii_ci(opt, "DB") {
+            if i + 1u64 >= args.len() { err_syntax(mut out); return }
+            let .Some(d) = resp.parse_i64_strict(args[i + 1u64].view_of()) else { err_not_int(mut out); return }
+            if d < 0i64 || d.to_u64() >= st.dbs.len() {
+                resp.encode_error(mut out, "ERR DB index is out of range")
+                return
+            }
+            dst_db = d.to_u64()
+            i = i + 2u64
+        } else if resp.bytes_eq_ascii_ci(opt, "REPLACE") {
+            replace = true
+            i = i + 1u64
+        } else {
+            err_syntax(mut out)
+            return
+        }
+    }
+    let src = store.Key.from_slice(args[1].view_of())
+    let dst = store.Key.from_slice(args[2].view_of())
+    let ok = st.copy_key(sess.db, src, dst_db, move dst, replace, now_ms)
+    resp.encode_int(mut out, if ok { 1i64 } else { 0i64 })
+}
+
+priv fn handle_object(mut st: store.Store, sess: Session, args: [std.bytes.Bytes], now_ms: i64, mut out: std.bytes.Bytes) {
+    if args.len() < 2u64 { err_arity(mut out, "object"); return }
+    let sub = args[1].view_of()
+    if resp.bytes_eq_ascii_ci(sub, "ENCODING") {
+        if args.len() != 3u64 { err_arity(mut out, "object|encoding"); return }
+        match st.object_encoding(sess.db, store.Key.from_slice(args[2].view_of()), now_ms) {
+            .Some(enc) => resp.encode_bulk_str(mut out, enc)
+            .None => resp.encode_null(mut out, sess.proto)
+        }
+    } else {
+        resp.encode_error(mut out, "ERR unknown subcommand for OBJECT")
+    }
+}

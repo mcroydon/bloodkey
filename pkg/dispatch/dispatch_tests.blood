@@ -1,0 +1,72 @@
+namespace dispatch
+
+priv fn run_cmd(
+    mut st: store.Store,
+    mut sess: Session,
+    mut opts: RuntimeOpts,
+    parts: [str],
+) -> str needs { std.sys.Clock } {
+    let args: Vec<std.bytes.Bytes> = []
+    for p in parts {
+        args.push(resp.bytes_from_str(p))
+    }
+    let out = std.bytes.Bytes.new()
+    execute(mut st, mut sess, mut opts, args.view_of(), mut out)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+test "PING, ECHO, HELLO 3, and RESP2/RESP3 null replies" {
+    provide { std.sys.Clock.Test } {
+        let st = store.Store.new(16u32)
+        let sess = Session.new(1u64, false)
+        let opts = RuntimeOpts.default()
+
+        assert run_cmd(mut st, mut sess, mut opts, ["PING"]) == "+PONG\r\n"
+        assert run_cmd(mut st, mut sess, mut opts, ["ECHO", "bloodkey"]) == "$8\r\nbloodkey\r\n"
+        assert run_cmd(mut st, mut sess, mut opts, ["GET", "missing"]) == "$-1\r\n"
+
+        let hello3 = run_cmd(mut st, mut sess, mut opts, ["HELLO", "3", "SETNAME", "tester"])
+        assert sess.proto == .Resp3
+        assert sess.name == "tester"
+        assert hello3.byte(0u64) == 37u8 // '%' RESP3 map
+        assert run_cmd(mut st, mut sess, mut opts, ["GET", "missing"]) == "_\r\n"
+        assert run_cmd(mut st, mut sess, mut opts, ["CLIENT", "GETNAME"]) == "$6\r\ntester\r\n"
+    }
+}
+
+test "AUTH gating and constant-time password check" {
+    provide { std.sys.Clock.Test } {
+        let st = store.Store.new(16u32)
+        let opts = RuntimeOpts { requirepass: .Some("topsecret") }
+        let sess = Session.new(2u64, true)
+
+        let denied = run_cmd(mut st, mut sess, mut opts, ["PING"])
+        assert denied == "-NOAUTH Authentication required.\r\n"
+        let bad = run_cmd(mut st, mut sess, mut opts, ["AUTH", "wrong"])
+        assert bad == "-WRONGPASS invalid username-password pair or user is disabled.\r\n"
+        assert run_cmd(mut st, mut sess, mut opts, ["AUTH", "topsecret"]) == "+OK\r\n"
+        assert run_cmd(mut st, mut sess, mut opts, ["PING"]) == "+PONG\r\n"
+    }
+}
+
+test "strings, counters, ranges, TTL, and multi-DB SELECT" {
+    provide { std.sys.Clock.Test } {
+        let st = store.Store.new(16u32)
+        let sess = Session.new(3u64, false)
+        let opts = RuntimeOpts.default()
+
+        assert run_cmd(mut st, mut sess, mut opts, ["SET", "a", "hello", "EX", "10"]) == "+OK\r\n"
+        assert run_cmd(mut st, mut sess, mut opts, ["APPEND", "a", " world"]) == ":11\r\n"
+        assert run_cmd(mut st, mut sess, mut opts, ["GETRANGE", "a", "6", "-1"]) == "$5\r\nworld\r\n"
+        assert run_cmd(mut st, mut sess, mut opts, ["INCR", "n"]) == ":1\r\n"
+        assert run_cmd(mut st, mut sess, mut opts, ["INCRBY", "n", "41"]) == ":42\r\n"
+        assert run_cmd(mut st, mut sess, mut opts, ["DECRBY", "n", "2"]) == ":40\r\n"
+        assert run_cmd(mut st, mut sess, mut opts, ["OBJECT", "ENCODING", "n"]) == "$3\r\nint\r\n"
+        assert run_cmd(mut st, mut sess, mut opts, ["DBSIZE"]) == ":2\r\n"
+
+        assert run_cmd(mut st, mut sess, mut opts, ["SELECT", "1"]) == "+OK\r\n"
+        assert run_cmd(mut st, mut sess, mut opts, ["DBSIZE"]) == ":0\r\n"
+        assert run_cmd(mut st, mut sess, mut opts, ["SELECT", "0"]) == "+OK\r\n"
+        assert run_cmd(mut st, mut sess, mut opts, ["DEL", "a", "n"]) == ":2\r\n"
+    }
+}

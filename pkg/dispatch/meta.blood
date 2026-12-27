@@ -1,0 +1,157 @@
+/// Command metadata, client session state, and runtime options for bloodkey dispatch.
+namespace dispatch
+
+pub const SERVER_VERSION: str = "0.1.0"
+pub const VALKEY_COMPAT_VERSION: str = "8.1.0"
+
+/// Per-connection session state tracked by the server reactor.
+pub struct Session {
+    pub id: u64
+    pub db: u64
+    pub proto: resp.Protocol
+    pub authed: bool
+    pub name: str
+    pub should_close: bool
+}
+
+pub fn Session.new(id: u64, require_auth: bool) -> Session {
+    Session {
+        id
+        db: 0u64
+        proto: .Resp2
+        authed: !require_auth
+        name: ""
+        should_close: false
+    }
+}
+
+/// Pure runtime options mirrored from `config.Config` (no filesystem/env caps needed).
+pub struct RuntimeOpts {
+    pub bind: str = "127.0.0.1"
+    pub port: u16 = 6379u16
+    pub databases: u32 = 16u32
+    pub requirepass: Option<str> = .None
+    pub proto_max_bulk_len: u64 = 536_870_912u64
+    pub client_query_buffer_limit: u64 = 1_073_741_824u64
+    pub max_clients: u32 = 10_000u32
+    pub timeout_secs: u64 = 0u64
+    pub slowlog_log_slower_than_us: i64 = 10_000i64
+    pub slowlog_max_len: u64 = 128u64
+    pub log_level: str = "info"
+}
+
+pub fn RuntimeOpts.default() -> RuntimeOpts {
+    RuntimeOpts {}
+}
+
+/// Command descriptor powering `COMMAND`, `COMMAND COUNT`, `COMMAND LIST`, and `COMMAND INFO`.
+pub struct CommandMeta {
+    pub name: str
+    pub arity: i64
+    pub first_key: i64
+    pub last_key: i64
+    pub step: i64
+    pub is_write: bool
+    pub is_fast: bool
+    pub is_admin: bool
+}
+
+/// Constant-time comparison for password authentication.
+pub fn constant_time_eq(given: [u8], expected: str) -> bool {
+    let n = given.len()
+    let m = expected.len()
+    let diff: u64 = n ^ m
+    let limit = if n < m { n } else { m }
+    for i in 0u64..limit {
+        diff = diff | (given[i] ^ expected.byte(i)).to_u64()
+    }
+    diff == 0u64
+}
+
+pub fn all_commands() -> Vec<CommandMeta> {
+    let cmds: Vec<CommandMeta> = []
+    // Connection & Server
+    cmds.push(CommandMeta { name: "ping", arity: -1, first_key: 0, last_key: 0, step: 0, is_write: false, is_fast: true, is_admin: false })
+    cmds.push(CommandMeta { name: "echo", arity: 2, first_key: 0, last_key: 0, step: 0, is_write: false, is_fast: true, is_admin: false })
+    cmds.push(CommandMeta { name: "hello", arity: -1, first_key: 0, last_key: 0, step: 0, is_write: false, is_fast: true, is_admin: false })
+    cmds.push(CommandMeta { name: "quit", arity: -1, first_key: 0, last_key: 0, step: 0, is_write: false, is_fast: true, is_admin: false })
+    cmds.push(CommandMeta { name: "reset", arity: 1, first_key: 0, last_key: 0, step: 0, is_write: false, is_fast: true, is_admin: false })
+    cmds.push(CommandMeta { name: "auth", arity: -2, first_key: 0, last_key: 0, step: 0, is_write: false, is_fast: true, is_admin: false })
+    cmds.push(CommandMeta { name: "select", arity: 2, first_key: 0, last_key: 0, step: 0, is_write: false, is_fast: true, is_admin: false })
+    cmds.push(CommandMeta { name: "client", arity: -2, first_key: 0, last_key: 0, step: 0, is_write: false, is_fast: false, is_admin: true })
+    cmds.push(CommandMeta { name: "command", arity: -1, first_key: 0, last_key: 0, step: 0, is_write: false, is_fast: false, is_admin: false })
+    cmds.push(CommandMeta { name: "dbsize", arity: 1, first_key: 0, last_key: 0, step: 0, is_write: false, is_fast: true, is_admin: false })
+    cmds.push(CommandMeta { name: "flushdb", arity: -1, first_key: 0, last_key: 0, step: 0, is_write: true, is_fast: false, is_admin: true })
+    cmds.push(CommandMeta { name: "flushall", arity: -1, first_key: 0, last_key: 0, step: 0, is_write: true, is_fast: false, is_admin: true })
+    cmds.push(CommandMeta { name: "swapdb", arity: 3, first_key: 0, last_key: 0, step: 0, is_write: true, is_fast: true, is_admin: true })
+    cmds.push(CommandMeta { name: "time", arity: 1, first_key: 0, last_key: 0, step: 0, is_write: false, is_fast: true, is_admin: false })
+    cmds.push(CommandMeta { name: "info", arity: -1, first_key: 0, last_key: 0, step: 0, is_write: false, is_fast: false, is_admin: false })
+    cmds.push(CommandMeta { name: "config", arity: -2, first_key: 0, last_key: 0, step: 0, is_write: false, is_fast: false, is_admin: true })
+    // Strings
+    cmds.push(CommandMeta { name: "set", arity: -3, first_key: 1, last_key: 1, step: 1, is_write: true, is_fast: false, is_admin: false })
+    cmds.push(CommandMeta { name: "get", arity: 2, first_key: 1, last_key: 1, step: 1, is_write: false, is_fast: true, is_admin: false })
+    cmds.push(CommandMeta { name: "getdel", arity: 2, first_key: 1, last_key: 1, step: 1, is_write: true, is_fast: true, is_admin: false })
+    cmds.push(CommandMeta { name: "getex", arity: -2, first_key: 1, last_key: 1, step: 1, is_write: true, is_fast: true, is_admin: false })
+    cmds.push(CommandMeta { name: "getset", arity: 3, first_key: 1, last_key: 1, step: 1, is_write: true, is_fast: true, is_admin: false })
+    cmds.push(CommandMeta { name: "mget", arity: -2, first_key: 1, last_key: -1, step: 1, is_write: false, is_fast: true, is_admin: false })
+    cmds.push(CommandMeta { name: "mset", arity: -3, first_key: 1, last_key: -1, step: 2, is_write: true, is_fast: false, is_admin: false })
+    cmds.push(CommandMeta { name: "msetnx", arity: -3, first_key: 1, last_key: -1, step: 2, is_write: true, is_fast: false, is_admin: false })
+    cmds.push(CommandMeta { name: "setnx", arity: 3, first_key: 1, last_key: 1, step: 1, is_write: true, is_fast: true, is_admin: false })
+    cmds.push(CommandMeta { name: "setex", arity: 4, first_key: 1, last_key: 1, step: 1, is_write: true, is_fast: false, is_admin: false })
+    cmds.push(CommandMeta { name: "psetex", arity: 4, first_key: 1, last_key: 1, step: 1, is_write: true, is_fast: false, is_admin: false })
+    cmds.push(CommandMeta { name: "append", arity: 3, first_key: 1, last_key: 1, step: 1, is_write: true, is_fast: true, is_admin: false })
+    cmds.push(CommandMeta { name: "strlen", arity: 2, first_key: 1, last_key: 1, step: 1, is_write: false, is_fast: true, is_admin: false })
+    cmds.push(CommandMeta { name: "getrange", arity: 4, first_key: 1, last_key: 1, step: 1, is_write: false, is_fast: false, is_admin: false })
+    cmds.push(CommandMeta { name: "substr", arity: 4, first_key: 1, last_key: 1, step: 1, is_write: false, is_fast: false, is_admin: false })
+    cmds.push(CommandMeta { name: "setrange", arity: 4, first_key: 1, last_key: 1, step: 1, is_write: true, is_fast: false, is_admin: false })
+    cmds.push(CommandMeta { name: "incr", arity: 2, first_key: 1, last_key: 1, step: 1, is_write: true, is_fast: true, is_admin: false })
+    cmds.push(CommandMeta { name: "decr", arity: 2, first_key: 1, last_key: 1, step: 1, is_write: true, is_fast: true, is_admin: false })
+    cmds.push(CommandMeta { name: "incrby", arity: 3, first_key: 1, last_key: 1, step: 1, is_write: true, is_fast: true, is_admin: false })
+    cmds.push(CommandMeta { name: "decrby", arity: 3, first_key: 1, last_key: 1, step: 1, is_write: true, is_fast: true, is_admin: false })
+    cmds.push(CommandMeta { name: "incrbyfloat", arity: 3, first_key: 1, last_key: 1, step: 1, is_write: true, is_fast: true, is_admin: false })
+    // Keys & Expiry
+    cmds.push(CommandMeta { name: "del", arity: -2, first_key: 1, last_key: -1, step: 1, is_write: true, is_fast: false, is_admin: false })
+    cmds.push(CommandMeta { name: "unlink", arity: -2, first_key: 1, last_key: -1, step: 1, is_write: true, is_fast: true, is_admin: false })
+    cmds.push(CommandMeta { name: "exists", arity: -2, first_key: 1, last_key: -1, step: 1, is_write: false, is_fast: true, is_admin: false })
+    cmds.push(CommandMeta { name: "type", arity: 2, first_key: 1, last_key: 1, step: 1, is_write: false, is_fast: true, is_admin: false })
+    cmds.push(CommandMeta { name: "expire", arity: -3, first_key: 1, last_key: 1, step: 1, is_write: true, is_fast: true, is_admin: false })
+    cmds.push(CommandMeta { name: "pexpire", arity: -3, first_key: 1, last_key: 1, step: 1, is_write: true, is_fast: true, is_admin: false })
+    cmds.push(CommandMeta { name: "expireat", arity: -3, first_key: 1, last_key: 1, step: 1, is_write: true, is_fast: true, is_admin: false })
+    cmds.push(CommandMeta { name: "pexpireat", arity: -3, first_key: 1, last_key: 1, step: 1, is_write: true, is_fast: true, is_admin: false })
+    cmds.push(CommandMeta { name: "expiretime", arity: 2, first_key: 1, last_key: 1, step: 1, is_write: false, is_fast: true, is_admin: false })
+    cmds.push(CommandMeta { name: "pexpiretime", arity: 2, first_key: 1, last_key: 1, step: 1, is_write: false, is_fast: true, is_admin: false })
+    cmds.push(CommandMeta { name: "ttl", arity: 2, first_key: 1, last_key: 1, step: 1, is_write: false, is_fast: true, is_admin: false })
+    cmds.push(CommandMeta { name: "pttl", arity: 2, first_key: 1, last_key: 1, step: 1, is_write: false, is_fast: true, is_admin: false })
+    cmds.push(CommandMeta { name: "persist", arity: 2, first_key: 1, last_key: 1, step: 1, is_write: true, is_fast: true, is_admin: false })
+    cmds.push(CommandMeta { name: "keys", arity: 2, first_key: 0, last_key: 0, step: 0, is_write: false, is_fast: false, is_admin: false })
+    cmds.push(CommandMeta { name: "scan", arity: -2, first_key: 0, last_key: 0, step: 0, is_write: false, is_fast: false, is_admin: false })
+    cmds.push(CommandMeta { name: "rename", arity: 3, first_key: 1, last_key: 2, step: 1, is_write: true, is_fast: false, is_admin: false })
+    cmds.push(CommandMeta { name: "renamenx", arity: 3, first_key: 1, last_key: 2, step: 1, is_write: true, is_fast: true, is_admin: false })
+    cmds.push(CommandMeta { name: "copy", arity: -3, first_key: 1, last_key: 2, step: 1, is_write: true, is_fast: false, is_admin: false })
+    cmds.push(CommandMeta { name: "randomkey", arity: 1, first_key: 0, last_key: 0, step: 0, is_write: false, is_fast: true, is_admin: false })
+    cmds.push(CommandMeta { name: "touch", arity: -2, first_key: 1, last_key: -1, step: 1, is_write: false, is_fast: true, is_admin: false })
+    cmds.push(CommandMeta { name: "object", arity: -2, first_key: 2, last_key: 2, step: 1, is_write: false, is_fast: true, is_admin: false })
+    cmds
+}
+
+pub fn encode_command_meta(mut out: std.bytes.Bytes, m: CommandMeta, proto: resp.Protocol) {
+    resp.encode_array_header(mut out, 6u64)
+    resp.encode_bulk_str(mut out, m.name)
+    resp.encode_int(mut out, m.arity)
+    let flags: Vec<resp.RespValue> = []
+    if m.is_write {
+        flags.push(.SimpleString { value: "write" })
+    } else {
+        flags.push(.SimpleString { value: "readonly" })
+    }
+    if m.is_fast {
+        flags.push(.SimpleString { value: "fast" })
+    }
+    if m.is_admin {
+        flags.push(.SimpleString { value: "admin" })
+    }
+    resp.encode_value(mut out, .Set { items: move flags }, proto)
+    resp.encode_int(mut out, m.first_key)
+    resp.encode_int(mut out, m.last_key)
+    resp.encode_int(mut out, m.step)
+}

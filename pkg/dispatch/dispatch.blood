@@ -1,2 +1,213 @@
+/// Top-level Valkey command dispatcher routing parsed RESP arguments to store handlers.
 namespace dispatch
-pub struct Placeholder {}
+
+/// Execute one parsed command against `st`, updating `sess`/`opts` and encoding the reply into `out`.
+pub fn execute(
+    mut st: store.Store,
+    mut sess: Session,
+    mut opts: RuntimeOpts,
+    args: [std.bytes.Bytes],
+    mut out: std.bytes.Bytes,
+) needs { std.sys.Clock } {
+    if args.len() == 0u64 { return }
+    st.total_commands_processed = st.total_commands_processed + 1u64
+    let cmd = resp.bytes_to_ascii_upper(args[0].view_of())
+
+    // Commands allowed before authentication
+    if cmd == "AUTH" {
+        handle_auth(mut sess, opts, args, mut out)
+        return
+    }
+    if cmd == "HELLO" {
+        handle_hello(mut sess, opts, args, mut out)
+        return
+    }
+    if cmd == "QUIT" {
+        sess.should_close = true
+        resp.encode_ok(mut out)
+        return
+    }
+    if cmd == "RESET" {
+        sess.db = 0u64
+        sess.proto = .Resp2
+        sess.name = ""
+        sess.authed = opts.requirepass is .None
+        resp.encode_simple(mut out, "RESET")
+        return
+    }
+
+    // Enforce authentication gate for all other commands
+    if !sess.authed {
+        resp.encode_error(mut out, "NOAUTH Authentication required.")
+        return
+    }
+
+    let now_ms = store.now_wall_ms()
+
+    // Connection & server commands
+    if cmd == "PING" {
+        handle_ping(sess, args, mut out)
+    } else if cmd == "ECHO" {
+        handle_echo(args, mut out)
+    } else if cmd == "SELECT" {
+        handle_select(mut sess, st, args, mut out)
+    } else if cmd == "CLIENT" {
+        handle_client(mut sess, args, mut out)
+    } else if cmd == "COMMAND" {
+        handle_command(sess, args, mut out)
+    } else if cmd == "CONFIG" {
+        handle_config(mut opts, args, mut out)
+    } else if cmd == "INFO" {
+        handle_info(st, opts, mut out)
+    } else if cmd == "TIME" {
+        if args.len() != 1u64 { err_arity(mut out, "time"); return }
+        let (sec, usec) = store.now_wall_sec_usec()
+        resp.encode_array_header(mut out, 2u64)
+        resp.encode_bulk_str(mut out, "${sec}")
+        resp.encode_bulk_str(mut out, "${usec}")
+    } else if cmd == "DBSIZE" {
+        if args.len() != 1u64 { err_arity(mut out, "dbsize"); return }
+        resp.encode_int(mut out, st.dbsize(sess.db, now_ms).to_i64())
+    } else if cmd == "FLUSHDB" {
+        st.flush_db(sess.db)
+        resp.encode_ok(mut out)
+    } else if cmd == "FLUSHALL" {
+        st.flush_all()
+        resp.encode_ok(mut out)
+    } else if cmd == "SWAPDB" {
+        if args.len() != 3u64 { err_arity(mut out, "swapdb"); return }
+        let .Some(a) = resp.parse_i64_strict(args[1].view_of()) else { err_not_int(mut out); return }
+        let .Some(b) = resp.parse_i64_strict(args[2].view_of()) else { err_not_int(mut out); return }
+        if a < 0i64 || b < 0i64 || !st.swap_db(a.to_u64(), b.to_u64()) {
+            resp.encode_error(mut out, "ERR invalid DB index")
+            return
+        }
+        resp.encode_ok(mut out)
+    // String commands
+    } else if cmd == "SET" {
+        handle_set(mut st, sess, args, now_ms, mut out)
+    } else if cmd == "GET" {
+        handle_get(mut st, sess, args, now_ms, mut out)
+    } else if cmd == "GETDEL" {
+        handle_getdel(mut st, sess, args, now_ms, mut out)
+    } else if cmd == "GETEX" {
+        handle_getex(mut st, sess, args, now_ms, mut out)
+    } else if cmd == "GETSET" {
+        handle_getset(mut st, sess, args, now_ms, mut out)
+    } else if cmd == "MGET" {
+        handle_mget(mut st, sess, args, now_ms, mut out)
+    } else if cmd == "MSET" {
+        handle_mset(mut st, sess, args, false, now_ms, mut out)
+    } else if cmd == "MSETNX" {
+        handle_mset(mut st, sess, args, true, now_ms, mut out)
+    } else if cmd == "SETNX" {
+        handle_setnx(mut st, sess, args, now_ms, mut out)
+    } else if cmd == "SETEX" {
+        handle_setex(mut st, sess, args, false, now_ms, mut out)
+    } else if cmd == "PSETEX" {
+        handle_setex(mut st, sess, args, true, now_ms, mut out)
+    } else if cmd == "APPEND" {
+        handle_append(mut st, sess, opts, args, now_ms, mut out)
+    } else if cmd == "STRLEN" {
+        handle_strlen(mut st, sess, args, now_ms, mut out)
+    } else if cmd == "GETRANGE" || cmd == "SUBSTR" {
+        handle_getrange(mut st, sess, args, now_ms, mut out)
+    } else if cmd == "SETRANGE" {
+        handle_setrange(mut st, sess, opts, args, now_ms, mut out)
+    } else if cmd == "INCR" {
+        if args.len() != 2u64 { err_arity(mut out, "incr"); return }
+        handle_incr_delta(mut st, sess, args[1].view_of(), 1i64, now_ms, mut out)
+    } else if cmd == "DECR" {
+        if args.len() != 2u64 { err_arity(mut out, "decr"); return }
+        handle_incr_delta(mut st, sess, args[1].view_of(), -1i64, now_ms, mut out)
+    } else if cmd == "INCRBY" {
+        if args.len() != 3u64 { err_arity(mut out, "incrby"); return }
+        let .Some(d) = resp.parse_i64_strict(args[2].view_of()) else { err_not_int(mut out); return }
+        handle_incr_delta(mut st, sess, args[1].view_of(), d, now_ms, mut out)
+    } else if cmd == "DECRBY" {
+        if args.len() != 3u64 { err_arity(mut out, "decrby"); return }
+        let .Some(d) = resp.parse_i64_strict(args[2].view_of()) else { err_not_int(mut out); return }
+        if d == -9_223_372_036_854_775_807i64 - 1i64 {
+            err_overflow(mut out)
+            return
+        }
+        handle_incr_delta(mut st, sess, args[1].view_of(), -d, now_ms, mut out)
+    } else if cmd == "INCRBYFLOAT" {
+        handle_incrbyfloat(mut st, sess, args, now_ms, mut out)
+    // Keyspace & expiry commands
+    } else if cmd == "DEL" || cmd == "UNLINK" {
+        handle_del(mut st, sess, args, now_ms, mut out)
+    } else if cmd == "EXISTS" {
+        handle_exists(mut st, sess, args, now_ms, mut out)
+    } else if cmd == "TYPE" {
+        if args.len() != 2u64 { err_arity(mut out, "type"); return }
+        resp.encode_simple(mut out, st.type_of(sess.db, store.Key.from_slice(args[1].view_of()), now_ms))
+    } else if cmd == "EXPIRE" {
+        handle_expire_family(mut st, sess, args, false, false, now_ms, mut out)
+    } else if cmd == "PEXPIRE" {
+        handle_expire_family(mut st, sess, args, true, false, now_ms, mut out)
+    } else if cmd == "EXPIREAT" {
+        handle_expire_family(mut st, sess, args, false, true, now_ms, mut out)
+    } else if cmd == "PEXPIREAT" {
+        handle_expire_family(mut st, sess, args, true, true, now_ms, mut out)
+    } else if cmd == "TTL" {
+        if args.len() != 2u64 { err_arity(mut out, "ttl"); return }
+        resp.encode_int(mut out, st.ttl(sess.db, store.Key.from_slice(args[1].view_of()), now_ms))
+    } else if cmd == "PTTL" {
+        if args.len() != 2u64 { err_arity(mut out, "pttl"); return }
+        resp.encode_int(mut out, st.pttl(sess.db, store.Key.from_slice(args[1].view_of()), now_ms))
+    } else if cmd == "EXPIRETIME" {
+        if args.len() != 2u64 { err_arity(mut out, "expiretime"); return }
+        let p = st.pexpiretime(sess.db, store.Key.from_slice(args[1].view_of()), now_ms)
+        resp.encode_int(mut out, if p < 0i64 { p } else { p / 1000i64 })
+    } else if cmd == "PEXPIRETIME" {
+        if args.len() != 2u64 { err_arity(mut out, "pexpiretime"); return }
+        resp.encode_int(mut out, st.pexpiretime(sess.db, store.Key.from_slice(args[1].view_of()), now_ms))
+    } else if cmd == "PERSIST" {
+        if args.len() != 2u64 { err_arity(mut out, "persist"); return }
+        let ok = st.persist(sess.db, store.Key.from_slice(args[1].view_of()), now_ms)
+        resp.encode_int(mut out, if ok { 1i64 } else { 0i64 })
+    } else if cmd == "KEYS" {
+        if args.len() != 2u64 { err_arity(mut out, "keys"); return }
+        let ks = st.keys_matching(sess.db, args[1].view_of(), now_ms)
+        resp.encode_array_header(mut out, ks.len())
+        for k in ks {
+            resp.encode_bulk_slice(mut out, k.view_of())
+        }
+    } else if cmd == "SCAN" {
+        handle_scan(mut st, sess, args, now_ms, mut out)
+    } else if cmd == "RENAME" || cmd == "RENAMENX" {
+        let nx = cmd == "RENAMENX"
+        if args.len() != 3u64 { err_arity(mut out, if nx { "renamenx" } else { "rename" }); return }
+        let rc = st.rename(sess.db, store.Key.from_slice(args[1].view_of()), store.Key.from_slice(args[2].view_of()), nx, now_ms)
+        if rc < 0i8 {
+            resp.encode_error(mut out, "ERR no such key")
+        } else if nx {
+            resp.encode_int(mut out, if rc == 1i8 { 1i64 } else { 0i64 })
+        } else {
+            resp.encode_ok(mut out)
+        }
+    } else if cmd == "COPY" {
+        handle_copy(mut st, sess, args, now_ms, mut out)
+    } else if cmd == "RANDOMKEY" {
+        if args.len() != 1u64 { err_arity(mut out, "randomkey"); return }
+        match st.random_key(sess.db, now_ms) {
+            .Some(k) => resp.encode_bulk_slice(mut out, k.view_of())
+            .None => resp.encode_null(mut out, sess.proto)
+        }
+    } else if cmd == "TOUCH" {
+        if args.len() < 2u64 { err_arity(mut out, "touch"); return }
+        let cnt: i64 = 0i64
+        for i in 1u64..args.len() {
+            if st.touch_key(sess.db, store.Key.from_slice(args[i].view_of()), now_ms) {
+                cnt = cnt + 1i64
+            }
+        }
+        resp.encode_int(mut out, cnt)
+    } else if cmd == "OBJECT" {
+        handle_object(mut st, sess, args, now_ms, mut out)
+    } else {
+        let raw_name = resp.bytes_to_str_lossy(args[0].view_of())
+        resp.encode_error(mut out, "ERR unknown command '${raw_name}'")
+    }
+}
