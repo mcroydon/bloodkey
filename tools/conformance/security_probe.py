@@ -178,7 +178,69 @@ def run_probes(binary: str) -> int:
         )
         check("HELLO 3 AUTH succeeds + PING", r_okauth.startswith(b"%7\r\n") and r_okauth.endswith(b"+PONG\r\n"), repr(r_okauth))
 
-        # 14. Process health check (zero traps)
+        # 14. Security hardening regression probes (v0.4.1)
+        # 14a. CONFIG SET dbfilename path traversal blocked (protected config)
+        r_dbf = send_raw(port, resp_cmd(b"CONFIG", b"SET", b"dbfilename", b"../../../../tmp/pwn.rdb"))
+        check("CONFIG SET dbfilename path traversal blocked", r_dbf.startswith(b"-ERR"), repr(r_dbf))
+
+        # 14b. i64::MAX TTL & SCAN COUNT overflow traps do not crash server
+        i64_max = b"9223372036854775807"
+        r_exp1 = send_raw(port, resp_cmd(b"SET", b"ovf:k", b"1") + resp_cmd(b"EXPIRE", b"ovf:k", i64_max))
+        r_exp2 = send_raw(port, resp_cmd(b"PEXPIRE", b"ovf:k", i64_max))
+        r_exp3 = send_raw(port, resp_cmd(b"SET", b"ovf:k2", b"1", b"PX", i64_max))
+        r_exp4 = send_raw(port, resp_cmd(b"HEXPIRE", b"ovf:h", i64_max, b"FIELDS", b"1", b"f"))
+        r_scan = send_raw(port, resp_cmd(b"SCAN", b"0", b"COUNT", i64_max))
+        check(
+            "i64::MAX EXPIRE/PEXPIRE/SET PX/HEXPIRE/SCAN COUNT overflow guarded",
+            b"-ERR" in r_exp1 and b"-ERR" in r_exp2 and b"-ERR" in r_exp3 and b"-ERR" in r_exp4 and r_scan.startswith(b"*2\r\n"),
+            repr((r_exp1, r_exp2, r_exp3, r_exp4, r_scan)),
+        )
+
+        # 14c. Malicious RESTORE blob with valid Valkey CRC64 & huge element count (OOM guard)
+        def valkey_crc64(data: bytes) -> int:
+            poly = 0x95AC9329AC4BC9B5
+            crc = 0
+            for byte in data:
+                crc ^= byte
+                for _ in range(8):
+                    crc = (crc >> 1) ^ poly if (crc & 1) else (crc >> 1)
+            return crc
+
+        # RDB_TYPE_LIST (1) + 0x80 + u32_be(1_000_000_000) + RDB v11 (0x0b 0x00) + valid CRC64
+        evil_body = b"\x01\x80\x3b\x9a\xca\x00\x0b\x00"
+        evil_blob = evil_body + valkey_crc64(evil_body).to_bytes(8, "little")
+        r_rest = send_raw(port, resp_cmd(b"RESTORE", b"evil:list", b"0", evil_blob))
+        check("RESTORE malicious huge-count OOM blob rejected", r_rest.startswith(b"-ERR"), repr(r_rest))
+
+        # 14d. RESTORE i64::MAX TTL overflow guarded
+        r_rest_ttl = send_raw(port, resp_cmd(b"RESTORE", b"evil:ttl", i64_max, evil_blob))
+        check("RESTORE huge TTL rejected without trap", r_rest_ttl.startswith(b"-ERR"), repr(r_rest_ttl))
+
+        # 14e. Glob ReDoS pattern completes in < 100ms (linear O(N+M) matcher)
+        send_raw(port, resp_cmd(b"SET", b"a" * 64, b"1"))
+        with socket.create_connection(("127.0.0.1", port), timeout=1.0) as s:
+            t_glob0 = time.monotonic()
+            s.sendall(resp_cmd(b"KEYS", b"*a*a*a*a*a*a*a*a*a*a*a*a*b"))
+            r_glob = s.recv(64)
+            t_glob_ms = (time.monotonic() - t_glob0) * 1000.0
+        check("Glob ReDoS pattern finishes in < 100ms", r_glob == b"*0\r\n" and t_glob_ms < 100.0, f"{t_glob_ms:.1f}ms {r_glob!r}")
+
+        # 14f. LCS quadratic DP matrix cap rejects huge strings safely
+        send_raw(port, resp_cmd(b"SET", b"lcs:big1", b"a" * 10000) + resp_cmd(b"SET", b"lcs:big2", b"b" * 10000))
+        r_lcs = send_raw(port, resp_cmd(b"LCS", b"lcs:big1", b"lcs:big2"))
+        check("LCS quadratic DP OOM guard rejects 10k x 10k matrix", r_lcs.startswith(b"-ERR"), repr(r_lcs))
+
+        # 14g. Pre-auth partial *1048576\r\n multibulk does not OOM or hang server
+        with socket.create_connection(("127.0.0.1", auth_port), timeout=1.0) as s:
+            s.sendall(b"*1048576\r\n")
+            time.sleep(0.02)
+        check("Pre-auth partial *1048576 multibulk survived", send_raw(port, resp_cmd(b"PING")) == b"+PONG\r\n")
+
+        # 14h. HELLO 3 SETNAME rejects whitespace/control characters
+        r_badname = send_raw(port, resp_cmd(b"HELLO", b"3", b"SETNAME", b"bad name\r\n"))
+        check("HELLO 3 SETNAME rejects whitespace/control chars", r_badname.startswith(b"-ERR"), repr(r_badname))
+
+        # 15. Process health check (zero traps)
         check("Server alive after all probes", proc.poll() is None and auth_proc.poll() is None)
 
     finally:

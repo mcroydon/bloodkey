@@ -7,6 +7,10 @@ priv fn handle_watch(mut st: store.Store, mut sess: Session, args: [std.bytes.By
         resp.encode_error(mut out, "ERR WATCH inside MULTI is not allowed")
         return
     }
+    if sess.watched.len() + (args.len() - 1u64) > 10_000u64 {
+        resp.encode_error(mut out, "ERR WATCH limit exceeded")
+        return
+    }
     for i in 1u64..args.len() {
         let k = store.Key.from_slice(args[i].view_of())
         let (epoch, live_ver, del_ver) = st.watched_stamp(sess.db, k, now_ms)

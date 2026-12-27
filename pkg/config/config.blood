@@ -167,6 +167,18 @@ priv fn parse_i64_strict(s: str) -> Option<i64> {
     }
 }
 
+priv fn is_safe_filename(name: str) -> bool {
+    if name.len() == 0u64 || name == "." || name == ".." { return false }
+    let prev_dot = false
+    for i in 0u64..name.len() {
+        let c = name.byte(i)
+        if c < 32u8 || c == 127u8 || c == 47u8 || c == 92u8 { return false }
+        if c == 46u8 && prev_dot { return false }
+        prev_dot = c == 46u8
+    }
+    true
+}
+
 pub fn validate(config: Config) fails { Error } {
     if config.bind.len() == 0u64 {
         fail Error { detail: "config error: bind address must not be empty" }
@@ -188,6 +200,12 @@ pub fn validate(config: Config) fails { Error } {
     }
     if config.max_resp_depth < 8u32 {
         fail Error { detail: "config error: max_resp_depth must be >= 8" }
+    }
+    if !is_safe_filename(config.dbfilename) {
+        fail Error { detail: "config error: dbfilename must be a safe basename without path separators" }
+    }
+    if !is_safe_filename(config.appendfilename) {
+        fail Error { detail: "config error: appendfilename must be a safe basename without path separators" }
     }
     if config.snapshot_format != "rdb" && config.snapshot_format != "bkdb" {
         fail Error { detail: "config error: snapshot_format must be 'rdb' or 'bkdb'" }

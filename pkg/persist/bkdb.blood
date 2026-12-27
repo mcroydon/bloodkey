@@ -21,7 +21,7 @@ priv fn bkdb_read_bytes(buf: [u8], mut pos: u64) -> Option<std.bytes.Bytes> {
     let .Some(n32) = read_u32_le(buf, pos) else { return .None }
     pos = pos + 4u64
     let n = n32.to_u64()
-    if pos + n > buf.len() { return .None }
+    if pos > buf.len() || n > buf.len() - pos { return .None }
     let out = std.bytes.Bytes.with_capacity(n)
     out.push_bytes(buf[pos..(pos + n)])
     pos = pos + n
@@ -138,8 +138,10 @@ pub fn decode_bkdb(mut st: store.Store, data: [u8], now_ms: i64) -> Result<(), s
             } else if tag == BKDB_TAG_LIST {
                 let .Some(n32) = read_u32_le(data, pos) else { return .Err("corrupt BKDB list len") }
                 pos = pos + 4u64
-                let items = Vec.with_capacity<std.bytes.Bytes>(n32.to_u64())
-                for _ in 0u64..n32.to_u64() {
+                let cnt = n32.to_u64()
+                if pos > body_len || cnt > (body_len - pos) / 4u64 { return .Err("corrupt BKDB list len") }
+                let items = Vec.with_capacity<std.bytes.Bytes>(if cnt < 4096u64 { cnt } else { 4096u64 })
+                for _ in 0u64..cnt {
                     let .Some(it) = bkdb_read_bytes(data, mut pos) else { return .Err("corrupt BKDB list item") }
                     items.push(move it)
                 }
@@ -147,8 +149,10 @@ pub fn decode_bkdb(mut st: store.Store, data: [u8], now_ms: i64) -> Result<(), s
             } else if tag == BKDB_TAG_SET {
                 let .Some(n32) = read_u32_le(data, pos) else { return .Err("corrupt BKDB set len") }
                 pos = pos + 4u64
-                let members = Vec.with_capacity<std.bytes.Bytes>(n32.to_u64())
-                for _ in 0u64..n32.to_u64() {
+                let cnt = n32.to_u64()
+                if pos > body_len || cnt > (body_len - pos) / 4u64 { return .Err("corrupt BKDB set len") }
+                let members = Vec.with_capacity<std.bytes.Bytes>(if cnt < 4096u64 { cnt } else { 4096u64 })
+                for _ in 0u64..cnt {
                     let .Some(m) = bkdb_read_bytes(data, mut pos) else { return .Err("corrupt BKDB set member") }
                     members.push(move m)
                 }
@@ -156,8 +160,10 @@ pub fn decode_bkdb(mut st: store.Store, data: [u8], now_ms: i64) -> Result<(), s
             } else if tag == BKDB_TAG_ZSET {
                 let .Some(n32) = read_u32_le(data, pos) else { return .Err("corrupt BKDB zset len") }
                 pos = pos + 4u64
-                let items = Vec.with_capacity<(std.bytes.Bytes, f64)>(n32.to_u64())
-                for _ in 0u64..n32.to_u64() {
+                let cnt = n32.to_u64()
+                if pos > body_len || cnt > (body_len - pos) / 12u64 { return .Err("corrupt BKDB zset len") }
+                let items = Vec.with_capacity<(std.bytes.Bytes, f64)>(if cnt < 4096u64 { cnt } else { 4096u64 })
+                for _ in 0u64..cnt {
                     let .Some(m) = bkdb_read_bytes(data, mut pos) else { return .Err("corrupt BKDB zset member") }
                     let .Some(bits) = read_u64_le(data, pos) else { return .Err("corrupt BKDB zset score") }
                     pos = pos + 8u64
@@ -167,8 +173,10 @@ pub fn decode_bkdb(mut st: store.Store, data: [u8], now_ms: i64) -> Result<(), s
             } else if tag == BKDB_TAG_HASH {
                 let .Some(n32) = read_u32_le(data, pos) else { return .Err("corrupt BKDB hash len") }
                 pos = pos + 4u64
-                let hentries = Vec.with_capacity<(std.bytes.Bytes, std.bytes.Bytes, Option<i64>)>(n32.to_u64())
-                for _ in 0u64..n32.to_u64() {
+                let cnt = n32.to_u64()
+                if pos > body_len || cnt > (body_len - pos) / 16u64 { return .Err("corrupt BKDB hash len") }
+                let hentries = Vec.with_capacity<(std.bytes.Bytes, std.bytes.Bytes, Option<i64>)>(if cnt < 4096u64 { cnt } else { 4096u64 })
+                for _ in 0u64..cnt {
                     let .Some(f) = bkdb_read_bytes(data, mut pos) else { return .Err("corrupt BKDB hash field") }
                     let .Some(v) = bkdb_read_bytes(data, mut pos) else { return .Err("corrupt BKDB hash val") }
                     let .Some(fu) = read_u64_le(data, pos) else { return .Err("corrupt BKDB hash field ttl") }

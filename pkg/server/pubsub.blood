@@ -247,7 +247,9 @@ priv fn try_handle_pubsub(
                 }
             }
             if sent_any && i != sidx {
-                let _ = flush_slot_tx(mut slots[i])
+                if !flush_slot_tx(mut slots[i]) {
+                    slots[i].closing = true
+                }
                 update_interest(mut poller, i, mut slots[i])
             }
         }
@@ -369,7 +371,9 @@ priv fn broadcast_monitor(
     for i in 0u64..slots.len() {
         if slots[i].active && !slots[i].closing && slots[i].session.monitoring && i != sender_idx {
             slots[i].tx.push_bytes(line.view_of())
-            let _ = flush_slot_tx(mut slots[i])
+            if !flush_slot_tx(mut slots[i]) {
+                slots[i].closing = true
+            }
             update_interest(mut poller, i, mut slots[i])
         }
     }

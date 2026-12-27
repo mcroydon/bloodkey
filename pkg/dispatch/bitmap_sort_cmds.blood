@@ -332,6 +332,11 @@ priv fn handle_lcs(mut st: store.Store, sess: Session, args: [std.bytes.Bytes], 
     let bv = b.view_of()
     let n = av.len()
     let m = bv.len()
+    // Security: guard against O(N*M) DP matrix OOM / integer overflow (cap at 16M cells = 64 MB)
+    if n > 16_000_000u64 || m > 16_000_000u64 || (n + 1u64) > 16_000_000u64 / (m + 1u64) {
+        resp.encode_error(mut out, "ERR LCS inputs exceed maximum DP matrix limit")
+        return
+    }
     let stride = m + 1u64
     let dp = Vec.filled<u32>((n + 1u64) * stride, 0u32)
     for i in 1u64..(n + 1u64) {

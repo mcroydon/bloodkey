@@ -53,22 +53,13 @@ priv fn handle_set(
                 resp.encode_error(mut out, "ERR invalid expire time in 'set' command")
                 return
             }
-            let at_ms: i64 = if resp.bytes_eq_ascii_ci(tok, "EX") {
-                if n > 9_223_372_036_854_775i64 / 1000i64 {
-                    resp.encode_error(mut out, "ERR invalid expire time in 'set' command")
-                    return
-                }
-                now_ms + n * 1000i64
-            } else if resp.bytes_eq_ascii_ci(tok, "PX") {
-                now_ms + n
-            } else if resp.bytes_eq_ascii_ci(tok, "EXAT") {
-                if n > 9_223_372_036_854_775i64 / 1000i64 {
-                    resp.encode_error(mut out, "ERR invalid expire time in 'set' command")
-                    return
-                }
-                n * 1000i64
-            } else {
-                n
+            let emode = if resp.bytes_eq_ascii_ci(tok, "PX") { ExpireMode.RelMs }
+                else if resp.bytes_eq_ascii_ci(tok, "EXAT") { ExpireMode.AbsSec }
+                else if resp.bytes_eq_ascii_ci(tok, "PXAT") { ExpireMode.AbsMs }
+                else { ExpireMode.RelSec }
+            let .Some(at_ms) = checked_expire_at_ms(n, now_ms, emode) else {
+                resp.encode_error(mut out, "ERR invalid expire time in 'set' command")
+                return
             }
             opts.expire = .AtMs { at_ms }
             has_ttl = true
@@ -147,22 +138,17 @@ priv fn handle_getex(mut st: store.Store, sess: Session, args: [std.bytes.Bytes]
             resp.encode_error(mut out, "ERR invalid expire time in 'getex' command")
             return
         }
-        if resp.bytes_eq_ascii_ci(tok, "EX") {
-            at_ms = now_ms + n * 1000i64
-            mode = 2u8
-        } else if resp.bytes_eq_ascii_ci(tok, "PX") {
-            at_ms = now_ms + n
-            mode = 2u8
-        } else if resp.bytes_eq_ascii_ci(tok, "EXAT") {
-            at_ms = n * 1000i64
-            mode = 2u8
-        } else if resp.bytes_eq_ascii_ci(tok, "PXAT") {
-            at_ms = n
-            mode = 2u8
-        } else {
-            err_syntax(mut out)
+        let emode = if resp.bytes_eq_ascii_ci(tok, "EX") { ExpireMode.RelSec }
+            else if resp.bytes_eq_ascii_ci(tok, "PX") { ExpireMode.RelMs }
+            else if resp.bytes_eq_ascii_ci(tok, "EXAT") { ExpireMode.AbsSec }
+            else if resp.bytes_eq_ascii_ci(tok, "PXAT") { ExpireMode.AbsMs }
+            else { err_syntax(mut out); return }
+        let .Some(exp_ms) = checked_expire_at_ms(n, now_ms, emode) else {
+            resp.encode_error(mut out, "ERR invalid expire time in 'getex' command")
             return
         }
+        at_ms = exp_ms
+        mode = 2u8
     } else if args.len() > 4u64 {
         err_syntax(mut out)
         return
@@ -253,7 +239,10 @@ priv fn handle_setex(mut st: store.Store, sess: Session, args: [std.bytes.Bytes]
         resp.encode_error(mut out, "ERR invalid expire time in '${cname}' command")
         return
     }
-    let at_ms = if is_ms { now_ms + ttl } else { now_ms + ttl * 1000i64 }
+    let .Some(at_ms) = checked_expire_at_ms(ttl, now_ms, if is_ms { ExpireMode.RelMs } else { ExpireMode.RelSec }) else {
+        resp.encode_error(mut out, "ERR invalid expire time in '${cname}' command")
+        return
+    }
     let key = store.Key.from_slice(args[1].view_of())
     let _ = st.set_string(sess.db, move key, args[3].clone(), store.SetOptions { expire: .AtMs { at_ms } }, now_ms)
     resp.encode_ok(mut out)

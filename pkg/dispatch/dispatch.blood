@@ -130,6 +130,11 @@ pub fn execute_with_mutation(
 
     // Queue commands while inside MULTI
     if sess.in_multi {
+        if sess.multi_queue.len() >= 10_000u64 {
+            sess.multi_dirty = true
+            resp.encode_error(mut out, "ERR MULTI queue limit exceeded")
+            return false
+        }
         if validate_queued_command(args[0].view_of(), args.len()) is .Some(err_msg) {
             sess.multi_dirty = true
             resp.encode_error(mut out, err_msg)

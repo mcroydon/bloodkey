@@ -5,6 +5,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.4.1] — 2026-12-27
+
+Security hardening release addressing all High and Medium findings from the internal adversarial security review.
+
+### Security
+- **Protected `dbfilename` & path-traversal guard (`pkg/config/config.blood`, `pkg/dispatch/conn_cmds.blood`)**: Blocked `CONFIG SET dbfilename` at runtime and rejected path separators, `..`, and control characters in `dbfilename`/`appendfilename` during config validation.
+- **Pre-auth multibulk pre-allocation guard (`pkg/resp/resp.blood`)**: Bounded initial `Vec.with_capacity` in `parse_command` by remaining buffered bytes (`rem / 6 + 1`), preventing 10-byte `*1048576\r\n` packets from allocating ~32 MB before `AUTH`.
+- **Overflow-safe TTL & `SCAN COUNT` arithmetic (`pkg/dispatch`, `pkg/server/persist_cmds.blood`, `pkg/store/store.blood`)**: Replaced unchecked `val * 1000` / `now_ms + val` across `EXPIRE`/`PEXPIRE`/`EXPIREAT`/`HEXPIRE`/`SET`/`GETEX`/`SETEX`/`PSETEX`/`RESTORE` with `checked_expire_at_ms` and clamped `SCAN COUNT` to `100_000`, eliminating remote `integer_overflow` traps.
+- **Untrusted `RESTORE` / RDB / BKDB deserialization guards (`pkg/persist/rdb.blood`, `pkg/persist/bkdb.blood`)**: Bounded decoded collection counts and string lengths against remaining bytes (`val > buf.len() - pos`, no `u64` wrap) and capped initial pre-allocation to prevent multi-GB OOM via malicious valid-CRC64 `RESTORE` payloads.
+- **Linear `O(N + M)` ReDoS-proof `glob_match` (`pkg/store/glob.blood`)**: Replaced recursive `*` backtracking with an iterative star-checkpoint matcher immune to exponential ReDoS in `KEYS`/`SCAN`/`PSUBSCRIBE`/`CONFIG GET`.
+- **Quadratic DP OOM guard in `LCS` (`pkg/dispatch/bitmap_sort_cmds.blood`)**: Capped DP matrix to 16M cells (64 MB) with overflow-safe bounds check.
+- **Client output buffer cap, `MULTI`/`WATCH` caps, `RESTORE` `maxmemory` check, & `HELLO SETNAME` validation**: Added 32 MB `CLIENT_OUTPUT_BUFFER_LIMIT` disconnecting stalled `SUBSCRIBE`/`MONITOR` readers, 10,000-entry caps on `MULTI` queues and `WATCH` lists, `maxmemory` enforcement in `RESTORE`, and control-char validation on `HELLO ... SETNAME`.
+- **True O(1) OS-append AOF (`pkg/persist/persist.blood`)**: Switched `AofWriter.flush()` from full-file read-rewrite to `std.sys.Fs.open(..., .Append)` + `write_all` + `sync(.Ordered)`.
+- **Regression Suite (`tools/conformance/security_probe.py`)**: Expanded from 20 to 28 security probes covering every finding above.
+
 ## [0.4.0] — 2026-12-27
 
 Phase 4 release: dual-mode Persistence (interoperable Valkey RDB v11 + native fast `BKDB0001` snapshots + AOF & `BGREWRITEAOF`), `DUMP`/`RESTORE`, `maxmemory` eviction policies, hot-path reactor optimizations, and published benchmarks (`181 / 243` top-level Valkey 8.1 commands, 74.5% overall parity).

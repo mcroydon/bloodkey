@@ -52,10 +52,14 @@ priv fn handle_expire_family(
             return
         }
     }
-    let at_ms: i64 = if is_abs {
-        if is_ms { val } else { val * 1000i64 }
+    let mode = if is_abs {
+        if is_ms { ExpireMode.AbsMs } else { ExpireMode.AbsSec }
     } else {
-        if is_ms { now_ms + val } else { now_ms + val * 1000i64 }
+        if is_ms { ExpireMode.RelMs } else { ExpireMode.RelSec }
+    }
+    let .Some(at_ms) = checked_expire_at_ms(val, now_ms, mode) else {
+        resp.encode_error(mut out, "ERR invalid expire time in 'expire' command")
+        return
     }
     let ok = st.set_expire_at_ms(sess.db, store.Key.from_slice(args[1].view_of()), at_ms, flags, now_ms)
     resp.encode_int(mut out, if ok { 1i64 } else { 0i64 })

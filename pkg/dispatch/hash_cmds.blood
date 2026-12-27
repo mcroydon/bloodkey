@@ -227,10 +227,14 @@ priv fn handle_hexpire_family(
         resp.encode_error(mut out, "ERR The `numfields` parameter must match the number of arguments")
         return
     }
-    let at_ms: i64 = if is_abs {
-        if is_ms { val } else { val * 1000i64 }
+    let mode = if is_abs {
+        if is_ms { ExpireMode.AbsMs } else { ExpireMode.AbsSec }
     } else {
-        if is_ms { now_ms + val } else { now_ms + val * 1000i64 }
+        if is_ms { ExpireMode.RelMs } else { ExpireMode.RelSec }
+    }
+    let .Some(at_ms) = checked_expire_at_ms(val, now_ms, mode) else {
+        resp.encode_error(mut out, "ERR invalid expire time in 'hexpire' command")
+        return
     }
     let fields = args[(idx + 2u64)..args.len()]
     match st.hexpire_fields(sess.db, store.Key.from_slice(args[1].view_of()), fields, at_ms, flags, now_ms) {

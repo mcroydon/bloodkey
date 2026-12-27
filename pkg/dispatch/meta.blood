@@ -1,7 +1,7 @@
 /// Command metadata, client session state, and runtime options for bloodkey dispatch.
 namespace dispatch
 
-pub const SERVER_VERSION: str = "0.4.0"
+pub const SERVER_VERSION: str = "0.4.1"
 pub const VALKEY_COMPAT_VERSION: str = "8.1.0"
 
 /// Watched key snapshot recorded by `WATCH` for optimistic CAS on `EXEC`.
@@ -167,6 +167,46 @@ pub fn constant_time_eq(given: [u8], expected: str) -> bool {
         diff = diff | (given[i] ^ expected.byte(i)).to_u64()
     }
     diff == 0u64
+}
+
+/// Validate a client name (no spaces, control chars, or DEL).
+pub fn is_valid_client_name(nv: [u8]) -> bool {
+    for i in 0u64..nv.len() {
+        let b = nv[i]
+        if b <= 32u8 || b == 127u8 { return false }
+    }
+    true
+}
+
+@derive(Eq, Show, Copy)
+pub enum ExpireMode {
+    RelSec
+    RelMs
+    AbsSec
+    AbsMs
+}
+
+/// Overflow-safe expiration timestamp calculation (returns `.None` on `i64` overflow).
+pub fn checked_expire_at_ms(val: i64, now_ms: i64, mode: ExpireMode) -> Option<i64> {
+    let max_i: i64 = 9_223_372_036_854_775_807i64
+    let min_i: i64 = -9_223_372_036_854_775_807i64 - 1i64
+    let is_ms = mode == .RelMs || mode == .AbsMs
+    let is_abs = mode == .AbsSec || mode == .AbsMs
+    let ms_val: i64 = if is_ms {
+        val
+    } else {
+        let max_s = max_i / 1000i64
+        let min_s = min_i / 1000i64
+        if val > max_s || val < min_s { return .None }
+        val * 1000i64
+    }
+    if is_abs {
+        .Some(ms_val)
+    } else {
+        if ms_val > 0i64 && now_ms > max_i - ms_val { return .None }
+        if ms_val < 0i64 && now_ms < min_i - ms_val { return .None }
+        .Some(now_ms + ms_val)
+    }
 }
 
 pub fn all_commands() -> Vec<CommandMeta> {

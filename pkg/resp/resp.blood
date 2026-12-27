@@ -366,7 +366,10 @@ pub fn parse_command(buf: [u8], limits: Limits) -> CommandParse {
                 fatal: true
             }
         }
-        let args = Vec.with_capacity<std.bytes.Bytes>(count)
+        // Security: bound pre-allocation by remaining bytes (each bulk arg is >= 6 bytes: "$0\r\n\r\n")
+        let max_fit = (buf.len() - pos) / 6u64 + 1u64
+        let init_cap = if count < max_fit { count } else { max_fit }
+        let args = Vec.with_capacity<std.bytes.Bytes>(init_cap)
         for _ in 0u64..count {
             if pos >= buf.len() { return .Incomplete }
             if buf[pos] != 36u8 {

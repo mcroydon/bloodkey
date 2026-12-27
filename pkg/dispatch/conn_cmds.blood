@@ -107,7 +107,12 @@ priv fn handle_hello(mut sess: Session, opts: RuntimeOptions, args: [std.bytes.B
                 err_syntax(mut out)
                 return
             }
-            pending_name = .Some(resp.bytes_to_str_lossy(args[i + 1u64].view_of()))
+            let nv = args[i + 1u64].view_of()
+            if !is_valid_client_name(nv) {
+                resp.encode_error(mut out, "ERR Client names cannot contain spaces, newlines or special characters.")
+                return
+            }
+            pending_name = .Some(resp.bytes_to_str_lossy(nv))
             i = i + 2u64
         } else {
             err_syntax(mut out)
@@ -401,7 +406,8 @@ priv fn handle_config(mut opts: RuntimeOptions, args: [std.bytes.Bytes], mut out
                 }
                 opts.snapshot_format = sf
             } else if resp.bytes_eq_ascii_ci(k, "dbfilename") {
-                opts.dbfilename = resp.bytes_to_str_lossy(v)
+                resp.encode_error(mut out, "ERR CONFIG SET 'dbfilename' is disabled (protected config)")
+                return
             } else if resp.bytes_eq_ascii_ci(k, "appendfsync") {
                 let fs = resp.bytes_to_str_lossy(v)
                 if fs != "always" && fs != "everysec" && fs != "no" {

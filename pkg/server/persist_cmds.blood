@@ -117,15 +117,24 @@ priv fn try_handle_persist_cmd(
             resp.encode_error(mut slots[sidx].tx, "BUSYKEY Target key name already exists.")
             return true
         }
+        if opts.maxmemory > 0u64 {
+            let pol = store.parse_eviction_policy(opts.maxmemory_policy) ?? store.EvictionPolicy.NoEviction
+            if !st.enforce_maxmemory(opts.maxmemory, pol, now_ms) {
+                resp.encode_error(mut slots[sidx].tx, "OOM command not allowed when used memory > 'maxmemory'.")
+                return true
+            }
+        }
         match persist.dump_decode(args[3].view_of()) {
             .Err(msg) => resp.encode_error(mut slots[sidx].tx, msg)
             .Ok(payload) => {
                 let exp_opt: Option<i64> = if ttl == 0i64 {
                     .None
-                } else if absttl {
-                    .Some(ttl)
                 } else {
-                    .Some(now_ms + ttl)
+                    let .Some(at_ms) = dispatch.checked_expire_at_ms(ttl, now_ms, if absttl { .AbsMs } else { .RelMs }) else {
+                        resp.encode_error(mut slots[sidx].tx, "ERR Invalid TTL value, must be >= 0")
+                        return true
+                    }
+                    .Some(at_ms)
                 }
                 st.import_entry(db, store.SnapshotEntry {
                     key: args[1].clone()

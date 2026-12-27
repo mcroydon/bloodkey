@@ -1017,7 +1017,13 @@ pub fn Store.scan(
     let out: Vec<std.bytes.Bytes> = []
     let n = s.dbs[db_idx].slots.len()
     if cursor >= n { return (0u64, move out) }
-    let limit = if count_hint == 0u64 { 10u64 } else { count_hint }
+    let limit = if count_hint == 0u64 {
+        10u64
+    } else if count_hint > 100_000u64 {
+        100_000u64
+    } else {
+        count_hint
+    }
     let max_steps = limit * 10u64
     let i = cursor
     let steps: u64 = 0u64

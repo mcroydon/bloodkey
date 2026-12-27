@@ -12,6 +12,7 @@ priv const TOKEN_LISTENER: u64 = 1u64
 priv const TOKEN_CLIENT_BASE: u64 = 16u64
 priv const IO_READ_CHUNK: u64 = 65_536u64
 priv const MAX_CMDS_PER_WAKE: u32 = 256u32
+priv const CLIENT_OUTPUT_BUFFER_LIMIT: u64 = 33_554_432u64 // 32 MB per-client tx cap
 priv const POLL_TIMEOUT_NS: u64 = 50_000_000u64 // 50 ms tick
 priv const ACTIVE_EXPIRE_INTERVAL_MS: i64 = 100i64
 
@@ -182,6 +183,9 @@ priv fn flush_slot_tx(mut slot: ClientSlot) -> bool needs { std.sys.Net } {
     if slot.tx_off >= slot.tx.len() {
         slot.tx.clear()
         slot.tx_off = 0u64
+    } else if (slot.tx.len() - slot.tx_off) > CLIENT_OUTPUT_BUFFER_LIMIT {
+        slot.closing = true
+        return false
     }
     ok
 }

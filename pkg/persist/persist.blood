@@ -169,14 +169,21 @@ pub fn AofWriter.append_cmd(mut w: AofWriter, db_idx: u64, args: [std.bytes.Byte
 
 pub fn AofWriter.flush(mut w: AofWriter, now_ms: i64) needs { std.sys.Fs } {
     if !w.enabled || w.pending.len() == 0u64 { return }
-    let existing: Vec<u8> = try { std.sys.Fs.read(w.path)? } catch { std.sys.IoError { .. } => [] }
-    let pv = w.pending.view_of()
-    let merged = Vec.with_capacity<u8>(existing.len() + pv.len())
-    for i in 0u64..existing.len() { merged.push(existing[i]) }
-    for i in 0u64..pv.len() { merged.push(pv[i]) }
-    let _ = try { std.sys.Fs.write(w.path, merged)?; true } catch { std.sys.IoError { .. } => false }
-    w.pending.clear()
-    w.last_flush_ms = now_ms
+    let ok = try {
+        let fd = std.sys.Fs.open(w.path, .Append)?
+        defer { let _ = try { std.sys.Fs.close(move fd)?; true } catch { std.sys.IoError { .. } => false } }
+        std.sys.Fs.write_all(fd, w.pending.view_of())?
+        if w.fsync_policy == "always" || w.fsync_policy == "everysec" {
+            std.sys.Fs.sync(fd, .Ordered)?
+        }
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if ok {
+        w.pending.clear()
+        w.last_flush_ms = now_ms
+    }
 }
 
 pub fn AofWriter.maybe_tick_flush(mut w: AofWriter, now_ms: i64) needs { std.sys.Fs } {
