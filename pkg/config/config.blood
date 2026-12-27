@@ -1,2 +1,529 @@
+/// Multi-format configuration loader for bloodkey.
+///
+/// Automatically dispatches parser by filename extension:
+/// - `.toml` (default, via Blood first-party `toml`)
+/// - `.yml` / `.yaml` (via Blood first-party `yaml`)
+/// - `.json` (via `std.json.Cursor`)
+/// - `.conf` (compatible subset of `valkey.conf` directives, including memory units like `512mb`, `1gb`)
 namespace config
-pub struct Placeholder {}
+
+@derive(Eq, Show, Copy)
+pub enum Format {
+    Toml
+    Yaml
+    Json
+    Conf
+}
+
+@derive(Show)
+pub struct ConfigError {
+    pub detail: str
+}
+
+pub struct Config {
+    pub bind: str = "127.0.0.1"
+    pub port: u16 = 6379u16
+    pub databases: u32 = 16u32
+    pub timeout_secs: u64 = 0u64
+    pub tcp_keepalive_secs: u64 = 300u64
+    pub max_clients: u32 = 10_000u32
+    pub proto_max_bulk_len: u64 = 536_870_912u64
+    pub client_query_buffer_limit: u64 = 1_073_741_824u64
+    pub max_resp_depth: u32 = 128u32
+    pub slowlog_log_slower_than_us: i64 = 10_000i64
+    pub slowlog_max_len: u64 = 128u64
+    pub log_level: str = "info"
+    pub requirepass: Option<str> = .None
+}
+
+pub fn Config.default() -> Config {
+    Config {}
+}
+
+priv fn to_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let c = s.byte(i)
+        if c >= 65u8 && c <= 90u8 {
+            out.push_byte(c + 32u8)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn ends_with(s: str, suffix: str) -> bool {
+    if s.len() < suffix.len() { return false }
+    let off = s.len() - suffix.len()
+    for i in 0u64..suffix.len() {
+        if s.byte(off + i) != suffix.byte(i) { return false }
+    }
+    true
+}
+
+/// Detect configuration format from filename extension (case-insensitive).
+pub fn detect_format(path: str) -> Format fails { ConfigError } {
+    let lower = to_ascii_lower(path)
+    if ends_with(lower, ".toml") { return .Toml }
+    if ends_with(lower, ".yaml") || ends_with(lower, ".yml") { return .Yaml }
+    if ends_with(lower, ".json") { return .Json }
+    if ends_with(lower, ".conf") || ends_with(lower, ".cfg") { return .Conf }
+    fail ConfigError {
+        detail: "unsupported config extension for '${path}' (expected .toml, .yml, .yaml, .json, or .conf)"
+    }
+}
+
+/// Parse Valkey-style byte sizes (`512`, `64k`, `64kb`, `512m`, `512mb`, `1g`, `1gb`).
+pub fn parse_byte_size(raw: str) -> Option<u64> {
+    let s = to_ascii_lower(raw)
+    if s.len() == 0u64 { return .None }
+    let num_end: u64 = 0u64
+    while num_end < s.len() {
+        let c = s.byte(num_end)
+        if c < 48u8 || c > 57u8 { break }
+        num_end = num_end + 1u64
+    }
+    if num_end == 0u64 { return .None }
+    let base: u64 = 0u64
+    for i in 0u64..num_end {
+        let d = (s.byte(i) - 48u8).to_u64()
+        if base > (18_446_744_073_709_551_615u64 - d) / 10u64 { return .None }
+        base = base * 10u64 + d
+    }
+    if num_end == s.len() { return .Some(base) }
+    let suffix_b = std.bytes.Bytes.new()
+    for i in num_end..s.len() {
+        suffix_b.push_byte(s.byte(i))
+    }
+    let unit = std.text.from_utf8_lossy(suffix_b.view_of())
+    let mult: u64 = if unit == "b" {
+        1u64
+    } else if unit == "k" {
+        1000u64
+    } else if unit == "kb" {
+        1024u64
+    } else if unit == "m" {
+        1_000_000u64
+    } else if unit == "mb" {
+        1_048_576u64
+    } else if unit == "g" {
+        1_000_000_000u64
+    } else if unit == "gb" {
+        1_073_741_824u64
+    } else {
+        return .None
+    }
+    if base > 18_446_744_073_709_551_615u64 / mult { return .None }
+    .Some(base * mult)
+}
+
+priv fn parse_u64_strict(s: str) -> Option<u64> {
+    if s.len() == 0u64 { return .None }
+    let acc: u64 = 0u64
+    for i in 0u64..s.len() {
+        let c = s.byte(i)
+        if c < 48u8 || c > 57u8 { return .None }
+        let d = (c - 48u8).to_u64()
+        if acc > (18_446_744_073_709_551_615u64 - d) / 10u64 { return .None }
+        acc = acc * 10u64 + d
+    }
+    .Some(acc)
+}
+
+priv fn parse_i64_strict(s: str) -> Option<i64> {
+    if s.len() == 0u64 { return .None }
+    let neg = s.byte(0u64) == 45u8
+    let start: u64 = if neg { 1u64 } else { 0u64 }
+    if start >= s.len() { return .None }
+    let acc: u64 = 0u64
+    let limit: u64 = if neg { 9_223_372_036_854_775_808u64 } else { 9_223_372_036_854_775_807u64 }
+    for i in start..s.len() {
+        let c = s.byte(i)
+        if c < 48u8 || c > 57u8 { return .None }
+        let d = (c - 48u8).to_u64()
+        if acc > (limit - d) / 10u64 { return .None }
+        acc = acc * 10u64 + d
+    }
+    if neg {
+        if acc == 9_223_372_036_854_775_808u64 {
+            .Some(-9_223_372_036_854_775_807i64 - 1i64)
+        } else {
+            .Some(-(acc.to_i64()))
+        }
+    } else {
+        .Some(acc.to_i64())
+    }
+}
+
+pub fn validate(cfg: Config) fails { ConfigError } {
+    if cfg.bind.len() == 0u64 {
+        fail ConfigError { detail: "config error: bind address must not be empty" }
+    }
+    if cfg.port == 0u16 {
+        fail ConfigError { detail: "config error: port must be in 1..65535" }
+    }
+    if cfg.databases == 0u32 || cfg.databases > 256u32 {
+        fail ConfigError { detail: "config error: databases must be in 1..256" }
+    }
+    if cfg.max_clients == 0u32 {
+        fail ConfigError { detail: "config error: max_clients must be >= 1" }
+    }
+    if cfg.proto_max_bulk_len < 1024u64 {
+        fail ConfigError { detail: "config error: proto_max_bulk_len must be >= 1024 bytes" }
+    }
+    if cfg.client_query_buffer_limit < 4096u64 {
+        fail ConfigError { detail: "config error: client_query_buffer_limit must be >= 4096 bytes" }
+    }
+    if cfg.max_resp_depth < 8u32 {
+        fail ConfigError { detail: "config error: max_resp_depth must be >= 8" }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TOML parser (default format)
+// ---------------------------------------------------------------------------
+
+priv fn apply_kv_int(mut cfg: Config, key: str, v: i64) fails { ConfigError } {
+    if key == "port" {
+        if v < 1i64 || v > 65535i64 { fail ConfigError { detail: "invalid port: ${v}" } }
+        cfg.port = v.to_u16()
+    } else if key == "databases" {
+        if v < 1i64 || v > 256i64 { fail ConfigError { detail: "invalid databases: ${v}" } }
+        cfg.databases = v.to_u32()
+    } else if key == "timeout_secs" || key == "timeout" {
+        if v < 0i64 { fail ConfigError { detail: "invalid timeout_secs: ${v}" } }
+        cfg.timeout_secs = v.to_u64()
+    } else if key == "tcp_keepalive_secs" || key == "tcp-keepalive" {
+        if v < 0i64 { fail ConfigError { detail: "invalid tcp_keepalive_secs: ${v}" } }
+        cfg.tcp_keepalive_secs = v.to_u64()
+    } else if key == "max_clients" || key == "maxclients" {
+        if v < 1i64 || v > 1_000_000i64 { fail ConfigError { detail: "invalid max_clients: ${v}" } }
+        cfg.max_clients = v.to_u32()
+    } else if key == "proto_max_bulk_len" || key == "proto-max-bulk-len" {
+        if v < 1024i64 { fail ConfigError { detail: "invalid proto_max_bulk_len: ${v}" } }
+        cfg.proto_max_bulk_len = v.to_u64()
+    } else if key == "client_query_buffer_limit" || key == "client-query-buffer-limit" {
+        if v < 4096i64 { fail ConfigError { detail: "invalid client_query_buffer_limit: ${v}" } }
+        cfg.client_query_buffer_limit = v.to_u64()
+    } else if key == "max_resp_depth" {
+        if v < 8i64 || v > 4096i64 { fail ConfigError { detail: "invalid max_resp_depth: ${v}" } }
+        cfg.max_resp_depth = v.to_u32()
+    } else if key == "slowlog_log_slower_than_us" || key == "slowlog-log-slower-than" {
+        cfg.slowlog_log_slower_than_us = v
+    } else if key == "slowlog_max_len" || key == "slowlog-max-len" {
+        if v < 0i64 { fail ConfigError { detail: "invalid slowlog_max_len: ${v}" } }
+        cfg.slowlog_max_len = v.to_u64()
+    } else {
+        fail ConfigError { detail: "unknown integer config key '${key}'" }
+    }
+}
+
+priv fn apply_kv_str(mut cfg: Config, key: str, v: str) fails { ConfigError } {
+    if key == "bind" {
+        cfg.bind = v.clone()
+    } else if key == "log_level" || key == "loglevel" {
+        cfg.log_level = v.clone()
+    } else if key == "requirepass" {
+        if v.len() == 0u64 { cfg.requirepass = .None } else { cfg.requirepass = .Some(v.clone()) }
+    } else if key == "proto_max_bulk_len" || key == "proto-max-bulk-len" {
+        let .Some(sz) = parse_byte_size(v) else {
+            fail ConfigError { detail: "invalid byte size for '${key}': '${v}'" }
+        }
+        cfg.proto_max_bulk_len = sz
+    } else if key == "client_query_buffer_limit" || key == "client-query-buffer-limit" {
+        let .Some(sz) = parse_byte_size(v) else {
+            fail ConfigError { detail: "invalid byte size for '${key}': '${v}'" }
+        }
+        cfg.client_query_buffer_limit = sz
+    } else {
+        fail ConfigError { detail: "unknown string config key '${key}'" }
+    }
+}
+
+priv fn parse_toml_config(text: str) -> Config fails { ConfigError } {
+    let val = try { toml.parse(text)? } catch {
+        e => fail ConfigError { detail: "TOML parse error at ${e.line}:${e.col}" }
+    }
+    let cfg = Config.default()
+    match val {
+        .Table { entries } => {
+            for e in entries {
+                match e.value {
+                    .Str { v } => apply_kv_str(mut cfg, e.key, v)?
+                    .Int { v } => apply_kv_int(mut cfg, e.key, v)?
+                    _ => fail ConfigError { detail: "TOML key '${e.key}' has unsupported value type" }
+                }
+            }
+        }
+        _ => fail ConfigError { detail: "TOML root must be a table" }
+    }
+    validate(cfg)?
+    cfg
+}
+
+// ---------------------------------------------------------------------------
+// YAML parser (.yml / .yaml)
+// ---------------------------------------------------------------------------
+
+priv fn parse_yaml_config(text: str) -> Config fails { ConfigError } {
+    let doc = try { yaml.parse(text)? } catch {
+        e => fail ConfigError { detail: "YAML parse error at ${e.line}:${e.col}" }
+    }
+    let cfg = Config.default()
+    let .Some(root) = doc.root_id() else {
+        validate(cfg)?
+        return cfg
+    }
+    let str_keys: [str; 4] = ["bind", "log_level", "loglevel", "requirepass"]
+    for k in str_keys {
+        if doc.get(root, k) is .Some(nid) {
+            if doc.as_str(nid) is .Some(sv) {
+                apply_kv_str(mut cfg, k, sv)?
+            } else {
+                fail ConfigError { detail: "YAML key '${k}' must be a string" }
+            }
+        }
+    }
+    let int_keys: [str; 16] = [
+        "port", "databases", "timeout_secs", "timeout",
+        "tcp_keepalive_secs", "tcp-keepalive", "max_clients", "maxclients",
+        "proto_max_bulk_len", "proto-max-bulk-len",
+        "client_query_buffer_limit", "client-query-buffer-limit",
+        "max_resp_depth", "slowlog_log_slower_than_us", "slowlog-log-slower-than",
+        "slowlog_max_len",
+    ]
+    for k in int_keys {
+        if doc.get(root, k) is .Some(nid) {
+            if doc.as_i64(nid) is .Some(iv) {
+                apply_kv_int(mut cfg, k, iv)?
+            } else if doc.as_str(nid) is .Some(sv) {
+                apply_kv_str(mut cfg, k, sv)?
+            } else {
+                fail ConfigError { detail: "YAML key '${k}' must be an integer or byte size" }
+            }
+        }
+    }
+    if doc.get(root, "slowlog-max-len") is .Some(nid) {
+        if doc.as_i64(nid) is .Some(iv) {
+            apply_kv_int(mut cfg, "slowlog-max-len", iv)?
+        }
+    }
+    validate(cfg)?
+    cfg
+}
+
+// ---------------------------------------------------------------------------
+// JSON parser (.json)
+// ---------------------------------------------------------------------------
+
+priv fn parse_json_config(text: str) -> Config fails { ConfigError } {
+    let raw = std.bytes.Bytes.with_capacity(text.len())
+    raw.push_str(text)
+    let cur = std.json.Cursor.new(raw.view_of())
+    let cfg = Config.default()
+    let err_msg: Option<str> = .None
+    let _ = try {
+        let kind = cur.kind()?
+        if !(kind is .Object) {
+            err_msg = .Some("JSON config root must be an object")
+        } else {
+            while cur.next_field()? is .Some(f) {
+                let key = std.text.from_utf8_lossy(f.key_raw)
+                let vk = f.value.kind()?
+                match vk {
+                    .Str => {
+                        let sv = f.value.as_str()?
+                        if key == "bind" { cfg.bind = sv }
+                        else if key == "log_level" || key == "loglevel" { cfg.log_level = sv }
+                        else if key == "requirepass" {
+                            if sv.len() == 0u64 { cfg.requirepass = .None } else { cfg.requirepass = .Some(sv) }
+                        } else if key == "proto_max_bulk_len" || key == "proto-max-bulk-len" {
+                            if parse_byte_size(sv) is .Some(sz) {
+                                cfg.proto_max_bulk_len = sz
+                            } else {
+                                err_msg = .Some("invalid byte size for '${key}': '${sv}'")
+                            }
+                        } else if key == "client_query_buffer_limit" || key == "client-query-buffer-limit" {
+                            if parse_byte_size(sv) is .Some(sz) {
+                                cfg.client_query_buffer_limit = sz
+                            } else {
+                                err_msg = .Some("invalid byte size for '${key}': '${sv}'")
+                            }
+                        }
+                    }
+                    .Number => {
+                        let iv = f.value.as_i64()?
+                        if key == "port" && iv >= 1i64 && iv <= 65535i64 { cfg.port = iv.to_u16() }
+                        else if key == "databases" && iv >= 1i64 && iv <= 256i64 { cfg.databases = iv.to_u32() }
+                        else if (key == "timeout_secs" || key == "timeout") && iv >= 0i64 { cfg.timeout_secs = iv.to_u64() }
+                        else if (key == "tcp_keepalive_secs" || key == "tcp-keepalive") && iv >= 0i64 { cfg.tcp_keepalive_secs = iv.to_u64() }
+                        else if (key == "max_clients" || key == "maxclients") && iv >= 1i64 { cfg.max_clients = iv.to_u32() }
+                        else if (key == "proto_max_bulk_len" || key == "proto-max-bulk-len") && iv >= 1024i64 { cfg.proto_max_bulk_len = iv.to_u64() }
+                        else if (key == "client_query_buffer_limit" || key == "client-query-buffer-limit") && iv >= 4096i64 { cfg.client_query_buffer_limit = iv.to_u64() }
+                        else if key == "max_resp_depth" && iv >= 8i64 { cfg.max_resp_depth = iv.to_u32() }
+                        else if key == "slowlog_log_slower_than_us" || key == "slowlog-log-slower-than" { cfg.slowlog_log_slower_than_us = iv }
+                        else if (key == "slowlog_max_len" || key == "slowlog-max-len") && iv >= 0i64 { cfg.slowlog_max_len = iv.to_u64() }
+                    }
+                    .Null => {
+                        if key == "requirepass" { cfg.requirepass = .None }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        true
+    } catch {
+        e => fail ConfigError { detail: "JSON parse error at byte ${e.at}" }
+    }
+    if err_msg is .Some(m) {
+        fail ConfigError { detail: m }
+    }
+    validate(cfg)?
+    cfg
+}
+
+// ---------------------------------------------------------------------------
+// valkey.conf-compatible directive parser (.conf)
+// ---------------------------------------------------------------------------
+
+priv fn split_conf_tokens(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    let n = line.len()
+    while i < n {
+        while i < n && (line.byte(i) == 32u8 || line.byte(i) == 9u8 || line.byte(i) == 13u8) {
+            i = i + 1u64
+        }
+        if i >= n { break }
+        if line.byte(i) == 35u8 { break } // '#' comment
+        let tok = std.bytes.Bytes.new()
+        let quote: u8 = 0u8
+        if line.byte(i) == 34u8 || line.byte(i) == 39u8 {
+            quote = line.byte(i)
+            i = i + 1u64
+        }
+        while i < n {
+            let c = line.byte(i)
+            if quote != 0u8 {
+                if c == quote {
+                    i = i + 1u64
+                    break
+                }
+                tok.push_byte(c)
+                i = i + 1u64
+            } else {
+                if c == 32u8 || c == 9u8 || c == 13u8 { break }
+                tok.push_byte(c)
+                i = i + 1u64
+            }
+        }
+        out.push(std.text.from_utf8_lossy(tok.view_of()))
+    }
+    out
+}
+
+priv fn parse_conf_config(text: str) -> Config fails { ConfigError } {
+    let cfg = Config.default()
+    let i: u64 = 0u64
+    let n = text.len()
+    let line_no: u64 = 1u64
+    while i < n {
+        let start = i
+        while i < n && text.byte(i) != 10u8 {
+            i = i + 1u64
+        }
+        let line_b = std.bytes.Bytes.new()
+        for k in start..i {
+            line_b.push_byte(text.byte(k))
+        }
+        let line = std.text.from_utf8_lossy(line_b.view_of())
+        let toks = split_conf_tokens(line)
+        if toks.len() > 0u64 {
+            let key = to_ascii_lower(toks[0])
+            if toks.len() < 2u64 {
+                fail ConfigError { detail: "valkey.conf line ${line_no}: directive '${key}' missing value" }
+            }
+            let val = toks[1].clone()
+            if key == "bind" {
+                cfg.bind = val
+            } else if key == "port" {
+                let .Some(p) = parse_u64_strict(val) else {
+                    fail ConfigError { detail: "valkey.conf line ${line_no}: invalid port '${val}'" }
+                }
+                if p < 1u64 || p > 65535u64 {
+                    fail ConfigError { detail: "valkey.conf line ${line_no}: port out of range '${val}'" }
+                }
+                cfg.port = p.to_u16()
+            } else if key == "databases" {
+                let .Some(d) = parse_u64_strict(val) else {
+                    fail ConfigError { detail: "valkey.conf line ${line_no}: invalid databases '${val}'" }
+                }
+                cfg.databases = d.to_u32()
+            } else if key == "timeout" {
+                let .Some(t) = parse_u64_strict(val) else {
+                    fail ConfigError { detail: "valkey.conf line ${line_no}: invalid timeout '${val}'" }
+                }
+                cfg.timeout_secs = t
+            } else if key == "tcp-keepalive" {
+                let .Some(k) = parse_u64_strict(val) else {
+                    fail ConfigError { detail: "valkey.conf line ${line_no}: invalid tcp-keepalive '${val}'" }
+                }
+                cfg.tcp_keepalive_secs = k
+            } else if key == "maxclients" {
+                let .Some(m) = parse_u64_strict(val) else {
+                    fail ConfigError { detail: "valkey.conf line ${line_no}: invalid maxclients '${val}'" }
+                }
+                cfg.max_clients = m.to_u32()
+            } else if key == "proto-max-bulk-len" {
+                let .Some(sz) = parse_byte_size(val) else {
+                    fail ConfigError { detail: "valkey.conf line ${line_no}: invalid proto-max-bulk-len '${val}'" }
+                }
+                cfg.proto_max_bulk_len = sz
+            } else if key == "client-query-buffer-limit" {
+                let .Some(sz) = parse_byte_size(val) else {
+                    fail ConfigError { detail: "valkey.conf line ${line_no}: invalid client-query-buffer-limit '${val}'" }
+                }
+                cfg.client_query_buffer_limit = sz
+            } else if key == "slowlog-log-slower-than" {
+                let .Some(sl) = parse_i64_strict(val) else {
+                    fail ConfigError { detail: "valkey.conf line ${line_no}: invalid slowlog-log-slower-than '${val}'" }
+                }
+                cfg.slowlog_log_slower_than_us = sl
+            } else if key == "slowlog-max-len" {
+                let .Some(ml) = parse_u64_strict(val) else {
+                    fail ConfigError { detail: "valkey.conf line ${line_no}: invalid slowlog-max-len '${val}'" }
+                }
+                cfg.slowlog_max_len = ml
+            } else if key == "loglevel" {
+                cfg.log_level = val
+            } else if key == "requirepass" {
+                if val.len() == 0u64 { cfg.requirepass = .None } else { cfg.requirepass = .Some(val) }
+            }
+        }
+        if i < n { i = i + 1u64 }
+        line_no = line_no + 1u64
+    }
+    validate(cfg)?
+    cfg
+}
+
+/// Parse configuration text using an explicit format.
+pub fn parse_str(text: str, fmt: Format) -> Config fails { ConfigError } {
+    match fmt {
+        .Toml => parse_toml_config(text)?
+        .Yaml => parse_yaml_config(text)?
+        .Json => parse_json_config(text)?
+        .Conf => parse_conf_config(text)?
+    }
+}
+
+/// Load a configuration file from disk, auto-selecting parser from its filename extension.
+pub fn load_file(path: str) -> Config needs { std.sys.Fs } fails { ConfigError } {
+    let fmt = detect_format(path)?
+    let raw = try { std.sys.Fs.read(path)? } catch {
+        _ => fail ConfigError { detail: "failed to read config file '${path}'" }
+    }
+    let text = std.text.from_utf8_lossy(raw.view_of())
+    parse_str(text, fmt)?
+}
