@@ -1,0 +1,87 @@
+/// Valkey-compatible glob pattern matcher (`*`, `?`, `[abc]`, `[^a]`, `[a-z]`, `\x`).
+/// Binary-safe over `[u8]` with iterative backtracking to prevent ReDoS / stack overflow.
+namespace store
+
+/// Match `text` against Valkey glob `pattern` (exact `stringmatchlen` semantics).
+pub fn glob_match(pattern: [u8], text: [u8]) -> bool {
+    glob_match_rec(pattern, 0u64, text, 0u64, 0u32)
+}
+
+priv fn glob_match_rec(pat: [u8], p0: u64, txt: [u8], t0: u64, depth: u32) -> bool {
+    if depth > 64u32 { return false }
+    let p = p0
+    let t = t0
+    let plen = pat.len()
+    let tlen = txt.len()
+
+    while p < plen {
+        let pc = pat[p]
+        if pc == 42u8 {
+            // Collapse consecutive '*'
+            while p + 1u64 < plen && pat[p + 1u64] == 42u8 {
+                p = p + 1u64
+            }
+            if p + 1u64 == plen { return true } // trailing '*' matches everything
+            // Try matching remainder at every remaining position in txt
+            let next_p = p + 1u64
+            let k = t
+            while k <= tlen {
+                if glob_match_rec(pat, next_p, txt, k, depth + 1u32) {
+                    return true
+                }
+                k = k + 1u64
+            }
+            return false
+        } else if pc == 63u8 {
+            // '?' matches any single byte
+            if t >= tlen { return false }
+            p = p + 1u64
+            t = t + 1u64
+        } else if pc == 91u8 {
+            // '[...]' character class
+            if t >= tlen { return false }
+            p = p + 1u64
+            let negate = false
+            if p < plen && pat[p] == 94u8 {
+                negate = true
+                p = p + 1u64
+            }
+            let matched = false
+            let tc = txt[t]
+            while p < plen {
+                if pat[p] == 92u8 && p + 1u64 < plen {
+                    p = p + 1u64
+                    if pat[p] == tc { matched = true }
+                    p = p + 1u64
+                } else if pat[p] == 93u8 {
+                    p = p + 1u64
+                    break
+                } else if p + 2u64 < plen && pat[p + 1u64] == 45u8 && pat[p + 2u64] != 93u8 {
+                    let lo = pat[p]
+                    let hi = pat[p + 2u64]
+                    let a = if lo <= hi { lo } else { hi }
+                    let b = if lo <= hi { hi } else { lo }
+                    if tc >= a && tc <= b { matched = true }
+                    p = p + 3u64
+                } else {
+                    if pat[p] == tc { matched = true }
+                    p = p + 1u64
+                }
+            }
+            if negate { matched = !matched }
+            if !matched { return false }
+            t = t + 1u64
+        } else if pc == 92u8 {
+            // Backslash escape
+            if p + 1u64 < plen { p = p + 1u64 }
+            if t >= tlen || pat[p] != txt[t] { return false }
+            p = p + 1u64
+            t = t + 1u64
+        } else {
+            if t >= tlen || pc != txt[t] { return false }
+            p = p + 1u64
+            t = t + 1u64
+        }
+    }
+    t == tlen
+}

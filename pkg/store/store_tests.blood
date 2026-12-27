@@ -1,0 +1,103 @@
+namespace store
+
+priv fn bstr(s: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_str(s)
+    b
+}
+
+test "glob_match covers wildcards, classes, negation, ranges, and escapes" {
+    assert glob_match(bstr("*").view_of(), bstr("anything").view_of())
+    assert glob_match(bstr("h?llo").view_of(), bstr("hello").view_of())
+    assert !glob_match(bstr("h?llo").view_of(), bstr("hllo").view_of())
+    assert glob_match(bstr("h[ae]llo").view_of(), bstr("hallo").view_of())
+    assert !glob_match(bstr("h[ae]llo").view_of(), bstr("hillo").view_of())
+    assert glob_match(bstr("h[^e]llo").view_of(), bstr("hallo").view_of())
+    assert !glob_match(bstr("h[^e]llo").view_of(), bstr("hello").view_of())
+    assert glob_match(bstr("h[a-c]llo").view_of(), bstr("hbllo").view_of())
+    assert glob_match(bstr("a\\*b").view_of(), bstr("a*b").view_of())
+    assert !glob_match(bstr("a\\*b").view_of(), bstr("axxb").view_of())
+}
+
+test "set, get, NX/XX/IFEQ/GET, and deterministic TTL expiry" {
+    provide { std.sys.Clock.Test } {
+        let s = Store.new(16u32)
+        // Basic SET + GET
+        match s.set_string(0u64, Key.from_str("k1"), bstr("v1"), SetOptions {}, 1000i64) {
+            .Ok { .. } => {}
+            _ => assert false
+        }
+        match s.get_string(0u64, Key.from_str("k1"), 1000i64) {
+            .Hit { data } => assert std.text.from_utf8_lossy(data.view_of()) == "v1"
+            _ => assert false
+        }
+        // NX fails on existing key, still returns old value when GET requested
+        match s.set_string(0u64, Key.from_str("k1"), bstr("v2"), SetOptions { cond: .Nx, get_old: true }, 1000i64) {
+            .NotPerformed { old } => {
+                assert old is .Some(_)
+            }
+            _ => assert false
+        }
+        // Valkey 8.1 IFEQ succeeds when matching, fails when different
+        match s.set_string(0u64, Key.from_str("k1"), bstr("v3"), SetOptions { ifeq: .Some(bstr("wrong")) }, 1000i64) {
+            .NotPerformed { .. } => {}
+            _ => assert false
+        }
+        match s.set_string(0u64, Key.from_str("k1"), bstr("v3"), SetOptions { ifeq: .Some(bstr("v1")), expire: .AtMs { at_ms: 2500i64 } }, 1000i64) {
+            .Ok { .. } => {}
+            _ => assert false
+        }
+        assert s.pttl(0u64, Key.from_str("k1"), 1000i64) == 1500i64
+        // At 2500ms, key expires lazily
+        match s.get_string(0u64, Key.from_str("k1"), 2500i64) {
+            .Miss => {}
+            _ => assert false
+        }
+        assert s.pttl(0u64, Key.from_str("k1"), 2500i64) == -2i64
+    }
+}
+
+test "incr_by overflow guard and incr_by_float" {
+    provide { std.sys.Clock.Test } {
+        let s = Store.new(4u32)
+        match s.incr_by(0u64, Key.from_str("cnt"), 9_223_372_036_854_775_807i64, 100i64) {
+            .Ok { value } => assert value == 9_223_372_036_854_775_807i64
+            _ => assert false
+        }
+        match s.incr_by(0u64, Key.from_str("cnt"), 1i64, 100i64) {
+            .Overflow => {}
+            _ => assert false
+        }
+        match s.incr_by_float(0u64, Key.from_str("flt"), 2.5, 100i64) {
+            .Ok { value } => assert value == 2.5
+            _ => assert false
+        }
+        match s.incr_by_float(0u64, Key.from_str("flt"), -0.5, 100i64) {
+            .Ok { value } => assert value == 2.0
+            _ => assert false
+        }
+    }
+}
+
+test "setrange zero-padding and scan cursor completeness" {
+    provide { std.sys.Clock.Test } {
+        let s = Store.new(4u32)
+        match s.setrange_string(0u64, Key.from_str("pad"), 4u64, bstr("hi").view_of(), 1024u64, 100i64) {
+            .Ok { new_len } => assert new_len == 6u64
+            _ => assert false
+        }
+        match s.get_string(0u64, Key.from_str("pad"), 100i64) {
+            .Hit { data } => {
+                assert data.len() == 6u64
+                assert data.view_of()[0] == 0u8
+                assert data.view_of()[4] == 104u8
+            }
+            _ => assert false
+        }
+        let _ = s.set_string(0u64, Key.from_str("user:1"), bstr("a"), SetOptions {}, 100i64)
+        let _ = s.set_string(0u64, Key.from_str("user:2"), bstr("b"), SetOptions {}, 100i64)
+        let (cur, found) = s.scan(0u64, 0u64, .Some(bstr("user:*").view_of()), .None, 10u64, 100i64)
+        assert cur == 0u64
+        assert found.len() == 2u64
+    }
+}

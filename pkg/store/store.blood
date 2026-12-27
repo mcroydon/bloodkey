@@ -1,2 +1,945 @@
+/// Multi-database binary-safe in-memory Valkey data store with millisecond TTL expiration.
 namespace store
-pub struct Placeholder {}
+
+/// Binary-safe key wrapper implementing FNV-1a `Hash` and exact bytewise `Eq`.
+pub struct Key {
+    pub raw: std.bytes.Bytes
+}
+
+pub fn Key.from_slice(s: [u8]) -> Key {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_bytes(s)
+    Key { raw: move b }
+}
+
+pub fn Key.from_str(s: str) -> Key {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_str(s)
+    Key { raw: move b }
+}
+
+impl std.Eq for Key {
+    fn eq(a: Key, b: Key) -> bool {
+        let av = a.raw.view_of()
+        let bv = b.raw.view_of()
+        if av.len() != bv.len() { return false }
+        for i in 0u64..av.len() {
+            if av[i] != bv[i] { return false }
+        }
+        true
+    }
+}
+
+impl std.Hash for Key {
+    fn hash(k: Key) -> u64 {
+        let v = k.raw.view_of()
+        let h: u64 = 0xcbf2_9ce4_8422_2325u64
+        for i in 0u64..v.len() {
+            h = h ^ v[i].to_u64()
+            h = h.wrapping_mul(0x0000_0100_0000_01b3u64)
+        }
+        h
+    }
+}
+
+/// Stored value variants (Phase 1: String; Phase 2+: Hash, List, Set, ZSet, Stream).
+pub enum Value {
+    String { data: std.bytes.Bytes }
+}
+
+pub fn Value.type_name(v: Value) -> str {
+    match v {
+        .String { .. } => "string"
+    }
+}
+
+/// Slot in the dense database table. Key map stores `Key -> slot_idx` for O(1) lookup,
+/// O(1) in-place mutation, O(1) `RANDOMKEY`, and incremental `SCAN` cursors.
+priv struct EntrySlot {
+    alive: bool
+    key: Key
+    val: Value
+    has_expire: bool
+    expire_at_ms: i64
+    version: u64
+    lru_ms: i64
+}
+
+pub struct Database {
+    priv index: std.Map<Key, u64>
+    priv slots: Vec<EntrySlot>
+    priv free_list: Vec<u64>
+    pub live_count: u64
+    pub expire_count: u64
+}
+
+pub fn Database.new() -> Database {
+    Database {
+        index: std.Map.new<Key, u64>()
+        slots: []
+        free_list: []
+        live_count: 0u64
+        expire_count: 0u64
+    }
+}
+
+pub struct Store {
+    pub dbs: Vec<Database>
+    pub version_seq: u64
+    priv rng_state: u64
+    pub keyspace_hits: u64
+    pub keyspace_misses: u64
+    pub expired_keys: u64
+    pub total_commands_processed: u64
+    pub start_wall_sec: i64
+}
+
+pub fn now_wall_ms() -> i64 needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    ts.ns / 1_000_000i64
+}
+
+pub fn now_wall_sec_usec() -> (i64, i64) needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    let sec = ts.ns / 1_000_000_000i64
+    let rem_ns = ts.ns - sec * 1_000_000_000i64
+    (sec, rem_ns / 1_000i64)
+}
+
+pub fn Store.new(num_dbs: u32) -> Store needs { std.sys.Clock } {
+    let count = if num_dbs == 0u32 { 16u32 } else { num_dbs }
+    let dbs = Vec.with_capacity<Database>(count.to_u64())
+    for _ in 0u32..count {
+        dbs.push(Database.new())
+    }
+    let (sec, _) = now_wall_sec_usec()
+    Store {
+        dbs: move dbs
+        version_seq: 1u64
+        rng_state: 0x6b10_0d0e_2026_0001u64
+        keyspace_hits: 0u64
+        keyspace_misses: 0u64
+        expired_keys: 0u64
+        total_commands_processed: 0u64
+        start_wall_sec: sec
+    }
+}
+
+priv fn next_rand(mut s: Store) -> u64 {
+    s.rng_state = s.rng_state.wrapping_add(0x9e37_79b9_7f4a_7c15u64)
+    let z = s.rng_state
+    z = (z ^ (z >> 30u64)).wrapping_mul(0xbf58_476d_1ce4_e5b9u64)
+    z = (z ^ (z >> 27u64)).wrapping_mul(0x94d0_49bb_1331_11ebu64)
+    z ^ (z >> 31u64)
+}
+
+priv fn next_version(mut s: Store) -> u64 {
+    s.version_seq = s.version_seq + 1u64
+    s.version_seq
+}
+
+/// Remove a live slot by index (internal helper).
+priv fn remove_slot(mut db: Database, idx: u64) {
+    if idx >= db.slots.len() || !db.slots[idx].alive { return }
+    let k = db.slots[idx].key.clone()
+    let _ = db.index.remove(k)
+    if db.slots[idx].has_expire && db.expire_count > 0u64 {
+        db.expire_count = db.expire_count - 1u64
+    }
+    db.slots[idx].alive = false
+    db.slots[idx].has_expire = false
+    db.slots[idx].expire_at_ms = 0i64
+    db.slots[idx].val = .String { data: std.bytes.Bytes.new() }
+    if db.live_count > 0u64 {
+        db.live_count = db.live_count - 1u64
+    }
+    db.free_list.push(idx)
+}
+
+/// Look up key in `db`, lazily deleting if expired at `now_ms`.
+priv fn lookup_live(mut s: Store, db_idx: u64, key: Key, now_ms: i64) -> Option<u64> {
+    let .Some(slot_idx) = s.dbs[db_idx].index.get_cloned(key) else {
+        return .None
+    }
+    if !s.dbs[db_idx].slots[slot_idx].alive {
+        return .None
+    }
+    if s.dbs[db_idx].slots[slot_idx].has_expire && now_ms >= s.dbs[db_idx].slots[slot_idx].expire_at_ms {
+        remove_slot(mut s.dbs[db_idx], slot_idx)
+        s.expired_keys = s.expired_keys + 1u64
+        return .None
+    }
+    .Some(slot_idx)
+}
+
+/// Bounded randomized active TTL sweep (Valkey's 20-key sampling per tick).
+pub fn Store.active_expire_cycle(mut s: Store, now_ms: i64, samples_per_db: u64) -> u64 {
+    let removed: u64 = 0u64
+    for db_idx in 0u64..s.dbs.len() {
+        if s.dbs[db_idx].expire_count == 0u64 || s.dbs[db_idx].slots.len() == 0u64 {
+            continue
+        }
+        let n = s.dbs[db_idx].slots.len()
+        let probes = if samples_per_db < n { samples_per_db } else { n }
+        for _ in 0u64..probes {
+            let idx = next_rand(mut s) % n
+            if s.dbs[db_idx].slots[idx].alive
+                && s.dbs[db_idx].slots[idx].has_expire
+                && now_ms >= s.dbs[db_idx].slots[idx].expire_at_ms
+            {
+                remove_slot(mut s.dbs[db_idx], idx)
+                s.expired_keys = s.expired_keys + 1u64
+                removed = removed + 1u64
+            }
+        }
+    }
+    removed
+}
+
+// ---------------------------------------------------------------------------
+// Set & Expire option types
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show, Copy)
+pub enum SetCondition {
+    Always
+    Nx
+    Xx
+}
+
+@derive(Eq, Show, Copy)
+pub enum ExpireSpec {
+    None
+    KeepTtl
+    AtMs { at_ms: i64 }
+}
+
+pub struct SetOptions {
+    pub cond: SetCondition = .Always
+    pub expire: ExpireSpec = .None
+    pub get_old: bool = false
+    pub ifeq: Option<std.bytes.Bytes> = .None
+}
+
+pub enum SetOutcome {
+    Ok { old: Option<std.bytes.Bytes> }
+    NotPerformed { old: Option<std.bytes.Bytes> }
+    WrongType
+}
+
+pub enum GetOutcome {
+    Hit { data: std.bytes.Bytes }
+    Miss
+    WrongType
+}
+
+@derive(Eq, Show, Copy)
+pub enum ExpireFlags {
+    None
+    Nx
+    Xx
+    Gt
+    Lt
+}
+
+pub enum IncrOutcome {
+    Ok { value: i64 }
+    WrongType
+    NotInteger
+    Overflow
+}
+
+pub enum IncrFloatOutcome {
+    Ok { value: f64 }
+    WrongType
+    NotFloat
+    NanOrInf
+}
+
+pub enum RangeWriteOutcome {
+    Ok { new_len: u64 }
+    WrongType
+    TooLarge
+}
+
+// ---------------------------------------------------------------------------
+// Strict integer helper for INCR / DECR / OBJECT ENCODING
+// ---------------------------------------------------------------------------
+
+pub fn parse_i64_strict(b: [u8]) -> Option<i64> {
+    if b.len() == 0u64 { return .None }
+    let neg = b[0] == 45u8
+    let start: u64 = if neg { 1u64 } else { 0u64 }
+    if start >= b.len() { return .None }
+    // Valkey rejects leading zeros like "01" or "-0" for INCR/DECR string2ll
+    if b.len() > 1u64 && !neg && b[0] == 48u8 { return .None }
+    if neg && b[1] == 48u8 { return .None }
+    let acc: u64 = 0u64
+    let max_pos: u64 = 9_223_372_036_854_775_807u64
+    let max_neg: u64 = 9_223_372_036_854_775_808u64
+    let limit: u64 = if neg { max_neg } else { max_pos }
+    for i in start..b.len() {
+        let ch = b[i]
+        if ch < 48u8 || ch > 57u8 { return .None }
+        let d = (ch - 48u8).to_u64()
+        if acc > (limit - d) / 10u64 { return .None }
+        acc = acc * 10u64 + d
+    }
+    if neg {
+        if acc == max_neg {
+            .Some(-9_223_372_036_854_775_807i64 - 1i64)
+        } else {
+            .Some(-(acc.to_i64()))
+        }
+    } else {
+        .Some(acc.to_i64())
+    }
+}
+
+priv fn checked_add_i64(a: i64, b: i64) -> Option<i64> {
+    let max_i: i64 = 9_223_372_036_854_775_807i64
+    let min_i: i64 = -9_223_372_036_854_775_807i64 - 1i64
+    if b > 0i64 && a > max_i - b { return .None }
+    if b < 0i64 && a < min_i - b { return .None }
+    .Some(a + b)
+}
+
+priv fn bytes_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Core String operations
+// ---------------------------------------------------------------------------
+
+pub fn Store.get_string(mut s: Store, db_idx: u64, key: Key, now_ms: i64) -> GetOutcome {
+    let .Some(idx) = lookup_live(mut s, db_idx, key, now_ms) else {
+        s.keyspace_misses = s.keyspace_misses + 1u64
+        return .Miss
+    }
+    s.keyspace_hits = s.keyspace_hits + 1u64
+    s.dbs[db_idx].slots[idx].lru_ms = now_ms
+    match s.dbs[db_idx].slots[idx].val {
+        .String { data } => .Hit { data: data.clone() }
+    }
+}
+
+pub fn Store.set_string(
+    mut s: Store,
+    db_idx: u64,
+    move key: Key,
+    move value: std.bytes.Bytes,
+    opts: SetOptions,
+    now_ms: i64,
+) -> SetOutcome {
+    let existing = lookup_live(mut s, db_idx, key.clone(), now_ms)
+    let old_val: Option<std.bytes.Bytes> = .None
+    if opts.get_old || (opts.ifeq is .Some(_)) {
+        if existing is .Some(idx) {
+            match s.dbs[db_idx].slots[idx].val {
+                .String { data } => { old_val = .Some(data.clone()) }
+            }
+        }
+    }
+
+    // Check NX / XX / IFEQ preconditions
+    if opts.cond == .Nx && (existing is .Some(_)) {
+        return .NotPerformed { old: move old_val }
+    }
+    if opts.cond == .Xx && (existing is .None) {
+        return .NotPerformed { old: move old_val }
+    }
+    if opts.ifeq is .Some(expected) {
+        match old_val {
+            .Some(cur) => {
+                if !bytes_equal(cur.view_of(), expected.view_of()) {
+                    return .NotPerformed { old: .Some(cur.clone()) }
+                }
+            }
+            .None => return .NotPerformed { old: .None }
+        }
+    }
+
+    // Resolve expiration
+    let new_has_exp = false
+    let new_exp_ms: i64 = 0i64
+    match opts.expire {
+        .None => {}
+        .KeepTtl => {
+            if existing is .Some(idx) {
+                new_has_exp = s.dbs[db_idx].slots[idx].has_expire
+                new_exp_ms = s.dbs[db_idx].slots[idx].expire_at_ms
+            }
+        }
+        .AtMs { at_ms } => {
+            new_has_exp = true
+            new_exp_ms = at_ms
+        }
+    }
+
+    // If new expiry is already in the past, delete existing key (Valkey behavior for EXAT/PXAT <= now)
+    if new_has_exp && now_ms >= new_exp_ms {
+        if existing is .Some(idx) {
+            remove_slot(mut s.dbs[db_idx], idx)
+            s.expired_keys = s.expired_keys + 1u64
+        }
+        return .Ok { old: move old_val }
+    }
+
+    let ver = next_version(mut s)
+    if existing is .Some(idx) {
+        let was_exp = s.dbs[db_idx].slots[idx].has_expire
+        if !was_exp && new_has_exp {
+            s.dbs[db_idx].expire_count = s.dbs[db_idx].expire_count + 1u64
+        } else if was_exp && !new_has_exp && s.dbs[db_idx].expire_count > 0u64 {
+            s.dbs[db_idx].expire_count = s.dbs[db_idx].expire_count - 1u64
+        }
+        s.dbs[db_idx].slots[idx].val = .String { data: move value }
+        s.dbs[db_idx].slots[idx].has_expire = new_has_exp
+        s.dbs[db_idx].slots[idx].expire_at_ms = new_exp_ms
+        s.dbs[db_idx].slots[idx].version = ver
+        s.dbs[db_idx].slots[idx].lru_ms = now_ms
+    } else {
+        let slot = EntrySlot {
+            alive: true
+            key: key.clone()
+            val: .String { data: move value }
+            has_expire: new_has_exp
+            expire_at_ms: new_exp_ms
+            version: ver
+            lru_ms: now_ms
+        }
+        let slot_idx: u64 = if s.dbs[db_idx].free_list.len() > 0u64 {
+            let fi = s.dbs[db_idx].free_list.pop() ?? 0u64
+            s.dbs[db_idx].slots[fi] = move slot
+            fi
+        } else {
+            let ni = s.dbs[db_idx].slots.len()
+            s.dbs[db_idx].slots.push(move slot)
+            ni
+        }
+        let _ = s.dbs[db_idx].index.insert(move key, slot_idx)
+        s.dbs[db_idx].live_count = s.dbs[db_idx].live_count + 1u64
+        if new_has_exp {
+            s.dbs[db_idx].expire_count = s.dbs[db_idx].expire_count + 1u64
+        }
+    }
+    .Ok { old: move old_val }
+}
+
+pub fn Store.append_string(
+    mut s: Store,
+    db_idx: u64,
+    move key: Key,
+    suffix: [u8],
+    max_len: u64,
+    now_ms: i64,
+) -> RangeWriteOutcome {
+    if lookup_live(mut s, db_idx, key.clone(), now_ms) is .Some(idx) {
+        let cur_len = match s.dbs[db_idx].slots[idx].val {
+            .String { data } => data.len()
+        }
+        if cur_len + suffix.len() > max_len { return .TooLarge }
+        let merged = std.bytes.Bytes.with_capacity(cur_len + suffix.len())
+        match s.dbs[db_idx].slots[idx].val {
+            .String { data } => merged.push_bytes(data.view_of())
+        }
+        merged.push_bytes(suffix)
+        let nl = merged.len()
+        let ver = next_version(mut s)
+        s.dbs[db_idx].slots[idx].val = .String { data: move merged }
+        s.dbs[db_idx].slots[idx].version = ver
+        s.dbs[db_idx].slots[idx].lru_ms = now_ms
+        .Ok { new_len: nl }
+    } else {
+        if suffix.len() > max_len { return .TooLarge }
+        let b = std.bytes.Bytes.with_capacity(suffix.len())
+        b.push_bytes(suffix)
+        let nl = b.len()
+        let _ = s.set_string(db_idx, move key, move b, SetOptions {}, now_ms)
+        .Ok { new_len: nl }
+    }
+}
+
+pub fn Store.setrange_string(
+    mut s: Store,
+    db_idx: u64,
+    move key: Key,
+    offset: u64,
+    patch: [u8],
+    max_len: u64,
+    now_ms: i64,
+) -> RangeWriteOutcome {
+    let existing = lookup_live(mut s, db_idx, key.clone(), now_ms)
+    if patch.len() == 0u64 {
+        if existing is .Some(idx) {
+            let len = match s.dbs[db_idx].slots[idx].val {
+                .String { data } => data.len()
+            }
+            return .Ok { new_len: len }
+        }
+        return .Ok { new_len: 0u64 }
+    }
+    if offset > max_len || patch.len() > max_len - offset {
+        return .TooLarge
+    }
+    let end_pos = offset + patch.len()
+    let buf = std.bytes.Bytes.new()
+    if existing is .Some(idx) {
+        match s.dbs[db_idx].slots[idx].val {
+            .String { data } => buf.push_bytes(data.view_of())
+        }
+    }
+    let target_len = if end_pos > buf.len() { end_pos } else { buf.len() }
+    let out = std.bytes.Bytes.with_capacity(target_len)
+    let cur = buf.view_of()
+    for i in 0u64..target_len {
+        if i >= offset && i < end_pos {
+            out.push_byte(patch[i - offset])
+        } else if i < cur.len() {
+            out.push_byte(cur[i])
+        } else {
+            out.push_byte(0u8)
+        }
+    }
+    if existing is .Some(idx) {
+        let ver = next_version(mut s)
+        s.dbs[db_idx].slots[idx].val = .String { data: move out }
+        s.dbs[db_idx].slots[idx].version = ver
+        s.dbs[db_idx].slots[idx].lru_ms = now_ms
+    } else {
+        let _ = s.set_string(db_idx, move key, move out, SetOptions {}, now_ms)
+    }
+    .Ok { new_len: target_len }
+}
+
+pub fn Store.incr_by(
+    mut s: Store,
+    db_idx: u64,
+    move key: Key,
+    delta: i64,
+    now_ms: i64,
+) -> IncrOutcome {
+    let cur_val: i64 = 0i64
+    let existing = lookup_live(mut s, db_idx, key.clone(), now_ms)
+    if existing is .Some(idx) {
+        let parsed = match s.dbs[db_idx].slots[idx].val {
+            .String { data } => parse_i64_strict(data.view_of())
+        }
+        let .Some(iv) = parsed else { return .NotInteger }
+        cur_val = iv
+    }
+    let .Some(next_v) = checked_add_i64(cur_val, delta) else {
+        return .Overflow
+    }
+    let enc = std.bytes.Bytes.new()
+    enc.push_i64(next_v)
+    if existing is .Some(idx) {
+        let ver = next_version(mut s)
+        s.dbs[db_idx].slots[idx].val = .String { data: move enc }
+        s.dbs[db_idx].slots[idx].version = ver
+        s.dbs[db_idx].slots[idx].lru_ms = now_ms
+    } else {
+        let _ = s.set_string(db_idx, move key, move enc, SetOptions {}, now_ms)
+    }
+    .Ok { value: next_v }
+}
+
+pub fn Store.incr_by_float(
+    mut s: Store,
+    db_idx: u64,
+    move key: Key,
+    delta: f64,
+    now_ms: i64,
+) -> IncrFloatOutcome {
+    if delta != delta || delta == 1.0 / 0.0 || delta == -1.0 / 0.0 {
+        return .NanOrInf
+    }
+    let cur_val: f64 = 0.0
+    let existing = lookup_live(mut s, db_idx, key.clone(), now_ms)
+    if existing is .Some(idx) {
+        let ok: Option<f64> = match s.dbs[db_idx].slots[idx].val {
+            .String { data } => {
+                let bv = data.view_of()
+                if bv.len() == 0u64 {
+                    .Some(0.0)
+                } else {
+                    let first = bv[0]
+                    let last = bv[bv.len() - 1u64]
+                    if first == 32u8 || first == 9u8 || first == 10u8 || first == 13u8
+                        || last == 32u8 || last == 9u8 || last == 10u8 || last == 13u8
+                    {
+                        .None
+                    } else {
+                        try {
+                            let fv = std.num.parse_f64_bytes(bv)?
+                            if fv != fv { .None } else { .Some(fv) }
+                        } catch {
+                            _ => .None
+                        }
+                    }
+                }
+            }
+        }
+        let .Some(fv) = ok else { return .NotFloat }
+        cur_val = fv
+    }
+    let next_v = cur_val + delta
+    if next_v != next_v || next_v == 1.0 / 0.0 || next_v == -1.0 / 0.0 {
+        return .NanOrInf
+    }
+    let norm = if next_v == 0.0 { 0.0 } else { next_v }
+    let formatted = "${norm}"
+    let enc = std.bytes.Bytes.with_capacity(formatted.len())
+    enc.push_str(formatted)
+    if existing is .Some(idx) {
+        let ver = next_version(mut s)
+        s.dbs[db_idx].slots[idx].val = .String { data: move enc }
+        s.dbs[db_idx].slots[idx].version = ver
+        s.dbs[db_idx].slots[idx].lru_ms = now_ms
+    } else {
+        let _ = s.set_string(db_idx, move key, move enc, SetOptions {}, now_ms)
+    }
+    .Ok { value: norm }
+}
+
+// ---------------------------------------------------------------------------
+// Key & Expiry operations
+// ---------------------------------------------------------------------------
+
+pub fn Store.del_key(mut s: Store, db_idx: u64, key: Key, now_ms: i64) -> bool {
+    let .Some(idx) = lookup_live(mut s, db_idx, key, now_ms) else {
+        return false
+    }
+    remove_slot(mut s.dbs[db_idx], idx)
+    true
+}
+
+pub fn Store.exists_key(mut s: Store, db_idx: u64, key: Key, now_ms: i64) -> bool {
+    lookup_live(mut s, db_idx, key, now_ms) is .Some(_)
+}
+
+pub fn Store.type_of(mut s: Store, db_idx: u64, key: Key, now_ms: i64) -> str {
+    let .Some(idx) = lookup_live(mut s, db_idx, key, now_ms) else {
+        return "none"
+    }
+    s.dbs[db_idx].slots[idx].val.type_name()
+}
+
+pub fn Store.object_encoding(mut s: Store, db_idx: u64, key: Key, now_ms: i64) -> Option<str> {
+    let .Some(idx) = lookup_live(mut s, db_idx, key, now_ms) else {
+        return .None
+    }
+    match s.dbs[db_idx].slots[idx].val {
+        .String { data } => {
+            if parse_i64_strict(data.view_of()) is .Some(_) {
+                .Some("int")
+            } else if data.len() <= 44u64 {
+                .Some("embstr")
+            } else {
+                .Some("raw")
+            }
+        }
+    }
+}
+
+pub fn Store.set_expire_at_ms(
+    mut s: Store,
+    db_idx: u64,
+    key: Key,
+    at_ms: i64,
+    flags: ExpireFlags,
+    now_ms: i64,
+) -> bool {
+    let .Some(idx) = lookup_live(mut s, db_idx, key, now_ms) else {
+        return false
+    }
+    let has_exp = s.dbs[db_idx].slots[idx].has_expire
+    let cur_exp = s.dbs[db_idx].slots[idx].expire_at_ms
+    match flags {
+        .None => {}
+        .Nx => { if has_exp { return false } }
+        .Xx => { if !has_exp { return false } }
+        .Gt => { if !has_exp || at_ms <= cur_exp { return false } }
+        .Lt => { if has_exp && at_ms >= cur_exp { return false } }
+    }
+    if now_ms >= at_ms {
+        remove_slot(mut s.dbs[db_idx], idx)
+        s.expired_keys = s.expired_keys + 1u64
+        return true
+    }
+    if !has_exp {
+        s.dbs[db_idx].expire_count = s.dbs[db_idx].expire_count + 1u64
+    }
+    s.dbs[db_idx].slots[idx].has_expire = true
+    s.dbs[db_idx].slots[idx].expire_at_ms = at_ms
+    s.dbs[db_idx].slots[idx].version = next_version(mut s)
+    true
+}
+
+pub fn Store.pttl(mut s: Store, db_idx: u64, key: Key, now_ms: i64) -> i64 {
+    let .Some(idx) = lookup_live(mut s, db_idx, key, now_ms) else {
+        return -2i64
+    }
+    if !s.dbs[db_idx].slots[idx].has_expire {
+        return -1i64
+    }
+    let rem = s.dbs[db_idx].slots[idx].expire_at_ms - now_ms
+    if rem < 0i64 { 0i64 } else { rem }
+}
+
+pub fn Store.ttl(mut s: Store, db_idx: u64, key: Key, now_ms: i64) -> i64 {
+    let p = s.pttl(db_idx, key, now_ms)
+    if p < 0i64 { return p }
+    (p + 500i64) / 1000i64
+}
+
+pub fn Store.pexpiretime(mut s: Store, db_idx: u64, key: Key, now_ms: i64) -> i64 {
+    let .Some(idx) = lookup_live(mut s, db_idx, key, now_ms) else {
+        return -2i64
+    }
+    if !s.dbs[db_idx].slots[idx].has_expire {
+        return -1i64
+    }
+    s.dbs[db_idx].slots[idx].expire_at_ms
+}
+
+pub fn Store.persist(mut s: Store, db_idx: u64, key: Key, now_ms: i64) -> bool {
+    let .Some(idx) = lookup_live(mut s, db_idx, key, now_ms) else {
+        return false
+    }
+    if !s.dbs[db_idx].slots[idx].has_expire {
+        return false
+    }
+    s.dbs[db_idx].slots[idx].has_expire = false
+    s.dbs[db_idx].slots[idx].expire_at_ms = 0i64
+    if s.dbs[db_idx].expire_count > 0u64 {
+        s.dbs[db_idx].expire_count = s.dbs[db_idx].expire_count - 1u64
+    }
+    s.dbs[db_idx].slots[idx].version = next_version(mut s)
+    true
+}
+
+pub fn Store.touch_key(mut s: Store, db_idx: u64, key: Key, now_ms: i64) -> bool {
+    let .Some(idx) = lookup_live(mut s, db_idx, key, now_ms) else {
+        return false
+    }
+    s.dbs[db_idx].slots[idx].lru_ms = now_ms
+    true
+}
+
+pub fn Store.rename(mut s: Store, db_idx: u64, src: Key, move dst: Key, nx: bool, now_ms: i64) -> i8 {
+    // Returns: -1 = no such key, 0 = NX blocked, 1 = renamed
+    let .Some(src_idx) = lookup_live(mut s, db_idx, src.clone(), now_ms) else {
+        return -1i8
+    }
+    if src == dst {
+        return if nx { 0i8 } else { 1i8 }
+    }
+    let dst_existing = lookup_live(mut s, db_idx, dst.clone(), now_ms)
+    if nx && (dst_existing is .Some(_)) {
+        return 0i8
+    }
+    let val = s.dbs[db_idx].slots[src_idx].val.clone()
+    let has_exp = s.dbs[db_idx].slots[src_idx].has_expire
+    let exp_ms = s.dbs[db_idx].slots[src_idx].expire_at_ms
+    remove_slot(mut s.dbs[db_idx], src_idx)
+    if dst_existing is .Some(didx) {
+        remove_slot(mut s.dbs[db_idx], didx)
+    }
+    let ver = next_version(mut s)
+    let slot = EntrySlot {
+        alive: true
+        key: dst.clone()
+        val: move val
+        has_expire: has_exp
+        expire_at_ms: exp_ms
+        version: ver
+        lru_ms: now_ms
+    }
+    let slot_idx: u64 = if s.dbs[db_idx].free_list.len() > 0u64 {
+        let fi = s.dbs[db_idx].free_list.pop() ?? 0u64
+        s.dbs[db_idx].slots[fi] = move slot
+        fi
+    } else {
+        let ni = s.dbs[db_idx].slots.len()
+        s.dbs[db_idx].slots.push(move slot)
+        ni
+    }
+    let _ = s.dbs[db_idx].index.insert(move dst, slot_idx)
+    s.dbs[db_idx].live_count = s.dbs[db_idx].live_count + 1u64
+    if has_exp {
+        s.dbs[db_idx].expire_count = s.dbs[db_idx].expire_count + 1u64
+    }
+    1i8
+}
+
+pub fn Store.copy_key(
+    mut s: Store,
+    src_db: u64,
+    src: Key,
+    dst_db: u64,
+    move dst: Key,
+    replace: bool,
+    now_ms: i64,
+) -> bool {
+    let .Some(src_idx) = lookup_live(mut s, src_db, src.clone(), now_ms) else {
+        return false
+    }
+    if src_db == dst_db && src == dst {
+        return false
+    }
+    let dst_existing = lookup_live(mut s, dst_db, dst.clone(), now_ms)
+    if !replace && (dst_existing is .Some(_)) {
+        return false
+    }
+    let val = s.dbs[src_db].slots[src_idx].val.clone()
+    let has_exp = s.dbs[src_db].slots[src_idx].has_expire
+    let exp_ms = s.dbs[src_db].slots[src_idx].expire_at_ms
+    if dst_existing is .Some(didx) {
+        remove_slot(mut s.dbs[dst_db], didx)
+    }
+    let ver = next_version(mut s)
+    let slot = EntrySlot {
+        alive: true
+        key: dst.clone()
+        val: move val
+        has_expire: has_exp
+        expire_at_ms: exp_ms
+        version: ver
+        lru_ms: now_ms
+    }
+    let slot_idx: u64 = if s.dbs[dst_db].free_list.len() > 0u64 {
+        let fi = s.dbs[dst_db].free_list.pop() ?? 0u64
+        s.dbs[dst_db].slots[fi] = move slot
+        fi
+    } else {
+        let ni = s.dbs[dst_db].slots.len()
+        s.dbs[dst_db].slots.push(move slot)
+        ni
+    }
+    let _ = s.dbs[dst_db].index.insert(move dst, slot_idx)
+    s.dbs[dst_db].live_count = s.dbs[dst_db].live_count + 1u64
+    if has_exp {
+        s.dbs[dst_db].expire_count = s.dbs[dst_db].expire_count + 1u64
+    }
+    true
+}
+
+pub fn Store.keys_matching(mut s: Store, db_idx: u64, pattern: [u8], now_ms: i64) -> Vec<std.bytes.Bytes> {
+    let out: Vec<std.bytes.Bytes> = []
+    let n = s.dbs[db_idx].slots.len()
+    for i in 0u64..n {
+        if !s.dbs[db_idx].slots[i].alive { continue }
+        if s.dbs[db_idx].slots[i].has_expire && now_ms >= s.dbs[db_idx].slots[i].expire_at_ms {
+            remove_slot(mut s.dbs[db_idx], i)
+            s.expired_keys = s.expired_keys + 1u64
+            continue
+        }
+        if glob_match(pattern, s.dbs[db_idx].slots[i].key.raw.view_of()) {
+            out.push(s.dbs[db_idx].slots[i].key.raw.clone())
+        }
+    }
+    out
+}
+
+pub fn Store.scan(
+    mut s: Store,
+    db_idx: u64,
+    cursor: u64,
+    pattern: Option<[u8]>,
+    type_filter: Option<str>,
+    count_hint: u64,
+    now_ms: i64,
+) -> (u64, Vec<std.bytes.Bytes>) {
+    let out: Vec<std.bytes.Bytes> = []
+    let n = s.dbs[db_idx].slots.len()
+    if cursor >= n { return (0u64, move out) }
+    let limit = if count_hint == 0u64 { 10u64 } else { count_hint }
+    let max_steps = limit * 10u64
+    let i = cursor
+    let steps: u64 = 0u64
+    while i < n && out.len() < limit && steps < max_steps {
+        steps = steps + 1u64
+        if s.dbs[db_idx].slots[i].alive {
+            if s.dbs[db_idx].slots[i].has_expire && now_ms >= s.dbs[db_idx].slots[i].expire_at_ms {
+                remove_slot(mut s.dbs[db_idx], i)
+                s.expired_keys = s.expired_keys + 1u64
+            } else {
+                let pat_ok = match pattern {
+                    .Some(p) => glob_match(p, s.dbs[db_idx].slots[i].key.raw.view_of())
+                    .None => true
+                }
+                let type_ok = match type_filter {
+                    .Some(tf) => s.dbs[db_idx].slots[i].val.type_name() == tf
+                    .None => true
+                }
+                if pat_ok && type_ok {
+                    out.push(s.dbs[db_idx].slots[i].key.raw.clone())
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    let next_cursor: u64 = if i >= n { 0u64 } else { i }
+    (next_cursor, move out)
+}
+
+pub fn Store.random_key(mut s: Store, db_idx: u64, now_ms: i64) -> Option<std.bytes.Bytes> {
+    if s.dbs[db_idx].live_count == 0u64 || s.dbs[db_idx].slots.len() == 0u64 {
+        return .None
+    }
+    let n = s.dbs[db_idx].slots.len()
+    let start = next_rand(mut s) % n
+    for off in 0u64..n {
+        let i = (start + off) % n
+        if !s.dbs[db_idx].slots[i].alive { continue }
+        if s.dbs[db_idx].slots[i].has_expire && now_ms >= s.dbs[db_idx].slots[i].expire_at_ms {
+            remove_slot(mut s.dbs[db_idx], i)
+            s.expired_keys = s.expired_keys + 1u64
+            continue
+        }
+        return .Some(s.dbs[db_idx].slots[i].key.raw.clone())
+    }
+    .None
+}
+
+pub fn Store.dbsize(mut s: Store, db_idx: u64, now_ms: i64) -> u64 {
+    // Reap expired keys before returning exact count when expire_count > 0
+    if s.dbs[db_idx].expire_count > 0u64 {
+        let n = s.dbs[db_idx].slots.len()
+        for i in 0u64..n {
+            if s.dbs[db_idx].slots[i].alive
+                && s.dbs[db_idx].slots[i].has_expire
+                && now_ms >= s.dbs[db_idx].slots[i].expire_at_ms
+            {
+                remove_slot(mut s.dbs[db_idx], i)
+                s.expired_keys = s.expired_keys + 1u64
+            }
+        }
+    }
+    s.dbs[db_idx].live_count
+}
+
+pub fn Store.flush_db(mut s: Store, db_idx: u64) {
+    s.dbs[db_idx] = Database.new()
+}
+
+pub fn Store.flush_all(mut s: Store) {
+    for i in 0u64..s.dbs.len() {
+        s.dbs[i] = Database.new()
+    }
+}
+
+pub fn Store.swap_db(mut s: Store, a: u64, b: u64) -> bool {
+    if a >= s.dbs.len() || b >= s.dbs.len() { return false }
+    if a == b { return true }
+    let db_a = std.mem.replace(mut s.dbs[a], Database.new())
+    let db_b = std.mem.replace(mut s.dbs[b], move db_a)
+    let _ = std.mem.replace(mut s.dbs[a], move db_b)
+    true
+}

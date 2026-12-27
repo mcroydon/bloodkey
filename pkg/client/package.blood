@@ -1,9 +1,0 @@
-Package {
-    name: "client"
-    version: "0.1.0"
-    caps: [.Clock, .Net]
-    test_caps: [.Clock, .Net]
-    deps: [
-        Dep { name: "resp" }
-    ]
-}
