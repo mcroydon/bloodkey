@@ -51,22 +51,50 @@ blood build app/bloodkey-cli --opt 3 --lto thin -o target/bloodkey-cli
 
 ## Benchmarks
 
-Measured locally on macOS Apple Silicon (`--opt 3 --lto thin`, `16B` values) using `bloodkey-cli --bench`:
+Head-to-head single-core comparison against **Valkey 8.1.0** (`-O3 -flto`, `malloc=libc`, `--save "" --appendonly no`) using upstream `valkey-benchmark` on macOS Apple Silicon M2 (`bloodkey v0.4.2`, `--opt 3 --lto thin`, 16B values, median of 3 runs):
 
-| Command | `c=1, P=1` (ops/sec) | `c=1, P=1` P50 / P99 | `c=50, P=1` (ops/sec) | `c=50, P=1` P99 | `c=50, P=16` (ops/sec) | `c=50, P=16` P99 |
-| :--- | ---: | :---: | ---: | :---: | ---: | :---: |
-| `PING` | 49,504 | 0.01 / 0.06 ms | 150,602 | 0.93 ms | 1,470,588 | 2.46 ms |
-| `SET` | 46,511 | 0.01 / 0.07 ms | 143,678 | 1.17 ms | 1,492,537 | 1.18 ms |
-| `GET` | 43,478 | 0.01 / 0.07 ms | 163,398 | 0.95 ms | 1,515,151 | 1.21 ms |
-| `INCR` | 44,642 | 0.01 / 0.07 ms | 181,159 | 0.76 ms | 1,428,571 | 1.59 ms |
-| `HSET` | 42,918 | 0.01 / 0.08 ms | 193,050 | 0.67 ms | 1,234,567 | 1.34 ms |
-| `LPUSH` | 45,662 | 0.01 / 0.08 ms | 191,570 | 0.68 ms | 1,408,450 | 1.30 ms |
-| `ZADD` | 32,786 | 0.01 / 0.09 ms | 103,092 | 1.78 ms | 649,350 | 2.41 ms |
+### Deep Pipeline (`-c 50 -P 64 -n 500000 -d 16`)
+
+| Command | Valkey 8.1.0 (ops/sec) | `bloodkey 0.4.2` (ops/sec) | Speedup | Valkey P99 | `bloodkey` P99 |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `INCR` | 2,512,724 | **6,173,234** | **2.46x** | 1.383 ms | **0.887 ms** |
+| `SET` | 1,742,272 | **6,024,482** | **3.46x** | 1.959 ms | **0.423 ms** |
+| `GET` | 2,475,406 | **5,952,762** | **2.40x** | 1.431 ms | **0.359 ms** |
+| `LPUSH` | 1,683,610 | **5,618,337** | **3.34x** | 2.039 ms | **0.983 ms** |
+| `PING_INLINE` | 2,222,364 | **5,208,666** | **2.34x** | 1.775 ms | **0.599 ms** |
+| `ZADD` | 1,524,488 | **4,545,746** | **2.98x** | 2.239 ms | **0.887 ms** |
+| `HSET` | 1,724,248 | **4,237,560** | **2.46x** | 1.991 ms | **0.903 ms** |
+
+### Standard Pipeline (`-c 50 -P 16 -n 300000 -d 16`) & 100k Random Keyspace (`-r 100000`)
+
+| Workload / Command | Valkey 8.1.0 (ops/sec) | `bloodkey 0.4.2` (ops/sec) | Speedup | Valkey P99 | `bloodkey` P99 |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `P=16` `ZADD` | 1,149,425 | **2,521,008** | **2.19x** | 0.847 ms | **0.231 ms** |
+| `P=16` `HSET` | 1,276,596 | **2,500,000** | **1.96x** | 0.735 ms | **0.271 ms** |
+| `P=16` `INCR` | 1,714,286 | **2,459,016** | **1.43x** | 0.559 ms | **0.231 ms** |
+| `P=16` `LPUSH` | 1,234,568 | **2,439,024** | **1.98x** | 0.791 ms | **0.223 ms** |
+| `P=16` `SET` | 1,351,351 | **2,290,076** | **1.69x** | 0.671 ms | **0.279 ms** |
+| `P=16` `GET` | 1,744,186 | **2,290,076** | **1.31x** | 0.543 ms | **0.231 ms** |
+| `P=16` `PING_INLINE` | 1,685,393 | **2,290,076** | **1.36x** | 0.551 ms | **0.239 ms** |
+| `P=16, r=100k` `HSET` | 1,020,408 | **1,973,684** | **1.93x** | 1.095 ms | **0.671 ms** |
+| `P=16, r=100k` `SET` | 1,090,909 | **1,886,792** | **1.73x** | 0.919 ms | **0.719 ms** |
+| `P=16, r=100k` `GET` | 1,449,275 | **1,744,186** | **1.20x** | 0.727 ms | 0.791 ms |
+| `P=16, r=100k` `INCR` | 1,265,823 | **1,578,947** | **1.25x** | 0.863 ms | **0.839 ms** |
+
+### Single-Client Latency (`-c 1 -P 1 -n 25000 -d 16`)
+
+| Command | Valkey 8.1.0 (ops/sec) | `bloodkey 0.4.2` (ops/sec) | Speedup | Valkey P99 | `bloodkey` P99 |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `SET` | 44,803 | **48,170** | **1.08x** | 0.031 ms | **0.023 ms** |
+| `HSET` | 44,248 | **47,893** | **1.08x** | 0.031 ms | **0.023 ms** |
+| `PING_INLINE` | 45,290 | **47,619** | **1.05x** | 0.031 ms | **0.023 ms** |
+| `GET` | 46,382 | **47,348** | **1.02x** | 0.031 ms | **0.023 ms** |
+| `INCR` | 45,956 | **47,259** | **1.03x** | 0.031 ms | **0.023 ms** |
 
 ## Conformance & Security Testing
 
 - **Blood unit & integration suite:** `blood test` (30 workspace test suites, `0` lint findings via `blood lint`).
-- **Security & protocol probes:** `python3 tools/conformance/security_probe.py ./target/bloodkey` (20/20 probes: pipelining, 1-byte split-TCP framing, HTTP `POST`/`Host:` rejection, bulk/multibulk DoS bounds, `NOAUTH`/`WRONGPASS`, `i64` overflow guards).
+- **Security & protocol probes:** `python3 tools/conformance/security_probe.py ./target/bloodkey` (28/28 probes: pipelining, 1-byte split-TCP framing, HTTP `POST`/`Host:` rejection, bulk/multibulk pre-auth DoS bounds, `NOAUTH`/`WRONGPASS`, `CONFIG SET dbfilename` traversal block, `i64::MAX` TTL & `SCAN COUNT` overflow guards, untrusted `RESTORE` OOM & huge-TTL rejection, linear glob ReDoS guard, `LCS` DP OOM guard, and `HELLO SETNAME` control-char validation).
 - **`valkey-py` RESP2 & RESP3 suite (MIT):** `tools/conformance/valkey_py_suite.py` (28/28 suites covering all data types, Valkey 8/9 `HEXPIRE`, Pub/Sub, Transactions, Blocking ops, `SLOWLOG`/`MONITOR`, `DUMP`/`RESTORE`, `maxmemory` eviction, `SIGHUP` reload, RDB v11, native BKDB0001, and AOF + `BGREWRITEAOF`).
 - **Upstream Valkey 8.1.0 Tcl suites (BSD-3-Clause, fetched out-of-tree):** `bash tools/conformance/run_valkey_tcl.sh ./target/bloodkey unit/bitfield unit/type/string unit/type/zset ...` (`unit/bitfield` 18/18, `unit/type/zset` 96/97 non-blocking, `unit/type/string` 83/85).
 

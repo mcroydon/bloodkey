@@ -1,0 +1,136 @@
+/// Flat open-addressed hash index supporting zero-allocation borrowed `[u8]` key lookups.
+/// Stores `(hash, slot_idx + 1)` directly without duplicating key bytes on the heap.
+namespace store
+
+priv const IDX_EMPTY: u64 = 0u64
+priv const IDX_TOMB: u64 = 18_446_744_073_709_551_615u64
+
+priv fn hash_bytes_fast(v: [u8]) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325u64
+    let n = v.len()
+    for i in 0u64..n {
+        h = (h ^ v[i].to_u64()).wrapping_mul(0x0000_0100_0000_01b3u64)
+    }
+    // Never return 0 so hash==0 is unused if needed
+    if h == 0u64 { 1u64 } else { h }
+}
+
+priv struct KeyIndex {
+    hashes: Vec<u64>
+    entries: Vec<u64> // 0 = empty, IDX_TOMB = tombstone, otherwise (slot_idx + 1)
+    mask: u64
+    used: u64         // live + tombstones (triggers rehash at 70% load)
+    live: u64
+}
+
+priv fn key_index_new() -> KeyIndex {
+    KeyIndex {
+        hashes: []
+        entries: []
+        mask: 0u64
+        used: 0u64
+        live: 0u64
+    }
+}
+
+priv fn key_index_rehash(mut idx: KeyIndex, new_cap: u64, slots: [EntrySlot]) {
+    let cap = if new_cap < 16u64 { 16u64 } else { new_cap }
+    let next_h = Vec.filled<u64>(cap, 0u64)
+    let next_e = Vec.filled<u64>(cap, IDX_EMPTY)
+    let mask = cap - 1u64
+    let live: u64 = 0u64
+    for i in 0u64..idx.entries.len() {
+        let ent = idx.entries[i]
+        if ent == IDX_EMPTY || ent == IDX_TOMB { continue }
+        let sidx = ent - 1u64
+        if sidx >= slots.len() || !slots[sidx].alive { continue }
+        let h = idx.hashes[i]
+        let b = h & mask
+        while next_e[b] != IDX_EMPTY {
+            b = (b + 1u64) & mask
+        }
+        next_h[b] = h
+        next_e[b] = ent
+        live = live + 1u64
+    }
+    idx.hashes = move next_h
+    idx.entries = move next_e
+    idx.mask = mask
+    idx.used = live
+    idx.live = live
+}
+
+priv fn key_index_get(idx: KeyIndex, key_bytes: [u8], h: u64, slots: [EntrySlot]) -> Option<u64> {
+    if idx.live == 0u64 || idx.entries.len() == 0u64 { return .None }
+    let mask = idx.mask
+    let b = h & mask
+    loop {
+        let ent = idx.entries[b]
+        if ent == IDX_EMPTY { return .None }
+        if ent != IDX_TOMB && idx.hashes[b] == h {
+            let sidx = ent - 1u64
+            if bytes_equal(slots[sidx].key.raw.view_of(), key_bytes) {
+                return .Some(sidx)
+            }
+        }
+        b = (b + 1u64) & mask
+    }
+}
+
+priv fn key_index_insert(mut idx: KeyIndex, key_bytes: [u8], h: u64, slot_idx: u64, slots: [EntrySlot]) {
+    let cap = idx.entries.len()
+    if cap == 0u64 {
+        key_index_rehash(mut idx, 64u64, slots)
+    } else if (idx.used + 1u64) * 10u64 >= cap * 7u64 {
+        let next_cap = if (idx.live + 1u64) * 10u64 >= cap * 5u64 { cap * 2u64 } else { cap }
+        key_index_rehash(mut idx, next_cap, slots)
+    }
+    let mask = idx.mask
+    let b = h & mask
+    let first_tomb: Option<u64> = .None
+    loop {
+        let ent = idx.entries[b]
+        if ent == IDX_EMPTY {
+            let target = match first_tomb {
+                .Some(tb) => tb
+                .None => {
+                    idx.used = idx.used + 1u64
+                    b
+                }
+            }
+            idx.hashes[target] = h
+            idx.entries[target] = slot_idx + 1u64
+            idx.live = idx.live + 1u64
+            return
+        }
+        if ent == IDX_TOMB {
+            if first_tomb is .None { first_tomb = .Some(b) }
+        } else if idx.hashes[b] == h {
+            let sidx = ent - 1u64
+            if bytes_equal(slots[sidx].key.raw.view_of(), key_bytes) {
+                idx.entries[b] = slot_idx + 1u64
+                return
+            }
+        }
+        b = (b + 1u64) & mask
+    }
+}
+
+priv fn key_index_remove(mut idx: KeyIndex, key_bytes: [u8], h: u64, slots: [EntrySlot]) {
+    if idx.live == 0u64 || idx.entries.len() == 0u64 { return }
+    let mask = idx.mask
+    let b = h & mask
+    loop {
+        let ent = idx.entries[b]
+        if ent == IDX_EMPTY { return }
+        if ent != IDX_TOMB && idx.hashes[b] == h {
+            let sidx = ent - 1u64
+            if bytes_equal(slots[sidx].key.raw.view_of(), key_bytes) {
+                idx.entries[b] = IDX_TOMB
+                idx.live = idx.live - 1u64
+                return
+            }
+        }
+        b = (b + 1u64) & mask
+    }
+}

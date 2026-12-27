@@ -1,0 +1,311 @@
+/// Zero-allocation fast-path Store operations taking borrowed `[u8]` slices directly
+/// from the server receive buffer (`slot.rx`), avoiding intermediate `Key` & `Bytes` copies.
+namespace store
+
+/// Borrowed-slice lookup with lazy TTL eviction. Zero heap allocation!
+priv fn lookup_live_bytes(mut s: Store, db_idx: u64, key_bytes: [u8], now_ms: i64) -> Option<u64> {
+    let h = hash_bytes_fast(key_bytes)
+    let .Some(slot_idx) = key_index_get(s.dbs[db_idx].index, key_bytes, h, s.dbs[db_idx].slots.view_of()) else {
+        return .None
+    }
+    if !s.dbs[db_idx].slots[slot_idx].alive {
+        return .None
+    }
+    if s.dbs[db_idx].slots[slot_idx].has_expire && now_ms >= s.dbs[db_idx].slots[slot_idx].expire_at_ms {
+        remove_slot(mut s.dbs[db_idx], slot_idx)
+        s.expired_keys = s.expired_keys + 1u64
+        return .None
+    }
+    .Some(slot_idx)
+}
+
+/// Zero-alloc `GET` writing the RESP bulk string directly into `out`.
+/// Returns: `0` = Miss, `1` = Hit (bulk string already encoded), `2` = WrongType.
+pub fn Store.fast_get_into(
+    mut s: Store,
+    db_idx: u64,
+    key_bytes: [u8],
+    now_ms: i64,
+    mut out: std.bytes.Bytes,
+) -> u8 {
+    let .Some(idx) = lookup_live_bytes(mut s, db_idx, key_bytes, now_ms) else {
+        s.keyspace_misses = s.keyspace_misses + 1u64
+        return 0u8
+    }
+    s.keyspace_hits = s.keyspace_hits + 1u64
+    s.dbs[db_idx].slots[idx].lru_ms = now_ms
+    if s.dbs[db_idx].slots[idx].lfu_hits < 255u32 {
+        s.dbs[db_idx].slots[idx].lfu_hits = s.dbs[db_idx].slots[idx].lfu_hits + 1u32
+    }
+    match s.dbs[db_idx].slots[idx].val {
+        .String { data } => {
+            let v = data.view_of()
+            out.push_byte(36u8)
+            out.push_u64(v.len())
+            out.push_str("\r\n")
+            out.push_bytes(v)
+            out.push_str("\r\n")
+            1u8
+        }
+        _ => 2u8
+    }
+}
+
+/// Zero-alloc in-place `SET key val` (plain unconditional set, no options).
+pub fn Store.fast_set_plain(
+    mut s: Store,
+    db_idx: u64,
+    key_bytes: [u8],
+    val_bytes: [u8],
+    now_ms: i64,
+) {
+    let h = hash_bytes_fast(key_bytes)
+    let existing = key_index_get(s.dbs[db_idx].index, key_bytes, h, s.dbs[db_idx].slots.view_of())
+    if existing is .Some(idx) {
+        if s.dbs[db_idx].slots[idx].alive {
+            if s.dbs[db_idx].slots[idx].has_expire {
+                s.dbs[db_idx].slots[idx].has_expire = false
+                s.dbs[db_idx].slots[idx].expire_at_ms = 0i64
+                if s.dbs[db_idx].expire_count > 0u64 {
+                    s.dbs[db_idx].expire_count = s.dbs[db_idx].expire_count - 1u64
+                }
+            }
+            let ver = next_version(mut s)
+            s.dbs[db_idx].slots[idx].version = ver
+            s.dbs[db_idx].slots[idx].lru_ms = now_ms
+            if s.dbs[db_idx].slots[idx].val is .String { .. } {
+                // Reuse existing String Bytes buffer in place (ZERO heap allocation!)
+                let old = std.mem.replace(mut s.dbs[db_idx].slots[idx].val, .String { data: std.bytes.Bytes.new() })
+                let buf = match move old {
+                    .String { data } => move data
+                    _ => std.bytes.Bytes.new()
+                }
+                buf.clear()
+                buf.push_bytes(val_bytes)
+                s.dbs[db_idx].slots[idx].val = .String { data: move buf }
+            } else {
+                let b = std.bytes.Bytes.with_capacity(val_bytes.len())
+                b.push_bytes(val_bytes)
+                s.dbs[db_idx].slots[idx].val = .String { data: move b }
+            }
+            return
+        }
+    }
+    let val = std.bytes.Bytes.with_capacity(val_bytes.len())
+    val.push_bytes(val_bytes)
+    let _ = insert_new_slot(mut s, db_idx, Key.from_slice(key_bytes), .String { data: move val }, false, 0i64, now_ms)
+}
+
+/// Zero-alloc `INCR`/`DECR`/`INCRBY`/`DECRBY` directly from borrowed key slice.
+pub fn Store.fast_incr_by(
+    mut s: Store,
+    db_idx: u64,
+    key_bytes: [u8],
+    delta: i64,
+    now_ms: i64,
+) -> IncrOutcome {
+    let cur_val: i64 = 0i64
+    let existing = lookup_live_bytes(mut s, db_idx, key_bytes, now_ms)
+    if existing is .Some(idx) {
+        let parsed = match s.dbs[db_idx].slots[idx].val {
+            .String { data } => parse_i64_strict(data.view_of())
+            _ => return .WrongType
+        }
+        let .Some(iv) = parsed else { return .NotInteger }
+        cur_val = iv
+    }
+    let .Some(next_v) = checked_add_i64(cur_val, delta) else {
+        return .Overflow
+    }
+    if existing is .Some(idx) {
+        let ver = next_version(mut s)
+        s.dbs[db_idx].slots[idx].version = ver
+        s.dbs[db_idx].slots[idx].lru_ms = now_ms
+        let old = std.mem.replace(mut s.dbs[db_idx].slots[idx].val, .String { data: std.bytes.Bytes.new() })
+        let buf = match move old {
+            .String { data } => move data
+            _ => std.bytes.Bytes.new()
+        }
+        buf.clear()
+        buf.push_i64(next_v)
+        s.dbs[db_idx].slots[idx].val = .String { data: move buf }
+    } else {
+        let enc = std.bytes.Bytes.with_capacity(20u64)
+        enc.push_i64(next_v)
+        let _ = insert_new_slot(mut s, db_idx, Key.from_slice(key_bytes), .String { data: move enc }, false, 0i64, now_ms)
+    }
+    .Ok { value: next_v }
+}
+
+/// Zero-key-alloc single-element `LPUSH`/`RPUSH`.
+pub fn Store.fast_push_one(
+    mut s: Store,
+    db_idx: u64,
+    key_bytes: [u8],
+    val_bytes: [u8],
+    side: ListSide,
+    now_ms: i64,
+) -> ListIntOutcome {
+    let left = side == .Left
+    let existing = lookup_live_bytes(mut s, db_idx, key_bytes, now_ms)
+    let elem = std.bytes.Bytes.with_capacity(val_bytes.len())
+    elem.push_bytes(val_bytes)
+    if existing is .Some(idx) {
+        if !(s.dbs[db_idx].slots[idx].val is .List { .. }) { return .WrongType }
+        let old = std.mem.replace(mut s.dbs[db_idx].slots[idx].val, .String { data: std.bytes.Bytes.new() })
+        let l = match move old {
+            .List { obj } => move obj
+            _ => ListObj.new()
+        }
+        if left { l.items.push_front(move elem) } else { l.items.push_back(move elem) }
+        let n = l.items.len().to_i64()
+        s.dbs[db_idx].slots[idx].val = .List { obj: move l }
+        s.dbs[db_idx].slots[idx].version = next_version(mut s)
+        s.dbs[db_idx].slots[idx].lru_ms = now_ms
+        .Ok { value: n }
+    } else {
+        let l = ListObj.new()
+        if left { l.items.push_front(move elem) } else { l.items.push_back(move elem) }
+        let _ = insert_new_slot(mut s, db_idx, Key.from_slice(key_bytes), .List { obj: move l }, false, 0i64, now_ms)
+        .Ok { value: 1i64 }
+    }
+}
+
+/// Fast single-field `HSET key field val` (1 hash probe instead of 3, skips empty expires map!).
+pub fn Store.fast_hset_one(
+    mut s: Store,
+    db_idx: u64,
+    key_bytes: [u8],
+    field_bytes: [u8],
+    val_bytes: [u8],
+    now_ms: i64,
+) -> HashIntOutcome {
+    let existing = lookup_live_bytes(mut s, db_idx, key_bytes, now_ms)
+    let val = std.bytes.Bytes.with_capacity(val_bytes.len())
+    val.push_bytes(val_bytes)
+    if existing is .Some(idx) {
+        if !(s.dbs[db_idx].slots[idx].val is .Hash { .. }) { return .WrongType }
+        let old = std.mem.replace(mut s.dbs[db_idx].slots[idx].val, .String { data: std.bytes.Bytes.new() })
+        let h = match move old {
+            .Hash { obj } => move obj
+            _ => HashObj.new()
+        }
+        let fk = Key.from_slice(field_bytes)
+        let expired = if h.expires.len() > 0u64 { hash_prune_field(mut h, fk, now_ms) } else { false }
+        let len_before = h.fields.len()
+        let _ = h.fields.insert(move fk, move val)
+        let added: i64 = if expired || h.fields.len() > len_before { 1i64 } else { 0i64 }
+        s.dbs[db_idx].slots[idx].val = .Hash { obj: move h }
+        s.dbs[db_idx].slots[idx].version = next_version(mut s)
+        s.dbs[db_idx].slots[idx].lru_ms = now_ms
+        .Ok { value: added }
+    } else {
+        let h = HashObj.new()
+        let _ = h.fields.insert(Key.from_slice(field_bytes), move val)
+        let _ = insert_new_slot(mut s, db_idx, Key.from_slice(key_bytes), .Hash { obj: move h }, false, 0i64, now_ms)
+        .Ok { value: 1i64 }
+    }
+}
+
+/// Fast single-field `HGET key field` writing RESP bulk string directly into `out`.
+/// Returns `0` = Miss, `1` = Hit, `2` = WrongType.
+pub fn Store.fast_hget_into(
+    mut s: Store,
+    db_idx: u64,
+    key_bytes: [u8],
+    field_bytes: [u8],
+    now_ms: i64,
+    mut out: std.bytes.Bytes,
+) -> u8 {
+    let .Some(idx) = lookup_live_bytes(mut s, db_idx, key_bytes, now_ms) else {
+        return 0u8
+    }
+    if !(s.dbs[db_idx].slots[idx].val is .Hash { .. }) { return 2u8 }
+    let fk = Key.from_slice(field_bytes)
+    let has_exp = match s.dbs[db_idx].slots[idx].val {
+        .Hash { obj } => obj.expires.len() > 0u64
+        _ => false
+    }
+    if has_exp {
+        match s.hget(db_idx, Key.from_slice(key_bytes), field_bytes, now_ms) {
+            .Hit { data } => {
+                let v = data.view_of()
+                out.push_byte(36u8)
+                out.push_u64(v.len())
+                out.push_str("\r\n")
+                out.push_bytes(v)
+                out.push_str("\r\n")
+                return 1u8
+            }
+            .Miss => return 0u8
+            .WrongType => return 2u8
+        }
+    }
+    match s.dbs[db_idx].slots[idx].val {
+        .Hash { obj } => {
+            if obj.fields.get_cloned(fk) is .Some(b) {
+                let v = b.view_of()
+                out.push_byte(36u8)
+                out.push_u64(v.len())
+                out.push_str("\r\n")
+                out.push_bytes(v)
+                out.push_str("\r\n")
+                1u8
+            } else {
+                0u8
+            }
+        }
+        _ => 2u8
+    }
+}
+
+/// Fast single-member plain `ZADD key score member` (no flags, skips Vec allocation).
+pub fn Store.fast_zadd_one(
+    mut s: Store,
+    db_idx: u64,
+    key_bytes: [u8],
+    raw_score: f64,
+    member_bytes: [u8],
+    now_ms: i64,
+) -> ZAddOutcome {
+    if raw_score != raw_score { return .NanResult }
+    let norm = if raw_score == 0.0 { 0.0 } else { raw_score }
+    let existing = lookup_live_bytes(mut s, db_idx, key_bytes, now_ms)
+    if existing is .Some(idx) {
+        if !(s.dbs[db_idx].slots[idx].val is .ZSet { .. }) { return .WrongType }
+        let old = std.mem.replace(mut s.dbs[db_idx].slots[idx].val, .String { data: std.bytes.Bytes.new() })
+        let z = match move old {
+            .ZSet { obj } => move obj
+            _ => ZSetObj.new()
+        }
+        let mk = Key.from_slice(member_bytes)
+        let added: i64 = 0i64
+        let changed = false
+        if z.dict.get_cloned(mk) is .Some(cur_score) {
+            if norm != cur_score {
+                let _ = zset_sl_delete(mut z, cur_score, member_bytes)
+                zset_sl_insert(mut z, norm, mk.clone())
+                let _ = z.dict.insert(move mk, norm)
+                changed = true
+            }
+        } else {
+            zset_sl_insert(mut z, norm, mk.clone())
+            let _ = z.dict.insert(move mk, norm)
+            added = 1i64
+            changed = true
+        }
+        s.dbs[db_idx].slots[idx].val = .ZSet { obj: move z }
+        if changed {
+            s.dbs[db_idx].slots[idx].version = next_version(mut s)
+            s.dbs[db_idx].slots[idx].lru_ms = now_ms
+        }
+        .Count { value: added }
+    } else {
+        let z = ZSetObj.new()
+        let mk = Key.from_slice(member_bytes)
+        zset_sl_insert(mut z, norm, mk.clone())
+        let _ = z.dict.insert(move mk, norm)
+        let _ = insert_new_slot(mut s, db_idx, Key.from_slice(key_bytes), .ZSet { obj: move z }, false, 0i64, now_ms)
+        .Count { value: 1i64 }
+    }
+}

@@ -1,0 +1,158 @@
+/// Zero-allocation RESP multibulk & unquoted inline span parser for the server hot path.
+/// Writes `(start, end)` byte offsets directly into a caller-reused `[Span; 8]` array.
+namespace resp
+
+@derive(Copy)
+pub struct Span {
+    pub start: u64
+    pub end: u64
+}
+
+pub enum FastParse {
+    Incomplete
+    Empty { consumed: u64 }
+    Error { message: str, fatal: bool }
+    Fallback
+    Spans { count: u64, consumed: u64 }
+}
+
+/// Pack an ASCII command name (1..=8 bytes) uppercased into a `u64` tag with zero allocation.
+/// Returns `0` if length == 0 or length > 8.
+pub fn pack_cmd_tag(raw: [u8]) -> u64 {
+    let n = raw.len()
+    if n == 0u64 || n > 8u64 { return 0u64 }
+    let acc: u64 = 0u64
+    for i in 0u64..n {
+        let c = raw[i]
+        let up = if c >= 97u8 && c <= 122u8 { c - 32u8 } else { c }
+        acc = (acc << 8u64) | up.to_u64()
+    }
+    acc
+}
+
+/// Pack a compile-time ASCII uppercase literal into the same `u64` tag format.
+pub fn pack_cmd_lit(s: str) -> u64 {
+    let n = s.len()
+    if n == 0u64 || n > 8u64 { return 0u64 }
+    let acc: u64 = 0u64
+    for i in 0u64..n {
+        acc = (acc << 8u64) | s.byte(i).to_u64()
+    }
+    acc
+}
+
+/// Zero-allocation parser for 1..=8 argument commands from `buf[pos0..]`.
+/// Returns `.Fallback` for commands with >8 args or quoted inline strings so the full
+/// parser handles them identically with zero behavior change.
+pub fn parse_command_spans(
+    buf: [u8],
+    pos0: u64,
+    limits: Limits,
+    mut spans: [Span; 8],
+) -> FastParse {
+    let blen = buf.len()
+    if pos0 >= blen { return .Incomplete }
+    let first = buf[pos0]
+    if first != 42u8 {
+        // Fast unquoted inline command (e.g. "PING\r\n", "GET k\r\n")
+        let .Some(lf) = find_lf(buf, pos0) else {
+            if blen - pos0 > limits.max_inline_len {
+                return .Error { message: "ERR Protocol error: too big inline request", fatal: true }
+            }
+            return .Incomplete
+        }
+        let line_len = lf - pos0
+        if line_len > limits.max_inline_len {
+            return .Error { message: "ERR Protocol error: too big inline request", fatal: true }
+        }
+        let end = if lf > pos0 && buf[lf - 1u64] == 13u8 { lf - 1u64 } else { lf }
+        let consumed = (lf + 1u64) - pos0
+        let i = pos0
+        let argc: u64 = 0u64
+        while i < end {
+            while i < end && (buf[i] == 32u8 || buf[i] == 9u8 || buf[i] == 13u8) {
+                i = i + 1u64
+            }
+            if i >= end { break }
+            if argc >= 8u64 { return .Fallback }
+            let s0 = i
+            while i < end && buf[i] != 32u8 && buf[i] != 9u8 && buf[i] != 13u8 {
+                let c = buf[i]
+                // Any quote or backslash falls back to full inline parser
+                if c == 34u8 || c == 39u8 || c == 92u8 { return .Fallback }
+                i = i + 1u64
+            }
+            spans[argc] = Span { start: s0, end: i }
+            argc = argc + 1u64
+        }
+        if argc == 0u64 { return .Empty { consumed } }
+        if is_cross_protocol_attack(buf[spans[0].start..spans[0].end]) {
+            return .Error {
+                message: "ERR Protocol error: possible SECURITY ATTACK detected. Connection aborted."
+                fatal: true
+            }
+        }
+        return .Spans { count: argc, consumed }
+    }
+
+    // Multibulk command: *<count>\r\n ($<len>\r\n<bytes>\r\n)*
+    let .Some(eol) = find_crlf(buf, pos0 + 1u64) else {
+        if blen - pos0 > 64u64 {
+            return .Error { message: "ERR Protocol error: too big mcount string", fatal: true }
+        }
+        return .Incomplete
+    }
+    let .Some(count_i) = parse_i64_strict(buf[(pos0 + 1u64)..eol]) else {
+        return .Error { message: "ERR Protocol error: invalid multibulk length", fatal: true }
+    }
+    let pos = eol + 2u64
+    if count_i <= 0i64 {
+        return .Empty { consumed: pos - pos0 }
+    }
+    let count = count_i.to_u64()
+    if count > limits.max_multibulk_len {
+        return .Error { message: "ERR Protocol error: invalid multibulk length", fatal: true }
+    }
+    if count > 8u64 {
+        return .Fallback
+    }
+
+    for ai in 0u64..count {
+        if pos >= blen { return .Incomplete }
+        if buf[pos] != 36u8 {
+            let got = buf[pos]
+            return .Error { message: "ERR Protocol error: expected '$', got byte ${got}", fatal: true }
+        }
+        let .Some(bulk_eol) = find_crlf(buf, pos + 1u64) else {
+            if blen - pos > 64u64 {
+                return .Error { message: "ERR Protocol error: too big count string", fatal: true }
+            }
+            return .Incomplete
+        }
+        let .Some(len_i) = parse_i64_strict(buf[(pos + 1u64)..bulk_eol]) else {
+            return .Error { message: "ERR Protocol error: invalid bulk length", fatal: true }
+        }
+        if len_i < 0i64 || len_i.to_u64() > limits.max_bulk_len {
+            return .Error { message: "ERR Protocol error: invalid bulk length", fatal: true }
+        }
+        let item_len = len_i.to_u64()
+        let data_start = bulk_eol + 2u64
+        if item_len > blen - data_start || data_start + item_len + 2u64 > blen {
+            return .Incomplete
+        }
+        let data_end = data_start + item_len
+        if buf[data_end] != 13u8 || buf[data_end + 1u64] != 10u8 {
+            return .Error { message: "ERR Protocol error: invalid bulk string terminator", fatal: true }
+        }
+        spans[ai] = Span { start: data_start, end: data_end }
+        pos = data_end + 2u64
+    }
+
+    if count > 0u64 && is_cross_protocol_attack(buf[spans[0].start..spans[0].end]) {
+        return .Error {
+            message: "ERR Protocol error: possible SECURITY ATTACK detected. Connection aborted."
+            fatal: true
+        }
+    }
+    .Spans { count, consumed: pos - pos0 }
+}

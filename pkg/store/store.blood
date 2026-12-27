@@ -75,7 +75,7 @@ priv struct EntrySlot {
 }
 
 pub struct Database {
-    priv index: std.Map<Key, u64>
+    priv index: KeyIndex
     priv slots: Vec<EntrySlot>
     priv free_list: Vec<u64>
     priv del_versions: std.Map<Key, u64>
@@ -87,7 +87,7 @@ pub struct Database {
 
 pub fn Database.new() -> Database {
     Database {
-        index: std.Map.new<Key, u64>()
+        index: key_index_new()
         slots: []
         free_list: []
         del_versions: std.Map.new<Key, u64>()
@@ -174,9 +174,10 @@ priv fn insert_new_slot(
     now_ms: i64,
 ) -> u64 {
     let ver = next_version(mut s)
+    let h = hash_bytes_fast(key.raw.view_of())
     let slot = EntrySlot {
         alive: true
-        key: key.clone()
+        key: move key
         val: move val
         has_expire
         expire_at_ms
@@ -193,7 +194,8 @@ priv fn insert_new_slot(
         s.dbs[db_idx].slots.push(move slot)
         ni
     }
-    let _ = s.dbs[db_idx].index.insert(move key, slot_idx)
+    let kbytes = s.dbs[db_idx].slots[slot_idx].key.raw.view_of()
+    key_index_insert(mut s.dbs[db_idx].index, kbytes, h, slot_idx, s.dbs[db_idx].slots.view_of())
     s.dbs[db_idx].live_count = s.dbs[db_idx].live_count + 1u64
     if has_expire {
         s.dbs[db_idx].expire_count = s.dbs[db_idx].expire_count + 1u64
@@ -205,7 +207,8 @@ priv fn insert_new_slot(
 priv fn remove_slot(mut db: Database, idx: u64) {
     if idx >= db.slots.len() || !db.slots[idx].alive { return }
     let k = db.slots[idx].key.clone()
-    let _ = db.index.remove(k)
+    let kh = hash_bytes_fast(k.raw.view_of())
+    key_index_remove(mut db.index, k.raw.view_of(), kh, db.slots.view_of())
     db.del_seq = db.del_seq + 1u64
     let _ = db.del_versions.insert(move k, db.del_seq)
     if db.slots[idx].has_expire && db.expire_count > 0u64 {
@@ -223,18 +226,7 @@ priv fn remove_slot(mut db: Database, idx: u64) {
 
 /// Look up key in `db`, lazily deleting if expired at `now_ms`.
 priv fn lookup_live(mut s: Store, db_idx: u64, key: Key, now_ms: i64) -> Option<u64> {
-    let .Some(slot_idx) = s.dbs[db_idx].index.get_cloned(key) else {
-        return .None
-    }
-    if !s.dbs[db_idx].slots[slot_idx].alive {
-        return .None
-    }
-    if s.dbs[db_idx].slots[slot_idx].has_expire && now_ms >= s.dbs[db_idx].slots[slot_idx].expire_at_ms {
-        remove_slot(mut s.dbs[db_idx], slot_idx)
-        s.expired_keys = s.expired_keys + 1u64
-        return .None
-    }
-    .Some(slot_idx)
+    lookup_live_bytes(mut s, db_idx, key.raw.view_of(), now_ms)
 }
 
 /// Bounded randomized active TTL sweep (Valkey's 20-key sampling per tick).
@@ -477,30 +469,7 @@ pub fn Store.set_string(
         s.dbs[db_idx].slots[idx].version = ver
         s.dbs[db_idx].slots[idx].lru_ms = now_ms
     } else {
-        let slot = EntrySlot {
-            alive: true
-            key: key.clone()
-            val: .String { data: move value }
-            has_expire: new_has_exp
-            expire_at_ms: new_exp_ms
-            version: ver
-            lru_ms: now_ms
-            lfu_hits: 5u32
-        }
-        let slot_idx: u64 = if s.dbs[db_idx].free_list.len() > 0u64 {
-            let fi = s.dbs[db_idx].free_list.pop() ?? 0u64
-            s.dbs[db_idx].slots[fi] = move slot
-            fi
-        } else {
-            let ni = s.dbs[db_idx].slots.len()
-            s.dbs[db_idx].slots.push(move slot)
-            ni
-        }
-        let _ = s.dbs[db_idx].index.insert(move key, slot_idx)
-        s.dbs[db_idx].live_count = s.dbs[db_idx].live_count + 1u64
-        if new_has_exp {
-            s.dbs[db_idx].expire_count = s.dbs[db_idx].expire_count + 1u64
-        }
+        let _ = insert_new_slot(mut s, db_idx, move key, .String { data: move value }, new_has_exp, new_exp_ms, now_ms)
     }
     .Ok { old: move old_val }
 }
@@ -908,9 +877,10 @@ pub fn Store.rename(mut s: Store, db_idx: u64, src: Key, move dst: Key, nx: bool
         remove_slot(mut s.dbs[db_idx], didx)
     }
     let ver = next_version(mut s)
+    let h = hash_bytes_fast(dst.raw.view_of())
     let slot = EntrySlot {
         alive: true
-        key: dst.clone()
+        key: move dst
         val: move val
         has_expire: has_exp
         expire_at_ms: exp_ms
@@ -927,7 +897,8 @@ pub fn Store.rename(mut s: Store, db_idx: u64, src: Key, move dst: Key, nx: bool
         s.dbs[db_idx].slots.push(move slot)
         ni
     }
-    let _ = s.dbs[db_idx].index.insert(move dst, slot_idx)
+    let kbytes = s.dbs[db_idx].slots[slot_idx].key.raw.view_of()
+    key_index_insert(mut s.dbs[db_idx].index, kbytes, h, slot_idx, s.dbs[db_idx].slots.view_of())
     s.dbs[db_idx].live_count = s.dbs[db_idx].live_count + 1u64
     if has_exp {
         s.dbs[db_idx].expire_count = s.dbs[db_idx].expire_count + 1u64
@@ -961,9 +932,10 @@ pub fn Store.copy_key(
         remove_slot(mut s.dbs[dst_db], didx)
     }
     let ver = next_version(mut s)
+    let h = hash_bytes_fast(dst.raw.view_of())
     let slot = EntrySlot {
         alive: true
-        key: dst.clone()
+        key: move dst
         val: move val
         has_expire: has_exp
         expire_at_ms: exp_ms
@@ -980,7 +952,8 @@ pub fn Store.copy_key(
         s.dbs[dst_db].slots.push(move slot)
         ni
     }
-    let _ = s.dbs[dst_db].index.insert(move dst, slot_idx)
+    let kbytes = s.dbs[dst_db].slots[slot_idx].key.raw.view_of()
+    key_index_insert(mut s.dbs[dst_db].index, kbytes, h, slot_idx, s.dbs[dst_db].slots.view_of())
     s.dbs[dst_db].live_count = s.dbs[dst_db].live_count + 1u64
     if has_exp {
         s.dbs[dst_db].expire_count = s.dbs[dst_db].expire_count + 1u64

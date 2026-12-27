@@ -1,0 +1,180 @@
+/// Zero-allocation hot-path dispatcher for core single-key Valkey commands.
+/// Uses packed `u64` ASCII-upper command tags and borrowed `[u8]` slices directly from `slot.rx`,
+/// eliminating per-command `Vec<Bytes>`, `str`, and `Key` heap allocations and per-command clock calls.
+namespace dispatch
+
+priv const TAG_PING: u64 = 0x5049_4e47u64         // "PING"
+priv const TAG_GET: u64 = 0x4745_54u64            // "GET"
+priv const TAG_SET: u64 = 0x5345_54u64            // "SET"
+priv const TAG_INCR: u64 = 0x494e_4352u64         // "INCR"
+priv const TAG_DECR: u64 = 0x4445_4352u64         // "DECR"
+priv const TAG_INCRBY: u64 = 0x494e_4352_4259u64  // "INCRBY"
+priv const TAG_DECRBY: u64 = 0x4445_4352_4259u64  // "DECRBY"
+priv const TAG_LPUSH: u64 = 0x4c50_5553_48u64     // "LPUSH"
+priv const TAG_RPUSH: u64 = 0x5250_5553_48u64     // "RPUSH"
+priv const TAG_HSET: u64 = 0x4853_4554u64         // "HSET"
+priv const TAG_HGET: u64 = 0x4847_4554u64         // "HGET"
+priv const TAG_ZADD: u64 = 0x5a41_4444u64         // "ZADD"
+
+/// Attempt to execute a hot-path command directly from borrowed `[u8]` spans.
+/// Returns:
+/// - `0`: not eligible for fast path (caller should run full `execute_with_mutation`)
+/// - `1`: executed cleanly (no blocked-waiter wake needed)
+/// - `2`: executed cleanly (may wake blocked `BLPOP`/`BRPOP`/`BZPOP*` waiters)
+pub fn try_execute_spans(
+    mut st: store.Store,
+    sess: Session,
+    options: RuntimeOptions,
+    buf: [u8],
+    spans: [resp.Span; 8],
+    argc: u64,
+    now_ms: i64,
+    mut out: std.bytes.Bytes,
+) -> u8 {
+    if argc == 0u64 || !sess.authed || sess.in_multi || sess.is_subscribed() {
+        return 0u8
+    }
+    if options.maxmemory > 0u64 || options.appendonly {
+        return 0u8
+    }
+    // Preserve exact SLOWLOG logging when threshold is <= 0 (log-every-command mode)
+    if options.slowlog_log_slower_than_us == 0i64 && options.slowlog_max_len > 0u64 {
+        return 0u8
+    }
+
+    let tag = resp.pack_cmd_tag(buf[spans[0].start..spans[0].end])
+
+    if tag == TAG_PING {
+        if argc == 1u64 {
+            st.total_commands_processed = st.total_commands_processed + 1u64
+            out.push_str("+PONG\r\n")
+            return 1u8
+        }
+        if argc == 2u64 {
+            st.total_commands_processed = st.total_commands_processed + 1u64
+            resp.encode_bulk_slice(mut out, buf[spans[1].start..spans[1].end])
+            return 1u8
+        }
+        return 0u8
+    }
+
+    if tag == TAG_GET && argc == 2u64 {
+        st.total_commands_processed = st.total_commands_processed + 1u64
+        let res = st.fast_get_into(sess.db, buf[spans[1].start..spans[1].end], now_ms, mut out)
+        if res == 0u8 {
+            resp.encode_null(mut out, sess.proto)
+        } else if res == 2u8 {
+            err_wrongtype(mut out)
+        }
+        return 1u8
+    }
+
+    if tag == TAG_SET && argc == 3u64 {
+        st.total_commands_processed = st.total_commands_processed + 1u64
+        st.fast_set_plain(
+            sess.db,
+            buf[spans[1].start..spans[1].end],
+            buf[spans[2].start..spans[2].end],
+            now_ms,
+        )
+        out.push_str("+OK\r\n")
+        return 1u8
+    }
+
+    if (tag == TAG_INCR || tag == TAG_DECR) && argc == 2u64 {
+        st.total_commands_processed = st.total_commands_processed + 1u64
+        let delta: i64 = if tag == TAG_INCR { 1i64 } else { -1i64 }
+        match st.fast_incr_by(sess.db, buf[spans[1].start..spans[1].end], delta, now_ms) {
+            .Ok { value } => resp.encode_int(mut out, value)
+            .WrongType => err_wrongtype(mut out)
+            .NotInteger => err_not_int(mut out)
+            .Overflow => err_overflow(mut out)
+        }
+        return 1u8
+    }
+
+    if (tag == TAG_INCRBY || tag == TAG_DECRBY) && argc == 3u64 {
+        let .Some(d) = resp.parse_i64_strict(buf[spans[2].start..spans[2].end]) else { return 0u8 }
+        let min_i: i64 = -9_223_372_036_854_775_807i64 - 1i64
+        if tag == TAG_DECRBY && d == min_i { return 0u8 }
+        let delta = if tag == TAG_DECRBY { -d } else { d }
+        st.total_commands_processed = st.total_commands_processed + 1u64
+        match st.fast_incr_by(sess.db, buf[spans[1].start..spans[1].end], delta, now_ms) {
+            .Ok { value } => resp.encode_int(mut out, value)
+            .WrongType => err_wrongtype(mut out)
+            .NotInteger => err_not_int(mut out)
+            .Overflow => err_overflow(mut out)
+        }
+        return 1u8
+    }
+
+    if (tag == TAG_LPUSH || tag == TAG_RPUSH) && argc == 3u64 {
+        st.total_commands_processed = st.total_commands_processed + 1u64
+        let side = if tag == TAG_LPUSH { store.ListSide.Left } else { store.ListSide.Right }
+        match st.fast_push_one(
+            sess.db,
+            buf[spans[1].start..spans[1].end],
+            buf[spans[2].start..spans[2].end],
+            side,
+            now_ms,
+        ) {
+            .Ok { value } => resp.encode_int(mut out, value)
+            .WrongType => err_wrongtype(mut out)
+            .OutOfRange => err_syntax(mut out)
+        }
+        return 2u8
+    }
+
+    if tag == TAG_HSET && argc == 4u64 {
+        st.total_commands_processed = st.total_commands_processed + 1u64
+        match st.fast_hset_one(
+            sess.db,
+            buf[spans[1].start..spans[1].end],
+            buf[spans[2].start..spans[2].end],
+            buf[spans[3].start..spans[3].end],
+            now_ms,
+        ) {
+            .Ok { value } => resp.encode_int(mut out, value)
+            .WrongType => err_wrongtype(mut out)
+            _ => err_syntax(mut out)
+        }
+        return 1u8
+    }
+
+    if tag == TAG_HGET && argc == 3u64 {
+        st.total_commands_processed = st.total_commands_processed + 1u64
+        let res = st.fast_hget_into(
+            sess.db,
+            buf[spans[1].start..spans[1].end],
+            buf[spans[2].start..spans[2].end],
+            now_ms,
+            mut out,
+        )
+        if res == 0u8 {
+            resp.encode_null(mut out, sess.proto)
+        } else if res == 2u8 {
+            err_wrongtype(mut out)
+        }
+        return 1u8
+    }
+
+    if tag == TAG_ZADD && argc == 4u64 {
+        let .Some(sc) = resp.parse_f64_valkey(buf[spans[2].start..spans[2].end]) else { return 0u8 }
+        st.total_commands_processed = st.total_commands_processed + 1u64
+        match st.fast_zadd_one(
+            sess.db,
+            buf[spans[1].start..spans[1].end],
+            sc,
+            buf[spans[3].start..spans[3].end],
+            now_ms,
+        ) {
+            .Count { value } => resp.encode_int(mut out, value)
+            .WrongType => err_wrongtype(mut out)
+            .NanResult => resp.encode_error(mut out, "ERR resulting score is not a number (NaN)")
+            _ => resp.encode_null(mut out, sess.proto)
+        }
+        return 2u8
+    }
+
+    0u8
+}

@@ -101,12 +101,13 @@ pub fn Store.hset(
             .Hash { obj } => move obj
             _ => HashObj.new()
         }
+        let has_exp = h.expires.len() > 0u64
         for pair in pairs {
             let fk = Key.from_slice(pair.0.view_of())
-            let _ = hash_prune_field(mut h, fk, now_ms)
-            let had = h.fields.contains(fk)
-            let _ = h.fields.insert(fk.clone(), pair.1.clone())
-            if !had {
+            let expired = if has_exp { hash_prune_field(mut h, fk, now_ms) } else { false }
+            let len_before = h.fields.len()
+            let _ = h.fields.insert(move fk, pair.1.clone())
+            if expired || h.fields.len() > len_before {
                 added = added + 1i64
             }
         }

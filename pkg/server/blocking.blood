@@ -422,7 +422,7 @@ priv fn wake_blocked_waiters(
         }
         let _ = flush_slot_tx(mut slots[idx])
         update_interest(mut poller, idx, mut slots[idx])
-        if slots[idx].rx.len() > 0u64 {
+        if slots[idx].rx_off < slots[idx].rx.len() {
             any_pending_rx = true
         }
     }
@@ -448,7 +448,7 @@ priv fn expire_blocked_waiters(
             resp.encode_null_array(mut slots[i].tx, p)
             let _ = flush_slot_tx(mut slots[i])
             update_interest(mut poller, i, mut slots[i])
-            if slots[i].rx.len() > 0u64 {
+            if slots[i].rx_off < slots[i].rx.len() {
                 any_pending_rx = true
             }
         }
