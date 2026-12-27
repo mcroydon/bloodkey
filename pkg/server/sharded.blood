@@ -1,0 +1,952 @@
+/// Multi-core thread-per-core sharded reactor engine (`--shards N` / `--shards auto`).
+///
+/// Architecture:
+/// - A single non-blocking acceptor thread accepts TCP connections and hands them round-robin
+///   to `N` worker threads via per-worker queues + non-blocking Unix socketpair wakeups
+///   (guaranteed uniform connection distribution on macOS, Linux, and Windows).
+/// - Keyspace is partitioned across `64` lock-striped `Mutex<store.Store>` buckets by FNV-1a
+///   key hash (`store.hash_key_bytes(key) & 63`).
+/// - Each worker runs its own `std.sys.Poll` reactor + zero-alloc `resp.parse_command_spans`
+///   with **64-command pipeline lock-coalescing**:
+///   - `PING` / `PING_INLINE` execute 100% lock-free on the worker thread.
+///   - Consecutive pipelined commands targeting the same bucket share a single mutex acquisition.
+///   - Multi-key commands targeting distinct keys spread across all 64 buckets in parallel.
+///   - Cross-bucket global commands (`MGET`, `MSET`, `DEL`, `EXISTS`, `DBSIZE`, `FLUSHDB`,
+///     `FLUSHALL`, `KEYS`, `INFO`) acquire buckets in ascending index order (deadlock-free).
+namespace server
+
+priv const SHARD_BUCKETS: u64 = 64u64
+priv const SHARD_BUCKET_MASK: u64 = 63u64
+priv const SHARD_LOCK_FREE: u64 = 64u64
+priv const TOKEN_WAKE: u64 = 2u64
+priv const MAX_SHARD_BATCH: u64 = 64u64
+
+priv const STAG_PING: u64 = 0x5049_4e47u64
+priv const STAG_GET: u64 = 0x4745_54u64
+priv const STAG_SET: u64 = 0x5345_54u64
+priv const STAG_INCR: u64 = 0x494e_4352u64
+priv const STAG_DECR: u64 = 0x4445_4352u64
+priv const STAG_INCRBY: u64 = 0x494e_4352_4259u64
+priv const STAG_DECRBY: u64 = 0x4445_4352_4259u64
+priv const STAG_LPUSH: u64 = 0x4c50_5553_48u64
+priv const STAG_RPUSH: u64 = 0x5250_5553_48u64
+priv const STAG_HSET: u64 = 0x4853_4554u64
+priv const STAG_HGET: u64 = 0x4847_4554u64
+priv const STAG_ZADD: u64 = 0x5a41_4444u64
+
+priv struct ShardedParsedCmd {
+    spans: [resp.Span; 8]
+    argc: u64
+    consumed: u64
+    tag: u64
+    bucket: u64
+}
+
+/// Classify a fast-path span command into its target bucket (`0..63`),
+/// `SHARD_LOCK_FREE` (64) for lock-free `PING`, or `255` for non-fast fallback.
+priv fn classify_fast_bucket(buf: [u8], spans: [resp.Span; 8], argc: u64, tag: u64) -> u64 {
+    if tag == STAG_PING {
+        if argc == 1u64 || argc == 2u64 { return SHARD_LOCK_FREE }
+        return 255u64
+    }
+    let eligible = (tag == STAG_GET && argc == 2u64)
+        || (tag == STAG_SET && argc == 3u64)
+        || ((tag == STAG_INCR || tag == STAG_DECR) && argc == 2u64)
+        || ((tag == STAG_INCRBY || tag == STAG_DECRBY) && argc == 3u64)
+        || ((tag == STAG_LPUSH || tag == STAG_RPUSH) && argc == 3u64)
+        || (tag == STAG_HSET && argc == 4u64)
+        || (tag == STAG_HGET && argc == 3u64)
+        || (tag == STAG_ZADD && argc == 4u64)
+    if !eligible { return 255u64 }
+    let key_slice = buf[spans[1].start..spans[1].end]
+    store.hash_key_bytes(key_slice) & SHARD_BUCKET_MASK
+}
+
+priv fn signal_wake_fd(wake_tx_raw: i32) needs { std.sys.Net } {
+    let f = std.os.from_raw(wake_tx_raw)
+    let ping: [u8; 1] = [1u8]
+    let _ = try {
+        std.sys.Net.send(f, ping)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let _ = std.os.into_raw(move f)
+}
+
+priv fn drain_wake_fd(wake_rx_raw: i32, mut scratch: std.bytes.Bytes) needs { std.sys.Net } {
+    let f = std.os.from_raw(wake_rx_raw)
+    loop {
+        scratch.clear()
+        let got: i64 = try {
+            let n = std.sys.Net.recv_upto(f, mut scratch, 256u64)?
+            n.to_i64()
+        } catch {
+            std.sys.IoError { .. } => -1i64
+        }
+        if got <= 0i64 { break }
+    }
+    scratch.clear()
+    let _ = std.os.into_raw(move f)
+}
+
+/// Execute a batch of pre-parsed fast-path span commands with consecutive same-bucket lock-coalescing.
+/// Returns `(cmds_executed, bytes_consumed, stopped_for_fallback)`.
+priv fn run_sharded_fast_batch(
+    buckets: [std.sync.Mutex<store.Store>],
+    mut slot: ClientSlot,
+    opts: dispatch.RuntimeOptions,
+    batch: [ShardedParsedCmd],
+    now_ms: i64,
+) -> (u64, u64, bool) {
+    let rx_view = slot.rx.view_of()
+    let batch_len = batch.len()
+    let bi: u64 = 0u64
+    let done: u64 = 0u64
+    let bytes_done: u64 = 0u64
+    let hit_fallback = false
+
+    while bi < batch_len {
+        let bkt = batch[bi].bucket
+        if bkt == SHARD_LOCK_FREE {
+            if batch[bi].argc == 1u64 {
+                slot.tx.push_str("+PONG\r\n")
+            } else {
+                resp.encode_bulk_slice(mut slot.tx, rx_view[batch[bi].spans[1].start..batch[bi].spans[1].end])
+            }
+            done = done + 1u64
+            bytes_done = bytes_done + batch[bi].consumed
+            bi = bi + 1u64
+        } else {
+            let run_end = bi + 1u64
+            while run_end < batch_len && batch[run_end].bucket == bkt {
+                run_end = run_end + 1u64
+            }
+            let (run_done, run_bytes, run_fb) = buckets[bkt].with { mut st =>
+                let rd: u64 = 0u64
+                let rb: u64 = 0u64
+                let fb = for k in bi..run_end {
+                    let rc = dispatch.try_execute_spans(
+                        mut st,
+                        slot.session,
+                        opts,
+                        rx_view,
+                        batch[k].spans,
+                        batch[k].argc,
+                        now_ms,
+                        mut slot.tx,
+                    )
+                    if rc == 0u8 {
+                        break true
+                    }
+                    rd = rd + 1u64
+                    rb = rb + batch[k].consumed
+                } else {
+                    false
+                }
+                (rd, rb, fb)
+            }
+            done = done + run_done
+            bytes_done = bytes_done + run_bytes
+            if run_fb {
+                hit_fallback = true
+                break
+            }
+            bi = run_end
+        }
+    }
+    (done, bytes_done, hit_fallback)
+}
+
+/// Execute a non-fast command in sharded mode (handling multi-key / global commands cleanly).
+priv fn execute_sharded_general(
+    buckets: [std.sync.Mutex<store.Store>],
+    mut slot: ClientSlot,
+    opts: dispatch.RuntimeOptions,
+    args: [std.bytes.Bytes],
+    now_ms: i64,
+    worker_count: u64,
+    total_cmds: std.sync.Atomic<u64>,
+    active_clients: std.sync.Atomic<u64>,
+) -> bool needs { std.sys.Clock } {
+    // Returns true if connection should close after flushing TX (e.g. QUIT)
+    if args.len() == 0u64 { return false }
+    let cmd = resp.bytes_to_ascii_upper(args[0].view_of())
+
+    // Enforce authentication for non-auth commands
+    if !slot.session.authed && cmd != "AUTH" && cmd != "HELLO" && cmd != "QUIT" {
+        resp.encode_error(mut slot.tx, "NOAUTH Authentication required.")
+        return false
+    }
+
+    // Cross-bucket multi-key & global commands (ascending lock order = deadlock-free)
+    if cmd == "MGET" {
+        if args.len() < 2u64 {
+            resp.encode_error(mut slot.tx, "ERR wrong number of arguments for 'mget' command")
+            return false
+        }
+        let db_idx = slot.session.db
+        let proto = slot.session.proto
+        resp.encode_array_header(mut slot.tx, args.len() - 1u64)
+        for i in 1u64..args.len() {
+            let kbytes = args[i].view_of()
+            let bkt = store.hash_key_bytes(kbytes) & SHARD_BUCKET_MASK
+            let res = buckets[bkt].with { mut st =>
+                st.fast_get_into(db_idx, kbytes, now_ms, mut slot.tx)
+            }
+            if res != 1u8 {
+                resp.encode_null(mut slot.tx, proto)
+            }
+        }
+        return false
+    }
+
+    if cmd == "MSET" {
+        if args.len() < 3u64 || ((args.len() - 1u64) % 2u64) != 0u64 {
+            resp.encode_error(mut slot.tx, "ERR wrong number of arguments for 'mset' command")
+            return false
+        }
+        let db_idx = slot.session.db
+        let i: u64 = 1u64
+        while i + 1u64 < args.len() {
+            let kbytes = args[i].view_of()
+            let vbytes = args[i + 1u64].view_of()
+            let bkt = store.hash_key_bytes(kbytes) & SHARD_BUCKET_MASK
+            buckets[bkt].with { mut st =>
+                st.fast_set_plain(db_idx, kbytes, vbytes, now_ms)
+            }
+            i = i + 2u64
+        }
+        resp.encode_simple(mut slot.tx, "OK")
+        return false
+    }
+
+    if cmd == "DEL" || cmd == "UNLINK" {
+        if args.len() < 2u64 {
+            resp.encode_error(mut slot.tx, "ERR wrong number of arguments for 'del' command")
+            return false
+        }
+        let db_idx = slot.session.db
+        let removed: i64 = 0i64
+        for i in 1u64..args.len() {
+            let kbytes = args[i].view_of()
+            let bkt = store.hash_key_bytes(kbytes) & SHARD_BUCKET_MASK
+            let k = store.Key.from_slice(kbytes)
+            let ok = buckets[bkt].with { mut st => st.del_key(db_idx, k, now_ms) }
+            if ok { removed = removed + 1i64 }
+        }
+        resp.encode_int(mut slot.tx, removed)
+        return false
+    }
+
+    if cmd == "EXISTS" {
+        if args.len() < 2u64 {
+            resp.encode_error(mut slot.tx, "ERR wrong number of arguments for 'exists' command")
+            return false
+        }
+        let db_idx = slot.session.db
+        let found: i64 = 0i64
+        for i in 1u64..args.len() {
+            let kbytes = args[i].view_of()
+            let bkt = store.hash_key_bytes(kbytes) & SHARD_BUCKET_MASK
+            let k = store.Key.from_slice(kbytes)
+            let ok = buckets[bkt].with { mut st => st.exists_key(db_idx, k, now_ms) }
+            if ok { found = found + 1i64 }
+        }
+        resp.encode_int(mut slot.tx, found)
+        return false
+    }
+
+    if cmd == "DBSIZE" {
+        let db_idx = slot.session.db
+        let total: u64 = 0u64
+        for b in 0u64..SHARD_BUCKETS {
+            let n = buckets[b].with { mut st => st.dbsize(db_idx, now_ms) }
+            total = total + n
+        }
+        resp.encode_int(mut slot.tx, total.to_i64())
+        return false
+    }
+
+    if cmd == "FLUSHDB" {
+        let db_idx = slot.session.db
+        for b in 0u64..SHARD_BUCKETS {
+            buckets[b].with { mut st => st.flush_db(db_idx) }
+        }
+        resp.encode_simple(mut slot.tx, "OK")
+        return false
+    }
+
+    if cmd == "FLUSHALL" {
+        for b in 0u64..SHARD_BUCKETS {
+            buckets[b].with { mut st => st.flush_all() }
+        }
+        resp.encode_simple(mut slot.tx, "OK")
+        return false
+    }
+
+    if cmd == "KEYS" {
+        if args.len() != 2u64 {
+            resp.encode_error(mut slot.tx, "ERR wrong number of arguments for 'keys' command")
+            return false
+        }
+        let db_idx = slot.session.db
+        let pat = args[1].view_of()
+        let all_keys: Vec<std.bytes.Bytes> = []
+        for b in 0u64..SHARD_BUCKETS {
+            let chunk = buckets[b].with { mut st => st.keys_matching(db_idx, pat, now_ms) }
+            for k in chunk {
+                all_keys.push(k.clone())
+            }
+        }
+        resp.encode_array_header(mut slot.tx, all_keys.len())
+        for k in all_keys {
+            resp.encode_bulk_slice(mut slot.tx, k.view_of())
+        }
+        return false
+    }
+
+    if cmd == "INFO" {
+        let db_idx = slot.session.db
+        let keys_total: u64 = 0u64
+        for b in 0u64..SHARD_BUCKETS {
+            let n = buckets[b].with { mut st => st.dbsize(db_idx, now_ms) }
+            keys_total = keys_total + n
+        }
+        let cmds_n = total_cmds.load(.Relaxed)
+        let clients_n = active_clients.load(.Relaxed)
+        let info = std.bytes.Bytes.with_capacity(512u64)
+        info.push_str("# Server\r\n")
+        info.push_str("valkey_version:${dispatch.VALKEY_COMPAT_VERSION}\r\n")
+        info.push_str("redis_version:${dispatch.VALKEY_COMPAT_VERSION}\r\n")
+        info.push_str("server_name:bloodkey\r\n")
+        info.push_str("bloodkey_version:${dispatch.SERVER_VERSION}\r\n")
+        info.push_str("bloodkey_shards:${worker_count}\r\n")
+        info.push_str("bloodkey_buckets:${SHARD_BUCKETS}\r\n")
+        info.push_str("# Clients\r\n")
+        info.push_str("connected_clients:${clients_n}\r\n")
+        info.push_str("# Stats\r\n")
+        info.push_str("total_commands_processed:${cmds_n}\r\n")
+        info.push_str("# Keyspace\r\n")
+        if keys_total > 0u64 {
+            info.push_str("db${db_idx}:keys=${keys_total},expires=0,avg_ttl=0\r\n")
+        }
+        resp.encode_bulk_slice(mut slot.tx, info.view_of())
+        return false
+    }
+
+    // Default: route single-key commands by hash(args[1]) and connection/server commands to bucket 0
+    let target_bkt: u64 = if args.len() >= 2u64
+        && cmd != "AUTH" && cmd != "HELLO" && cmd != "SELECT"
+        && cmd != "PING" && cmd != "ECHO" && cmd != "CLIENT"
+        && cmd != "CONFIG" && cmd != "COMMAND" && cmd != "SLOWLOG"
+        && cmd != "QUIT" && cmd != "TIME"
+    {
+        store.hash_key_bytes(args[1].view_of()) & SHARD_BUCKET_MASK
+    } else {
+        0u64
+    }
+    let local_opts = opts.clone()
+    let _ = buckets[target_bkt].with { mut st =>
+        dispatch.execute_with_mutation(mut st, mut slot.session, mut local_opts, args, mut slot.tx)
+    }
+    cmd == "QUIT"
+}
+
+priv fn process_sharded_slot_rx(
+    buckets: [std.sync.Mutex<store.Store>],
+    mut slot: ClientSlot,
+    mut batch: Vec<ShardedParsedCmd>,
+    opts: dispatch.RuntimeOptions,
+    limits: resp.Limits,
+    now_ms: i64,
+    worker_count: u64,
+    total_cmds: std.sync.Atomic<u64>,
+    active_clients: std.sync.Atomic<u64>,
+) -> bool needs { std.sys.Clock } {
+    // Returns false if connection must close immediately (fatal protocol error)
+    let processed: u32 = 0u32
+    let spans: [resp.Span; 8] = [resp.Span { start: 0u64, end: 0u64 }; 8]
+
+    let fast_eligible = slot.session.authed && !slot.session.in_multi && !slot.session.is_subscribed()
+        && opts.maxmemory == 0u64 && !opts.appendonly
+        && !(opts.slowlog_log_slower_than_us == 0i64 && opts.slowlog_max_len > 0u64)
+
+    while processed < MAX_CMDS_PER_WAKE
+        && slot.rx_off < slot.rx.len()
+        && !slot.closing
+    {
+        // Phase 1: parse up to 64 consecutive fast-path commands from slot.rx with ZERO locks held
+        if fast_eligible {
+            batch.clear()
+            let scan_off = slot.rx_off
+            let rx_len = slot.rx.len()
+            let empty_consumed: u64 = 0u64
+            let hit_err = false
+            let fatal_err = false
+            let err_msg = ""
+            let need_general = false
+
+            while batch.len() < MAX_SHARD_BATCH && scan_off < rx_len {
+                let fp = resp.parse_command_spans(slot.rx.view_of(), scan_off, limits, mut spans)
+                match fp {
+                    .Incomplete => break
+                    .Empty { consumed } => {
+                        if batch.len() == 0u64 {
+                            empty_consumed = empty_consumed + consumed
+                            scan_off = scan_off + consumed
+                        } else {
+                            break
+                        }
+                    }
+                    .Error { message, fatal } => {
+                        if batch.len() == 0u64 {
+                            hit_err = true
+                            fatal_err = fatal
+                            err_msg = message
+                        }
+                        break
+                    }
+                    .Fallback => {
+                        if batch.len() == 0u64 { need_general = true }
+                        break
+                    }
+                    .Spans { count, consumed } => {
+                        let tag = resp.pack_cmd_tag(slot.rx.view_of()[spans[0].start..spans[0].end])
+                        let bkt = classify_fast_bucket(slot.rx.view_of(), spans, count, tag)
+                        if bkt == 255u64 {
+                            if batch.len() == 0u64 { need_general = true }
+                            break
+                        }
+                        batch.push(ShardedParsedCmd {
+                            spans: spans
+                            argc: count
+                            consumed: consumed
+                            tag: tag
+                            bucket: bkt
+                        })
+                        scan_off = scan_off + consumed
+                    }
+                }
+            }
+
+            if empty_consumed > 0u64 {
+                advance_slot_rx(mut slot, empty_consumed)
+            }
+            if hit_err {
+                resp.encode_error(mut slot.tx, err_msg)
+                slot.rx.clear()
+                slot.rx_off = 0u64
+                if fatal_err {
+                    slot.closing = true
+                    return false
+                }
+                break
+            }
+            if batch.len() > 0u64 {
+                let (done, bytes_done, stopped_fb) = run_sharded_fast_batch(
+                    buckets,
+                    mut slot,
+                    opts,
+                    batch.view_of(),
+                    now_ms,
+                )
+                if bytes_done > 0u64 {
+                    advance_slot_rx(mut slot, bytes_done)
+                    slot.last_active_ms = now_ms
+                    processed = processed + done.to_u32()
+                    let _ = total_cmds.fetch_add(done, .Relaxed)
+                }
+                if !stopped_fb {
+                    continue
+                }
+            } else if !need_general {
+                // Incomplete frame
+                break
+            }
+        }
+
+        // Phase 2: general command path
+        let parsed = resp.parse_command(slot.rx.view_of()[slot.rx_off..slot.rx.len()], limits)
+        match parsed {
+            .Incomplete => break
+            .Empty { consumed } => {
+                advance_slot_rx(mut slot, consumed)
+            }
+            .Error { message, fatal } => {
+                resp.encode_error(mut slot.tx, message)
+                slot.rx.clear()
+                slot.rx_off = 0u64
+                if fatal {
+                    slot.closing = true
+                    return false
+                }
+                break
+            }
+            .Command { args, consumed } => {
+                advance_slot_rx(mut slot, consumed)
+                slot.last_active_ms = now_ms
+                if args.len() == 0u64 { continue }
+                let should_close = execute_sharded_general(
+                    buckets,
+                    mut slot,
+                    opts,
+                    args.view_of(),
+                    now_ms,
+                    worker_count,
+                    total_cmds,
+                    active_clients,
+                )
+                processed = processed + 1u32
+                let _ = total_cmds.fetch_add(1u64, .Relaxed)
+                fast_eligible = slot.session.authed && !slot.session.in_multi && !slot.session.is_subscribed()
+                    && opts.maxmemory == 0u64 && !opts.appendonly
+                    && !(opts.slowlog_log_slower_than_us == 0i64 && opts.slowlog_max_len > 0u64)
+                if should_close {
+                    slot.closing = true
+                    break
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn run_shard_worker(
+    wid: u64,
+    worker_count: u64,
+    buckets: [std.sync.Mutex<store.Store>],
+    inbox: std.sync.Mutex<Vec<i32>>,
+    wake_rx_raw: i32,
+    opts: dispatch.RuntimeOptions,
+    max_resp_depth: u32,
+    stop_flag: std.sync.Atomic<bool>,
+    total_cmds: std.sync.Atomic<u64>,
+    active_clients: std.sync.Atomic<u64>,
+    next_client_id: std.sync.Atomic<u64>,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    let poller = try { std.sys.Poll.open()? } catch { std.sys.IoError { .. } => return }
+    let _ = try {
+        std.sys.Poll.register(
+            mut poller,
+            wake_rx_raw,
+            std.sys.Token { raw: TOKEN_WAKE },
+            std.sys.Interest.of(.Readable),
+        )?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+
+    let slots: Vec<ClientSlot> = []
+    let free_slots: Vec<u64> = []
+    let events = Vec.with_capacity<std.sys.PollEvent>(256u64)
+    let batch_buf = Vec.with_capacity<ShardedParsedCmd>(MAX_SHARD_BATCH)
+    let wake_scratch = std.bytes.Bytes.with_capacity(256u64)
+    let local_clients: u32 = 0u32
+    let has_pending_rx = false
+    let last_expire_ms = store.now_wall_ms()
+    let require_auth = opts.requirepass is .Some(_)
+    let limits = resp.Limits {
+        max_bulk_len: opts.proto_max_bulk_len
+        max_multibulk_len: 1_048_576u64
+        max_inline_len: 65_536u64
+        max_depth: max_resp_depth
+    }
+
+    while !stop_flag.load(.Acquire) {
+        let wait_ns: u64 = if has_pending_rx { 0u64 } else { POLL_TIMEOUT_NS }
+        let _ = try {
+            std.sys.Poll.wait(mut poller, mut events, .Some(wait_ns))?
+        } catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        if stop_flag.load(.Acquire) { break }
+        let now_ms = store.now_wall_ms()
+
+        // Drain any remaining pipelined RX buffered from previous tick
+        if has_pending_rx {
+            has_pending_rx = false
+            for sidx in 0u64..slots.len() {
+                if slots[sidx].active && !slots[sidx].closing && slots[sidx].rx_off < slots[sidx].rx.len() {
+                    let before = slots[sidx].rx.len() - slots[sidx].rx_off
+                    let _ = process_sharded_slot_rx(
+                        buckets,
+                        mut slots[sidx],
+                        mut batch_buf,
+                        opts,
+                        limits,
+                        now_ms,
+                        worker_count,
+                        total_cmds,
+                        active_clients,
+                    )
+                    let drop_c = !flush_slot_tx(mut slots[sidx])
+                        || (slots[sidx].closing && slots[sidx].tx_off >= slots[sidx].tx.len())
+                    if drop_c {
+                        close_slot(mut poller, mut slots[sidx], mut local_clients)
+                        let _ = active_clients.fetch_sub(1u64, .Relaxed)
+                        free_slots.push(sidx)
+                    } else {
+                        let after = slots[sidx].rx.len() - slots[sidx].rx_off
+                        if after > 0u64 && after < before { has_pending_rx = true }
+                        update_interest(mut poller, sidx, mut slots[sidx])
+                    }
+                }
+            }
+        }
+
+        for ev in events {
+            let tok = ev.token.raw
+            if tok == TOKEN_WAKE {
+                drain_wake_fd(wake_rx_raw, mut wake_scratch)
+                // Pull all newly handed-off client FDs from inbox
+                let new_fds: Vec<i32> = inbox.with { mut q =>
+                    let out: Vec<i32> = []
+                    for fd in q { out.push(fd) }
+                    q.clear()
+                    out
+                }
+                for raw_cfd in new_fds {
+                    let cid = next_client_id.fetch_add(1u64, .Relaxed)
+                    let new_slot = ClientSlot {
+                        active: true
+                        fd: raw_cfd
+                        interest: INTEREST_NONE
+                        rx: std.bytes.Bytes.with_capacity(4096u64)
+                        rx_off: 0u64
+                        tx: std.bytes.Bytes.with_capacity(4096u64)
+                        tx_off: 0u64
+                        session: dispatch.Session.new(cid, require_auth)
+                        blocked: .None
+                        last_active_ms: now_ms
+                        closing: false
+                    }
+                    let sidx: u64 = if free_slots.len() > 0u64 {
+                        let fi = free_slots.pop() ?? 0u64
+                        slots[fi] = move new_slot
+                        fi
+                    } else {
+                        let ni = slots.len()
+                        slots.push(move new_slot)
+                        ni
+                    }
+                    local_clients = local_clients + 1u32
+                    update_interest(mut poller, sidx, mut slots[sidx])
+                }
+            } else if tok >= TOKEN_CLIENT_BASE {
+                let sidx = tok - TOKEN_CLIENT_BASE
+                if sidx >= slots.len() || !slots[sidx].active { continue }
+                let drop_conn = false
+
+                if ev.readable && !slots[sidx].closing {
+                    let f = std.os.from_raw(slots[sidx].fd)
+                    let read_ok = true
+                    let peer_eof = false
+                    for _ in 0u32..4u32 {
+                        let got: i64 = try {
+                            let n = std.sys.Net.recv_upto(f, mut slots[sidx].rx, IO_READ_CHUNK)?
+                            n.to_i64()
+                        } catch {
+                            err => if is_would_block(err) { -2i64 } else { -1i64 }
+                        }
+                        if got == 0i64 {
+                            peer_eof = true
+                            break
+                        } else if got == -2i64 {
+                            break
+                        } else if got < 0i64 {
+                            read_ok = false
+                            break
+                        }
+                        if (slots[sidx].rx.len() - slots[sidx].rx_off) > opts.client_query_buffer_limit {
+                            resp.encode_error(mut slots[sidx].tx, "ERR Protocol error: client query buffer limit exceeded")
+                            slots[sidx].closing = true
+                            break
+                        }
+                        if got < IO_READ_CHUNK.to_i64() { break }
+                    }
+                    let _ = std.os.into_raw(move f)
+                    if !read_ok {
+                        drop_conn = true
+                    } else {
+                        let before_rx = slots[sidx].rx.len() - slots[sidx].rx_off
+                        let _ = process_sharded_slot_rx(
+                            buckets,
+                            mut slots[sidx],
+                            mut batch_buf,
+                            opts,
+                            limits,
+                            now_ms,
+                            worker_count,
+                            total_cmds,
+                            active_clients,
+                        )
+                        let after_rx = slots[sidx].rx.len() - slots[sidx].rx_off
+                        if after_rx > 0u64 && after_rx < before_rx && !slots[sidx].closing {
+                            has_pending_rx = true
+                        }
+                        if peer_eof && after_rx == 0u64 {
+                            slots[sidx].closing = true
+                        }
+                    }
+                }
+
+                if !drop_conn && (ev.writable || slots[sidx].tx_off < slots[sidx].tx.len()) {
+                    if !flush_slot_tx(mut slots[sidx]) { drop_conn = true }
+                }
+
+                if ev.error || (ev.hangup && slots[sidx].tx_off >= slots[sidx].tx.len()) {
+                    drop_conn = true
+                }
+                if slots[sidx].closing && slots[sidx].tx_off >= slots[sidx].tx.len() {
+                    drop_conn = true
+                }
+
+                if drop_conn {
+                    close_slot(mut poller, mut slots[sidx], mut local_clients)
+                    let _ = active_clients.fetch_sub(1u64, .Relaxed)
+                    free_slots.push(sidx)
+                } else {
+                    update_interest(mut poller, sidx, mut slots[sidx])
+                }
+            }
+        }
+
+        // Periodic active TTL expiration distributed across workers (each worker sweeps its stride of buckets)
+        if now_ms - last_expire_ms >= ACTIVE_EXPIRE_INTERVAL_MS {
+            last_expire_ms = now_ms
+            let b = wid
+            while b < SHARD_BUCKETS {
+                buckets[b].with { mut st =>
+                    let _ = st.active_expire_cycle(now_ms, 8u64)
+                }
+                b = b + worker_count
+            }
+            if opts.timeout_secs > 0u64 {
+                let timeout_ms = (opts.timeout_secs * 1000u64).to_i64()
+                for sidx in 0u64..slots.len() {
+                    if slots[sidx].active && (now_ms - slots[sidx].last_active_ms) >= timeout_ms {
+                        close_slot(mut poller, mut slots[sidx], mut local_clients)
+                        let _ = active_clients.fetch_sub(1u64, .Relaxed)
+                        free_slots.push(sidx)
+                    }
+                }
+            }
+        }
+    }
+
+    // Drain any still-queued FDs and close all active client sockets cleanly
+    let leftover: Vec<i32> = inbox.with { mut q =>
+        let out: Vec<i32> = []
+        for fd in q { out.push(fd) }
+        q.clear()
+        out
+    }
+    for fd in leftover {
+        close_raw_fd(fd)
+        let _ = active_clients.fetch_sub(1u64, .Relaxed)
+    }
+    for sidx in 0u64..slots.len() {
+        if slots[sidx].active {
+            close_slot(mut poller, mut slots[sidx], mut local_clients)
+            let _ = active_clients.fetch_sub(1u64, .Relaxed)
+        }
+    }
+    let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Bind and run the multi-core sharded reactor engine (`worker_count >= 2`).
+pub fn serve_sharded_bounded(
+    initial_config: config.Config,
+    worker_count: u64,
+    max_ticks: u64,
+    on_bound: |u16|,
+) needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Unix, std.tasks.Tasks
+} fails { Error } {
+    let addr = parse_socket_addr(initial_config.bind, initial_config.port)?
+    let listen_opts = std.sys.ListenOptions {
+        reuse_addr: true
+        reuse_port: false
+        backlog: 1024i32
+        v6_only: .None
+    }
+    let listener = try { std.sys.Net.listen(addr, listen_opts)? } catch {
+        err => fail Error { detail: "failed to listen on ${initial_config.bind}:${initial_config.port}: ${err.kind}" }
+    }
+    let _ = try { std.sys.Net.set_nonblocking(listener, true)? } catch {
+        err => {
+            let _ = try { std.sys.Fs.close(move listener)?; true } catch { std.sys.IoError { .. } => false }
+            fail Error { detail: "failed to set listener non-blocking: ${err.kind}" }
+        }
+    }
+    let bound_port = try { std.sys.Net.local_port(listener)? } catch {
+        std.sys.IoError { .. } => initial_config.port
+    }
+    let listener_raw = std.os.into_raw(move listener)
+
+    let poller = try { std.sys.Poll.open()? } catch {
+        err => {
+            close_raw_fd(listener_raw)
+            fail Error { detail: "failed to open acceptor poller: ${err.kind}" }
+        }
+    }
+    try {
+        std.sys.Poll.register(
+            mut poller,
+            listener_raw,
+            std.sys.Token { raw: TOKEN_LISTENER },
+            std.sys.Interest.of(.Readable),
+        )?
+    } catch {
+        err => {
+            let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
+            close_raw_fd(listener_raw)
+            fail Error { detail: "failed to register acceptor listener: ${err.kind}" }
+        }
+    }
+
+    let sigs = try {
+        std.sys.Signals.open([.Int, .Term])?
+    } catch {
+        err => {
+            let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
+            close_raw_fd(listener_raw)
+            fail Error { detail: "failed to open signal watcher: ${err.kind}" }
+        }
+    }
+    defer { let _ = try { std.sys.Signals.close(move sigs)?; true } catch { std.sys.IoError { .. } => false } }
+
+    // Create 64 lock-striped Store buckets
+    let buckets = Vec.new_linear<std.sync.Mutex<store.Store>>()
+    for _ in 0u64..SHARD_BUCKETS {
+        buckets.push_linear(std.sync.Mutex.new(store.Store.new(initial_config.databases)))
+    }
+
+    // Create per-worker wakeup socketpairs and FD handoff queues
+    let wake_rx_fds: Vec<i32> = Vec.with_capacity(worker_count)
+    let wake_tx_fds: Vec<i32> = Vec.with_capacity(worker_count)
+    let inboxes = Vec.new_linear<std.sync.Mutex<Vec<i32>>>()
+    for _ in 0u64..worker_count {
+        let (rx_fd, tx_fd) = try { std.sys.Unix.pair_nonblocking()? } catch {
+            err => {
+                // Clean up already-opened wake fds and linear mutexes before failing
+                for r in wake_rx_fds { close_raw_fd(r) }
+                for t in wake_tx_fds { close_raw_fd(t) }
+                Vec.drain_with(move inboxes) { move m => let _ = std.sync.Mutex.into_inner(move m) }
+                Vec.drain_with(move buckets) { move m => let _ = std.sync.Mutex.into_inner(move m) }
+                let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
+                close_raw_fd(listener_raw)
+                fail Error { detail: "failed to create worker wakeup socketpair: ${err.kind}" }
+            }
+        }
+        wake_rx_fds.push(std.os.into_raw(move rx_fd))
+        wake_tx_fds.push(std.os.into_raw(move tx_fd))
+        inboxes.push_linear(std.sync.Mutex.new([]))
+    }
+
+    let opts = runtime_opts_from_config(initial_config)
+    let max_resp_depth = initial_config.max_resp_depth
+    let stop_flag = std.sync.Atomic.new<bool>(false)
+    let total_cmds = std.sync.Atomic.new<u64>(0u64)
+    let active_clients = std.sync.Atomic.new<u64>(0u64)
+    let next_client_id = std.sync.Atomic.new<u64>(1u64)
+
+    on_bound(bound_port)
+
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for wid in 0u64..worker_count {
+            let rx_raw = wake_rx_fds[wid]
+            let t = fork {
+                run_shard_worker(
+                    wid,
+                    worker_count,
+                    buckets.view_of(),
+                    inboxes[wid],
+                    rx_raw,
+                    opts,
+                    max_resp_depth,
+                    stop_flag,
+                    total_cmds,
+                    active_clients,
+                    next_client_id,
+                )
+            }
+            tasks.push_linear(move t)
+        }
+
+        // Acceptor loop on main thread
+        let events = Vec.with_capacity<std.sys.PollEvent>(64u64)
+        let rr: u64 = 0u64
+        let ticks: u64 = 0u64
+        let stop_requested = false
+
+        while !stop_requested && (max_ticks == 0u64 || ticks < max_ticks) {
+            ticks = ticks + 1u64
+            loop {
+                let ev_opt: Option<std.sys.Signal> = try {
+                    std.sys.Signals.try_recv(sigs)?
+                } catch {
+                    std.sys.IoError { .. } => .None
+                }
+                match ev_opt {
+                    .None => break
+                    .Some(.Int) => { stop_requested = true; break }
+                    .Some(.Term) => { stop_requested = true; break }
+                    _ => {}
+                }
+            }
+            if stop_requested { break }
+
+            let _ = try {
+                std.sys.Poll.wait(mut poller, mut events, .Some(POLL_TIMEOUT_NS))?
+            } catch {
+                std.sys.IoError { .. } => 0u64
+            }
+            for ev in events {
+                if ev.token.raw == TOKEN_LISTENER {
+                    let lfd = std.os.from_raw(listener_raw)
+                    loop {
+                        let accepted: Option<std.os.Fd> = try {
+                            .Some(std.sys.Net.accept_nonblocking(lfd)?)
+                        } catch {
+                            std.sys.IoError { .. } => .None
+                        }
+                        let .Some(cfd) = accepted else { break }
+                        let cur_c = active_clients.load(.Relaxed)
+                        if cur_c >= opts.max_clients.to_u64() {
+                            let msg = resp.bytes_from_str("-ERR max number of clients reached\r\n")
+                            let _ = try { std.sys.Net.send(cfd, msg.view_of())?; true } catch { std.sys.IoError { .. } => false }
+                            let _ = try { std.sys.Fs.close(move cfd)?; true } catch { std.sys.IoError { .. } => false }
+                            continue
+                        }
+                        let raw_cfd = std.os.into_raw(move cfd)
+                        let _ = active_clients.fetch_add(1u64, .Relaxed)
+                        let target = rr % worker_count
+                        rr = rr + 1u64
+                        inboxes[target].with { mut q => q.push(raw_cfd) }
+                        signal_wake_fd(wake_tx_fds[target])
+                    }
+                    let _ = std.os.into_raw(move lfd)
+                }
+            }
+        }
+
+        // Signal all workers to stop and wake them immediately
+        stop_flag.store(true, .Release)
+        for w in 0u64..worker_count {
+            signal_wake_fd(wake_tx_fds[w])
+        }
+        Vec.drain_with(move tasks) { move t => std.tasks.Task.join_ok(move t) }
+    }
+
+    // Release all linear resources cleanly
+    for r in wake_rx_fds { close_raw_fd(r) }
+    for t in wake_tx_fds { close_raw_fd(t) }
+    Vec.drain_with(move inboxes) { move m => let _ = std.sync.Mutex.into_inner(move m) }
+    Vec.drain_with(move buckets) { move m => let _ = std.sync.Mutex.into_inner(move m) }
+    let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
+    close_raw_fd(listener_raw)
+}

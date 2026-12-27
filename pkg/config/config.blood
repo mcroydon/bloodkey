@@ -45,6 +45,8 @@ pub struct Config {
     // Memory limit & eviction policy
     pub maxmemory: u64 = 0u64
     pub maxmemory_policy: str = "noeviction"
+    // Concurrency: 1 = single-threaded Valkey-exact core (default), 0 = auto CPU cores, 2..=128 = multi-core sharded
+    pub shards: u32 = 1u32
 }
 
 pub fn Config.default() -> Config {
@@ -189,6 +191,9 @@ pub fn validate(config: Config) fails { Error } {
     if config.databases == 0u32 || config.databases > 256u32 {
         fail Error { detail: "config error: databases must be in 1..256" }
     }
+    if config.shards > 128u32 {
+        fail Error { detail: "config error: shards must be in 0..128 (0 = auto)" }
+    }
     if config.max_clients == 0u32 {
         fail Error { detail: "config error: max_clients must be >= 1" }
     }
@@ -259,6 +264,9 @@ priv fn apply_kv_int(mut cfg: Config, key: str, v: i64) fails { Error } {
     } else if key == "maxmemory" {
         if v < 0i64 { fail Error { detail: "invalid maxmemory: ${v}" } }
         cfg.maxmemory = v.to_u64()
+    } else if key == "shards" || key == "io_threads" || key == "io-threads" {
+        if v < 0i64 || v > 128i64 { fail Error { detail: "invalid shards: ${v}" } }
+        cfg.shards = v.to_u32()
     } else {
         fail Error { detail: "unknown integer config key '${key}'" }
     }
@@ -656,6 +664,19 @@ priv fn parse_conf_config(text: str) -> Config fails { Error } {
                 cfg.maxmemory = sz
             } else if key == "maxmemory-policy" || key == "maxmemory_policy" {
                 cfg.maxmemory_policy = to_ascii_lower(val)
+            } else if key == "shards" || key == "io-threads" || key == "io_threads" {
+                let lv = to_ascii_lower(val)
+                if lv == "auto" {
+                    cfg.shards = 0u32
+                } else {
+                    let .Some(sv) = parse_u64_strict(val) else {
+                        fail Error { detail: "valkey.conf line ${line_no}: invalid shards '${val}'" }
+                    }
+                    if sv > 128u64 {
+                        fail Error { detail: "valkey.conf line ${line_no}: shards out of range '${val}'" }
+                    }
+                    cfg.shards = sv.to_u32()
+                }
             }
         }
         if i < n { i = i + 1u64 }

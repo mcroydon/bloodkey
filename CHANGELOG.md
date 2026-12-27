@@ -5,6 +5,24 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.4.3] — 2026-12-27
+
+Multi-core sharded reactor engine (`--shards N` / `--shards auto`), scaling multi-key workloads **2x over single-core** on Apple Silicon M2 and reaching **11.55M ops/sec** (`PING_INLINE`, **4.89x** Valkey 8.1.0 `--io-threads 4`) and **5.83M ops/sec** (`GET` on 100k random keys).
+
+### Added
+- **Multi-Core Sharded Reactor Engine (`pkg/server/sharded.blood`, `pkg/store/fast_index.blood`)**:
+  - Opt-in `--shards <N|auto>` CLI flag and `shards` / `io-threads` config key across `.toml`, `.yml`/`.yaml`, `.json`, and `.conf` (default `1` preserves the lock-free single-threaded Valkey-exact reactor with zero overhead; `auto`/`0` uses `std.tasks.Tasks.width()`).
+  - Dedicated non-blocking acceptor with round-robin FD handoff over per-worker `std.sys.Unix.pair_nonblocking()` wakeups (uniform connection balance on macOS, Linux, and Windows).
+  - 64 lock-striped `std.sync.Mutex<store.Store>` buckets routed by `store.hash_key_bytes(key) & 63`, with lock-free `PING`/`PING_INLINE`, **64-command pipeline lock-coalescing** (consecutive same-bucket commands share one mutex acquisition), ascending-order deadlock-free multi-key/global ops (`MGET`, `MSET`, `DEL`, `UNLINK`, `EXISTS`, `DBSIZE`, `FLUSHDB`, `FLUSHALL`, `KEYS`, `INFO`), and worker-strided active TTL expiration.
+- **Multi-Core Concurrency Suite (`tools/conformance/sharded_suite.py`)**: Verified 16-client cross-worker visibility, cross-bucket `MGET`/`MSET`/`DEL`/`KEYS`/`FLUSHDB`, 16-thread atomic pipelined `INCR` (`8000/8000` exact), and 12-thread concurrent Strings/Hashes/Lists/ZSets pipelines on `--shards 8`.
+
+### Performance
+- Measured with 4 parallel `valkey-benchmark` processes (`64` total conns, `P=64`, `16B` values, Apple M2):
+  - `PING_INLINE`: **11.55M ops/sec** vs Valkey 8.1.0 `2.38M` (**4.86x** default, **4.89x** `--io-threads 4`).
+  - `GET` (`-r 100000`): **5.83M ops/sec** (**1.94x** over `--shards 1`, **2.70x** Valkey 1t, **2.68x** Valkey `--io-threads 4`).
+  - `SET` (`-r 100000`): **5.23M ops/sec** (**1.96x** over `--shards 1`, **3.44x** Valkey 1t, **3.70x** Valkey `--io-threads 4`).
+  - `INCR` (`-r 100000`): **5.12M ops/sec** (**2.05x** over `--shards 1`, **2.45x** Valkey 1t, **2.16x** Valkey `--io-threads 4`).
+
 ## [0.4.2] — 2026-12-27
 
 Single-core zero-allocation fast-path performance release, reaching **6.17M ops/sec** on a single core (**2.34x–3.46x faster than Valkey 8.1.0** on pipelined workloads with **2x–4.6x lower P99 latency**).

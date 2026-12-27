@@ -1,6 +1,6 @@
 Package {
     name: "bloodkey"
-    version: "0.4.2"
+    version: "0.4.3"
     entry: "bloodkey.main"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
@@ -10,7 +10,7 @@ Package {
         Dep { name: "config", caps: [.Fs] }
         Dep { name: "store", caps: [.Clock] }
         Dep { name: "dispatch", caps: [.Clock] }
-        Dep { name: "server", caps: [.Clock, .Fs, .Net, .Process] }
+        Dep { name: "server", caps: [.Clock, .Fs, .Net, .Process, .Scheduler] }
         Dep { name: "redis", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
         Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
         Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }

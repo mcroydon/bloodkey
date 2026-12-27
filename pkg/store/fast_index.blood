@@ -5,6 +5,11 @@ namespace store
 priv const IDX_EMPTY: u64 = 0u64
 priv const IDX_TOMB: u64 = 18_446_744_073_709_551_615u64
 
+/// Public FNV-1a key hash for shard/bucket routing across borrowed `[u8]` keys.
+pub fn hash_key_bytes(v: [u8]) -> u64 {
+    hash_bytes_fast(v)
+}
+
 priv fn hash_bytes_fast(v: [u8]) -> u64 {
     let h: u64 = 0xcbf2_9ce4_8422_2325u64
     let n = v.len()

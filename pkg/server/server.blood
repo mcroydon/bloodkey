@@ -776,6 +776,24 @@ pub fn serve_with_config(config: config.Config, config_path: Option<str>, on_bou
     serve_bounded_with_config(config, config_path, 0u64, on_bound)?
 }
 
+/// Run either the lock-free single-core reactor (`shards == 1`) or the multi-core sharded reactor
+/// (`shards == 0` auto CPU width, or `shards >= 2`).
+pub fn serve_auto_with_config(config: config.Config, config_path: Option<str>, on_bound: |u16|) needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Unix, std.tasks.Tasks
+} fails { Error } {
+    let eff: u64 = if config.shards == 0u32 {
+        std.tasks.Tasks.width()
+    } else {
+        config.shards.to_u64()
+    }
+    if eff <= 1u64 {
+        serve_bounded_with_config(config, config_path, 0u64, on_bound)?
+    } else {
+        let clamped = if eff > 128u64 { 128u64 } else { eff }
+        serve_sharded_bounded(config, clamped, 0u64, on_bound)?
+    }
+}
+
 /// Run the server indefinitely until terminated.
 pub fn serve(config: config.Config, on_bound: |u16|) needs {
     std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals

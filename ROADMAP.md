@@ -24,14 +24,13 @@
 - Blocking ops (`BLPOP`, `BRPOP`, `BLMOVE`, `BRPOPLPUSH`, `BLMPOP`, `BZPOPMIN`, `BZPOPMAX`, `BZMPOP`)
 - `SLOWLOG`, `MONITOR`, `SIGHUP` hot config reload, live `pkg/tui` dashboard (`bloodkey --tui`), and `bloodkey-cli --bench`
 
-## v0.4.0 — Persistence, Memory Eviction & Performance ✅ (Current)
-- Dual snapshot engine (`pkg/persist`): interoperable **Valkey RDB v11** (`valkey_compat = true`, Jones CRC64) AND native fast **`BKDB0001`** (`--no-valkey-compat` / `snapshot_format = "bkdb"`, zero-varint LE framing preserving Valkey 8/9 per-field Hash TTLs)
-- Append-Only File (`appendonly`, `appendfsync`, startup replay, atomic `BGREWRITEAOF`)
-- `SAVE`, `BGSAVE`, `LASTSAVE`, `DUMP`, and `RESTORE` (`REPLACE`/`ABSTTL`, CRC64 verified)
-- `maxmemory` byte accounting & 8 eviction policies (`noeviction`, `allkeys-lru`, `volatile-lru`, `allkeys-lfu`, `volatile-lfu`, `allkeys-random`, `volatile-random`, `volatile-ttl`)
-- Hot-path profiling & published `bloodkey-cli --bench` throughput/latency benchmarks
+## v0.4.x — Persistence, Security Hardening & Multi-Core Performance ✅ (Current)
+- **v0.4.0**: Dual snapshot engine (`pkg/persist`: interoperable **Valkey RDB v11** with Jones CRC64 + native fast **`BKDB0001`** preserving Valkey 8/9 per-field Hash TTLs), Append-Only File (`appendonly`, `appendfsync`, replay, atomic `BGREWRITEAOF`), `SAVE`/`BGSAVE`/`LASTSAVE`/`DUMP`/`RESTORE`, and `maxmemory` + all 8 eviction policies
+- **v0.4.1**: Adversarial security hardening (`dbfilename` traversal protection, pre-auth multibulk OOM guard, overflow-safe TTL/`SCAN COUNT`, untrusted `RESTORE` bounds, linear `O(N+M)` glob matcher, `LCS` DP cap, 32 MB TX cap, `MULTI`/`WATCH` caps, O(1) OS-append AOF, 28/28 security probes)
+- **v0.4.2**: Single-core zero-alloc RESP span parser, flat open-addressed `KeyIndex`, borrowed-slice fast-path dispatch, zero-memmove RX cursor (**6.17M ops/sec**, **2.34x–3.46x** Valkey 8.1.0 on 1 core)
+- **v0.4.3**: Multi-core sharded reactor (`--shards N` / `--shards auto`, 64 lock-striped buckets, 64-command pipeline lock-coalescing, lock-free `PING`, **11.55M ops/sec** `PING_INLINE`, **2x** multi-key scaling over 1 core)
 
-## v0.5.0+ — Extended Valkey API Surface
+## v0.5.0 — Extended Valkey API Surface (Next)
 - Streams & Consumer Groups (`XADD`, `XRANGE`, `XREAD`, `XGROUP`, `XREADGROUP`, `XACK`)
 - HyperLogLog (`PFADD`, `PFCOUNT`, `PFMERGE`)
 - Geospatial (`GEOADD`, `GEOPOS`, `GEODIST`, `GEOHASH`, `GEOSEARCH`)

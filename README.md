@@ -6,7 +6,7 @@
 
 - **181 / 243 (74.5%) top-level Valkey 8.1 commands** (see [CONFORMANCE.md](CONFORMANCE.md)), including **100% parity** across **Connection**, **Strings** (incl. Valkey 8.1 `SET ... IFEQ` and `LCS IDX`), **Hashes** (incl. Valkey 8/9 per-field `HEXPIRE`/`HTTL`/`HPERSIST`), **Lists** (incl. `BLPOP`/`BRPOP`/`BLMOVE`/`BLMPOP`), **Sets**, **Sorted Sets** (32-level skip list + dict, incl. `BZPOPMIN`/`BZPOPMAX`/`BZMPOP`), **Bitmaps** (`BITFIELD`/`BITFIELD_RO`), **Pub/Sub** (native RESP3 push frames `>`), and **Transactions** (`MULTI`/`EXEC`/`DISCARD`/`WATCH`/`UNWATCH`).
 - **RESP2 + RESP3 + Inline wire protocol** (`HELLO 2`/`3`, pipelining, binary-safe keys & values).
-- **Single-threaded `std.sys.Poll` (kqueue/epoll) reactor** preserving Valkey's atomic single-threaded execution model, with graceful `SIGINT`/`SIGTERM` shutdown and `SIGHUP` live configuration reload.
+- **Single-threaded & Multi-core Sharded `std.sys.Poll` (kqueue/epoll) reactors**: lock-free single-threaded Valkey-exact execution by default (`--shards 1`), plus opt-in multi-core sharded mode (`--shards N` / `--shards auto`, 64 lock-striped buckets, pipeline lock-coalescing, lock-free `PING`), graceful `SIGINT`/`SIGTERM` shutdown, and `SIGHUP` live configuration reload.
 - **Dual-mode Persistence (`pkg/persist`)**:
   - **Valkey-compatible RDB v11** (`valkey_compat = true`, `snapshot_format = "rdb"`, default) with standard Jones/Valkey CRC64 checksums, plus `SAVE`, `BGSAVE`, `LASTSAVE`, `DUMP`, and `RESTORE`.
   - **Native Fast `BKDB0001`** (`valkey_compat = false` / `--no-valkey-compat` or `snapshot_format = "bkdb"`): zero-varint little-endian binary snapshots with CRC64 integrity that also persist Valkey 8/9 per-field Hash TTLs losslessly.
@@ -26,8 +26,9 @@ blood test
 blood build app/bloodkey --opt 3 --lto thin -o target/bloodkey
 blood build app/bloodkey-cli --opt 3 --lto thin -o target/bloodkey-cli
 
-# Zero-config server on 127.0.0.1:6379
+# Zero-config server on 127.0.0.1:6379 (single-core default) or multi-core sharded
 ./target/bloodkey
+./target/bloodkey --shards auto
 
 # Or pass any supported config format by extension (.toml, .yml, .yaml, .json, .conf)
 ./target/bloodkey --config examples/bloodkey.toml
@@ -91,9 +92,22 @@ Head-to-head single-core comparison against **Valkey 8.1.0** (`-O3 -flto`, `mall
 | `GET` | 46,382 | **47,348** | **1.02x** | 0.031 ms | **0.023 ms** |
 | `INCR` | 45,956 | **47,259** | **1.03x** | 0.031 ms | **0.023 ms** |
 
+### Multi-Core Scaling (`4` parallel `valkey-benchmark` processes × `16` conns = `64` conns, `P=64`, `16B`)
+
+| Workload | Valkey 8.1.0 (1t) | Valkey 8.1.0 (`--io-threads 4`) | `bloodkey 0.4.3` (`--shards 1`) | `bloodkey 0.4.3` (`--shards 4`) | `4s` vs Valkey 1t | `4s` vs Valkey 4io |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `PING_INLINE` | 2,375,451 | 2,362,184 | 10,946,824 | **11,552,399** | **4.86x** | **4.89x** |
+| `GET` (`r=100k`) | 2,158,247 | 2,172,751 | 3,000,313 | **5,828,653** | **2.70x** | **2.68x** |
+| `SET` (`r=100k`) | 1,519,178 | 1,415,429 | 2,663,721 | **5,231,805** | **3.44x** | **3.70x** |
+| `INCR` (`r=100k`) | 2,092,033 | 2,372,363 | 2,499,316 | **5,116,356** | **2.45x** | **2.16x** |
+| `SET` (hot key) | 1,651,174 | 1,917,090 | **7,142,611** | 6,627,659 | **4.01x** | **3.46x** |
+| `LPUSH` | 1,696,812 | 2,042,079 | **5,798,850** | 4,932,267 | **2.91x** | **2.42x** |
+| `ZADD` | 1,540,863 | 1,770,190 | **4,672,313** | 3,993,049 | **2.59x** | **2.26x** |
+
 ## Conformance & Security Testing
 
 - **Blood unit & integration suite:** `blood test` (30 workspace test suites, `0` lint findings via `blood lint`).
+- **Multi-core concurrency stress suite:** `tools/conformance/sharded_suite.py` (4/4 suites on `--shards 8`: 16-client cross-worker visibility, cross-bucket `MGET`/`MSET`/`DEL`/`KEYS`/`FLUSHDB`, 16-thread atomic pipelined `INCR`, and 12-thread mixed data-structure pipelines).
 - **Security & protocol probes:** `python3 tools/conformance/security_probe.py ./target/bloodkey` (28/28 probes: pipelining, 1-byte split-TCP framing, HTTP `POST`/`Host:` rejection, bulk/multibulk pre-auth DoS bounds, `NOAUTH`/`WRONGPASS`, `CONFIG SET dbfilename` traversal block, `i64::MAX` TTL & `SCAN COUNT` overflow guards, untrusted `RESTORE` OOM & huge-TTL rejection, linear glob ReDoS guard, `LCS` DP OOM guard, and `HELLO SETNAME` control-char validation).
 - **`valkey-py` RESP2 & RESP3 suite (MIT):** `tools/conformance/valkey_py_suite.py` (28/28 suites covering all data types, Valkey 8/9 `HEXPIRE`, Pub/Sub, Transactions, Blocking ops, `SLOWLOG`/`MONITOR`, `DUMP`/`RESTORE`, `maxmemory` eviction, `SIGHUP` reload, RDB v11, native BKDB0001, and AOF + `BGREWRITEAOF`).
 - **Upstream Valkey 8.1.0 Tcl suites (BSD-3-Clause, fetched out-of-tree):** `bash tools/conformance/run_valkey_tcl.sh ./target/bloodkey unit/bitfield unit/type/string unit/type/zset ...` (`unit/bitfield` 18/18, `unit/type/zset` 96/97 non-blocking, `unit/type/string` 83/85).

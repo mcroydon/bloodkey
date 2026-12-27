@@ -27,6 +27,7 @@ priv fn print_help() needs { std.sys.Stdio } {
     out_ln("      --appendonly          Enable Append-Only File (AOF) persistence")
     out_ln("      --maxmemory <SIZE>    Memory limit (e.g. 256mb, 1gb, 0=unlimited)")
     out_ln("      --maxmemory-policy P  Eviction policy (noeviction, allkeys-lru, volatile-ttl, ...)")
+    out_ln("      --shards <N|auto>     Worker threads: 1=single-core (default), auto/N=multi-core sharded")
     out_ln("      --tui                 Launch live pkg/tui dashboard against server")
     out_ln("      --host <HOST>         Target host for --tui (default: 127.0.0.1)")
     out_ln("  -V, --version             Print version and exit")
@@ -48,8 +49,8 @@ priv fn parse_u64(s: str) -> Option<u64> {
 
 pub fn run(args: Vec<str>) -> u8 needs {
     std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll,
-    std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.TlsRoots,
-    terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup
+    std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.TlsRoots, std.sys.Unix,
+    std.tasks.Tasks, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup
 } {
     let config_path: Option<str> = .None
     let check_only = false
@@ -66,6 +67,7 @@ pub fn run(args: Vec<str>) -> u8 needs {
     let override_aof = false
     let override_maxmem: Option<u64> = .None
     let override_policy: Option<str> = .None
+    let override_shards: Option<u32> = .None
 
     let i: u64 = 0u64
     while i < args.len() {
@@ -166,6 +168,23 @@ pub fn run(args: Vec<str>) -> u8 needs {
             if i + 1u64 >= args.len() { std.sys.Stdio.eprintln("bloodkey: missing policy after --maxmemory-policy"); return 2u8 }
             override_policy = .Some(args[i + 1u64].clone())
             i = i + 2u64
+        } else if arg == "--shards" {
+            if i + 1u64 >= args.len() { std.sys.Stdio.eprintln("bloodkey: missing count after --shards"); return 2u8 }
+            let raw_s = args[i + 1u64]
+            if raw_s == "auto" {
+                override_shards = .Some(0u32)
+            } else {
+                let .Some(sv) = parse_u64(raw_s) else {
+                    std.sys.Stdio.eprintln("bloodkey: invalid --shards '${raw_s}' (expected 0..128 or 'auto')")
+                    return 2u8
+                }
+                if sv > 128u64 {
+                    std.sys.Stdio.eprintln("bloodkey: --shards out of range: ${sv}")
+                    return 2u8
+                }
+                override_shards = .Some(sv.to_u32())
+            }
+            i = i + 2u64
         } else {
             std.sys.Stdio.eprintln("bloodkey: unknown argument '${arg}' (try --help)")
             return 2u8
@@ -207,6 +226,7 @@ pub fn run(args: Vec<str>) -> u8 needs {
     if override_aof { cfg.appendonly = true }
     if override_maxmem is .Some(mm) { cfg.maxmemory = mm }
     if override_policy is .Some(mp) { cfg.maxmemory_policy = mp }
+    if override_shards is .Some(sh) { cfg.shards = sh }
     let valid = try { config.validate(cfg)?; true } catch {
         e => {
             std.sys.Stdio.eprintln("bloodkey: ${e.detail}")
@@ -229,9 +249,10 @@ pub fn run(args: Vec<str>) -> u8 needs {
 
     let bind_display = cfg.bind.clone()
     let dbs = cfg.databases
+    let eff_shards: u64 = if cfg.shards == 0u32 { std.tasks.Tasks.width() } else { cfg.shards.to_u64() }
     try {
-        server.serve_with_config(cfg, config_path, |port: u16| {
-            std.sys.Stdio.eprintln("bloodkey ${dispatch.SERVER_VERSION} listening on ${bind_display}:${port} (databases=${dbs})")
+        server.serve_auto_with_config(cfg, config_path, |port: u16| {
+            std.sys.Stdio.eprintln("bloodkey ${dispatch.SERVER_VERSION} listening on ${bind_display}:${port} (databases=${dbs}, shards=${eff_shards})")
         })?
         0u8
     } catch {
@@ -253,8 +274,10 @@ pub fn main() -> u8 needs {
     std.sys.Signals,
     std.sys.Stdio,
     std.sys.TlsRoots,
+    std.sys.Unix,
 } {
     provide {
+        std.tasks.PoolTasks,
         terminal.HostSys,
         terminal.TermWakeCtlSys,
         std.os.Libc,
