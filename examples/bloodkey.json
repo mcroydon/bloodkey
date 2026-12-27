@@ -1,0 +1,14 @@
+{
+  "bind": "127.0.0.1",
+  "port": 6379,
+  "databases": 16,
+  "timeout_secs": 0,
+  "tcp_keepalive_secs": 300,
+  "max_clients": 10000,
+  "proto_max_bulk_len": 536870912,
+  "client_query_buffer_limit": 1073741824,
+  "max_resp_depth": 128,
+  "slowlog_log_slower_than_us": 10000,
+  "slowlog_max_len": 128,
+  "log_level": "info"
+}

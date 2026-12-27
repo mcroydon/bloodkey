@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Build, Test & Valkey Conformance (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Clang and Tcl on Linux
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld tcl
+
+      - name: Setup Blood toolchain (pinned to workspace.blood)
+        uses: anomalyco/blood/.github/actions/setup-blood@41b020de0f8213cccfbd1d538d937ca0eb4b9c1a # v0.0.24
+
+      - name: Verify toolchain version
+        run: blood --version
+
+      - name: Fetch locked dependencies
+        run: blood pkg fetch
+
+      - name: Typecheck workspace
+        run: blood check
+
+      - name: Run unit, protocol, config, and integration tests
+        run: blood test
+
+      - name: Check workspace lint (0 findings in bloodkey)
+        run: |
+          out=$(blood lint 2>&1 | grep -E '^(app|pkg)/' || true)
+          if [ -n "$out" ]; then
+            echo "$out"
+            exit 1
+          fi
+
+      - name: Build optimized bloodkey and bloodkey-cli binaries
+        run: |
+          blood build bloodkey.main --opt 3 --lto thin -o target/bloodkey
+          blood build bloodkey_cli.main --opt 3 --lto thin -o target/bloodkey-cli
+
+      - name: Validate example configs (.toml, .yaml, .json, .conf)
+        run: |
+          ./target/bloodkey --config examples/bloodkey.toml --check-config
+          ./target/bloodkey --config examples/bloodkey.yaml --check-config
+          ./target/bloodkey --config examples/bloodkey.json --check-config
+          ./target/bloodkey --config examples/bloodkey.conf --check-config
+
+      - name: Run RESP2/3 security & protocol hardening probes
+        run: python3 tools/conformance/security_probe.py ./target/bloodkey

@@ -1,0 +1,2 @@
+namespace dispatch
+pub struct Placeholder {}

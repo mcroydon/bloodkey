@@ -1,0 +1,138 @@
+namespace resp
+
+priv fn bs(s: str) -> std.bytes.Bytes {
+    bytes_from_str(s)
+}
+
+test "parse multibulk SET command" {
+    let raw = bs("*3\r\n$3\r\nSET\r\n$3\r\nkey\r\n$5\r\nvalue\r\n")
+    match parse_command(raw.view_of(), Limits.default()) {
+        .Command { args, consumed } => {
+            assert consumed == raw.len()
+            assert args.len() == 3u64
+            assert bytes_eq(args[0].view_of(), bs("SET").view_of())
+            assert bytes_eq(args[1].view_of(), bs("key").view_of())
+            assert bytes_eq(args[2].view_of(), bs("value").view_of())
+        }
+        _ => assert false
+    }
+}
+
+test "parse binary-safe bulk string with embedded CRLF and NUL" {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("*2\r\n$3\r\nGET\r\n$6\r\na\r\n")
+    buf.push_byte(0u8)
+    buf.push_str("b!\r\n")
+    match parse_command(buf.view_of(), Limits.default()) {
+        .Command { args, consumed } => {
+            assert consumed == buf.len()
+            assert args.len() == 2u64
+            assert args[1].len() == 6u64
+            assert args[1].view_of()[3] == 0u8
+        }
+        _ => assert false
+    }
+}
+
+test "parse inline command with quotes and hex escapes" {
+    let raw = bs("SET \"my key\" \"hello\\n\\x41\"\r\n")
+    match parse_command(raw.view_of(), Limits.default()) {
+        .Command { args, consumed } => {
+            assert consumed == raw.len()
+            assert args.len() == 3u64
+            assert bytes_eq(args[1].view_of(), bs("my key").view_of())
+            assert bytes_eq(args[2].view_of(), bs("hello\nA").view_of())
+        }
+        _ => assert false
+    }
+}
+
+test "streaming partial reads return Incomplete until complete" {
+    let full = bs("*2\r\n$4\r\nECHO\r\n$5\r\nhello\r\n")
+    let view = full.view_of()
+    for cut in 0u64..full.len() {
+        match parse_command(view[0u64..cut], Limits.default()) {
+            .Incomplete => {}
+            _ => assert false
+        }
+    }
+    match parse_command(view, Limits.default()) {
+        .Command { args, consumed } => {
+            assert consumed == full.len()
+            assert args.len() == 2u64
+        }
+        _ => assert false
+    }
+}
+
+test "cross-protocol HTTP POST and Host attack rejected fatally" {
+    let post_req = bs("POST / HTTP/1.1\r\n")
+    match parse_command(post_req.view_of(), Limits.default()) {
+        .Error { fatal, .. } => assert fatal
+        _ => assert false
+    }
+    let host_req = bs("Host: evil.example\r\n")
+    match parse_command(host_req.view_of(), Limits.default()) {
+        .Error { fatal, .. } => assert fatal
+        _ => assert false
+    }
+}
+
+test "security caps reject oversized bulk string and excessive nesting depth" {
+    let tight = Limits { max_bulk_len: 16u64, max_multibulk_len: 8u64, max_inline_len: 32u64, max_depth: 3u32 }
+    match parse_command(bs("*1\r\n$64\r\n").view_of(), tight) {
+        .Error { fatal, .. } => assert fatal
+        _ => assert false
+    }
+    match parse_command(bs("*100\r\n").view_of(), tight) {
+        .Error { fatal, .. } => assert fatal
+        _ => assert false
+    }
+    let deep = bs("*1\r\n*1\r\n*1\r\n*1\r\n*1\r\n:1\r\n")
+    match parse_value(deep.view_of(), tight) {
+        .Error { fatal, .. } => assert fatal
+        _ => assert false
+    }
+}
+
+test "RESP2 vs RESP3 map, boolean, null encoding roundtrip" {
+    let entries: Vec<RespPair> = []
+    entries.push(RespPair {
+        key: .BulkString { data: bs("proto") }
+        val: .Integer { value: 3i64 }
+    })
+    entries.push(RespPair {
+        key: .BulkString { data: bs("ok") }
+        val: .Boolean { value: true }
+    })
+    let out3 = std.bytes.Bytes.new()
+    encode_value(mut out3, .Map { entries: move entries }, .Resp3)
+    assert bytes_eq(out3.view_of(), bs("%2\r\n$5\r\nproto\r\n:3\r\n$2\r\nok\r\n#t\r\n").view_of())
+
+    match parse_value(out3.view_of(), Limits.default()) {
+        .Value { value, consumed } => {
+            assert consumed == out3.len()
+            match value {
+                .Map { entries: parsed } => assert parsed.len() == 2u64
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+
+    let out2 = std.bytes.Bytes.new()
+    encode_null(mut out2, .Resp2)
+    assert bytes_eq(out2.view_of(), bs("$-1\r\n").view_of())
+    let out3n = std.bytes.Bytes.new()
+    encode_null(mut out3n, .Resp3)
+    assert bytes_eq(out3n.view_of(), bs("_\r\n").view_of())
+}
+
+test "strict i64 boundary parsing" {
+    assert parse_i64_strict(bs("9223372036854775807").view_of()) == .Some(9_223_372_036_854_775_807i64)
+    assert parse_i64_strict(bs("-9223372036854775808").view_of()) == .Some(-9_223_372_036_854_775_807i64 - 1i64)
+    assert parse_i64_strict(bs("9223372036854775808").view_of()) == .None
+    assert parse_i64_strict(bs("-9223372036854775809").view_of()) == .None
+    assert parse_i64_strict(bs(" 42").view_of()) == .None
+    assert parse_i64_strict(bs("").view_of()) == .None
+}

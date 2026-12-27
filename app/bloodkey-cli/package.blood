@@ -1,0 +1,11 @@
+Package {
+    name: "bloodkey_cli"
+    version: "0.1.0"
+    entry: "bloodkey_cli.main"
+    caps: [.Clock, .Env, .Net, .Stdio]
+    test_caps: [.Clock, .Env, .Net, .Stdio]
+    deps: [
+        Dep { name: "resp" }
+        Dep { name: "client", caps: [.Clock, .Net] }
+    ]
+}

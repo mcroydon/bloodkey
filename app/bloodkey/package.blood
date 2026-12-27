@@ -1,0 +1,14 @@
+Package {
+    name: "bloodkey"
+    version: "0.1.0"
+    entry: "bloodkey.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Scheduler, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "resp" }
+        Dep { name: "config", caps: [.Fs] }
+        Dep { name: "store", caps: [.Clock] }
+        Dep { name: "dispatch", caps: [.Clock] }
+        Dep { name: "server", caps: [.Clock, .Fs, .Net, .Process] }
+    ]
+}
