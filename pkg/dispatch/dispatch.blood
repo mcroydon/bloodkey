@@ -206,6 +206,8 @@ pub fn execute(
         resp.encode_int(mut out, cnt)
     } else if cmd == "OBJECT" {
         handle_object(mut st, sess, args, now_ms, mut out)
+    } else if cmd == "MEMORY" {
+        handle_memory(mut st, sess, args, now_ms, mut out)
     // Hash commands
     } else if cmd == "HSET" {
         handle_hset(mut st, sess, args, false, now_ms, mut out)
@@ -364,6 +366,169 @@ pub fn execute(
         handle_set_algebra(mut st, sess, args, 2u8, true, now_ms, mut out)
     } else if cmd == "SSCAN" {
         handle_sscan(mut st, sess, args, now_ms, mut out)
+    // Sorted Set commands
+    } else if cmd == "ZADD" {
+        handle_zadd(mut st, sess, args, now_ms, mut out)
+    } else if cmd == "ZREM" {
+        if args.len() < 3u64 { err_arity(mut out, "zrem"); return }
+        match st.zrem(sess.db, store.Key.from_slice(args[1].view_of()), args[2u64..args.len()], now_ms) {
+            .WrongType => err_wrongtype(mut out)
+            .Ok { value } => resp.encode_int(mut out, value)
+        }
+    } else if cmd == "ZSCORE" {
+        if args.len() != 3u64 { err_arity(mut out, "zscore"); return }
+        match st.zscore(sess.db, store.Key.from_slice(args[1].view_of()), args[2].view_of(), now_ms) {
+            .WrongType => err_wrongtype(mut out)
+            .Miss => resp.encode_null(mut out, sess.proto)
+            .Hit { value } => resp.encode_value(mut out, .Double { value }, sess.proto)
+        }
+    } else if cmd == "ZMSCORE" {
+        if args.len() < 3u64 { err_arity(mut out, "zmscore"); return }
+        let key = store.Key.from_slice(args[1].view_of())
+        let scores: Vec<Option<f64>> = []
+        for i in 2u64..args.len() {
+            match st.zscore(sess.db, key, args[i].view_of(), now_ms) {
+                .WrongType => { err_wrongtype(mut out); return }
+                .Miss => scores.push(.None)
+                .Hit { value } => scores.push(.Some(value))
+            }
+        }
+        resp.encode_array_header(mut out, scores.len())
+        for sc in scores {
+            match sc {
+                .Some(v) => resp.encode_value(mut out, .Double { value: v }, sess.proto)
+                .None => resp.encode_null(mut out, sess.proto)
+            }
+        }
+    } else if cmd == "ZCARD" {
+        if args.len() != 2u64 { err_arity(mut out, "zcard"); return }
+        match st.zcard(sess.db, store.Key.from_slice(args[1].view_of()), now_ms) {
+            .WrongType => err_wrongtype(mut out)
+            .Ok { value } => resp.encode_int(mut out, value)
+        }
+    } else if cmd == "ZCOUNT" {
+        if args.len() != 4u64 { err_arity(mut out, "zcount"); return }
+        let .Some(min_b) = parse_score_bound(args[2].view_of()) else { resp.encode_error(mut out, "ERR min or max is not a float"); return }
+        let .Some(max_b) = parse_score_bound(args[3].view_of()) else { resp.encode_error(mut out, "ERR min or max is not a float"); return }
+        match st.zrange_by_score(sess.db, store.Key.from_slice(args[1].view_of()), min_b, max_b, false, 0u64, .None, now_ms) {
+            .WrongType => err_wrongtype(mut out)
+            .Ok { items } => resp.encode_int(mut out, items.len().to_i64())
+        }
+    } else if cmd == "ZINCRBY" {
+        if args.len() != 4u64 { err_arity(mut out, "zincrby"); return }
+        let .Some(sc) = resp.parse_f64_valkey(args[2].view_of()) else { err_not_float(mut out); return }
+        let one: [(f64, std.bytes.Bytes); 1] = [(sc, args[3].clone())]
+        match st.zadd(sess.db, store.Key.from_slice(args[1].view_of()), one, store.ZAddOptions { incr: true }, now_ms) {
+            .WrongType => err_wrongtype(mut out)
+            .NanResult => resp.encode_error(mut out, "ERR resulting score is not a number (NaN)")
+            .IncrScore { value } => resp.encode_value(mut out, .Double { value }, sess.proto)
+            _ => resp.encode_null(mut out, sess.proto)
+        }
+    } else if cmd == "ZRANK" || cmd == "ZREVRANK" {
+        let rev = cmd == "ZREVRANK"
+        if args.len() < 3u64 || args.len() > 4u64 { err_arity(mut out, if rev { "zrevrank" } else { "zrank" }); return }
+        let with_score = args.len() == 4u64 && resp.bytes_eq_ascii_ci(args[3].view_of(), "WITHSCORE")
+        if args.len() == 4u64 && !with_score { err_syntax(mut out); return }
+        match st.zrank(sess.db, store.Key.from_slice(args[1].view_of()), args[2].view_of(), rev, now_ms) {
+            .WrongType => err_wrongtype(mut out)
+            .Miss => {
+                if with_score {
+                    resp.encode_null_array(mut out, sess.proto)
+                } else {
+                    resp.encode_null(mut out, sess.proto)
+                }
+            }
+            .Hit { rank, score } => {
+                if with_score {
+                    resp.encode_array_header(mut out, 2u64)
+                    resp.encode_int(mut out, rank)
+                    resp.encode_value(mut out, .Double { value: score }, sess.proto)
+                } else {
+                    resp.encode_int(mut out, rank)
+                }
+            }
+        }
+    } else if cmd == "ZRANGE" {
+        handle_zrange(mut st, sess, args, false, now_ms, mut out)
+    } else if cmd == "ZRANGESTORE" {
+        handle_zrange(mut st, sess, args, true, now_ms, mut out)
+    } else if cmd == "ZREVRANGE" {
+        if args.len() < 4u64 || args.len() > 5u64 { err_arity(mut out, "zrevrange"); return }
+        let .Some(s0) = resp.parse_i64_strict(args[2].view_of()) else { err_not_int(mut out); return }
+        let .Some(e0) = resp.parse_i64_strict(args[3].view_of()) else { err_not_int(mut out); return }
+        let with_scores = args.len() == 5u64 && resp.bytes_eq_ascii_ci(args[4].view_of(), "WITHSCORES")
+        if args.len() == 5u64 && !with_scores { err_syntax(mut out); return }
+        match st.zrange_by_rank(sess.db, store.Key.from_slice(args[1].view_of()), s0, e0, true, now_ms) {
+            .WrongType => err_wrongtype(mut out)
+            .Ok { items } => encode_zrange_items(mut out, items.view_of(), with_scores, sess.proto)
+        }
+    } else if cmd == "ZRANGEBYSCORE" {
+        handle_zrange_legacy_score(mut st, sess, args, false, now_ms, mut out)
+    } else if cmd == "ZREVRANGEBYSCORE" {
+        handle_zrange_legacy_score(mut st, sess, args, true, now_ms, mut out)
+    } else if cmd == "ZRANGEBYLEX" {
+        handle_zrange_legacy_lex(mut st, sess, args, false, now_ms, mut out)
+    } else if cmd == "ZREVRANGEBYLEX" {
+        handle_zrange_legacy_lex(mut st, sess, args, true, now_ms, mut out)
+    } else if cmd == "ZLEXCOUNT" {
+        if args.len() != 4u64 { err_arity(mut out, "zlexcount"); return }
+        let .Some(min_b) = parse_lex_bound(args[2].view_of()) else { resp.encode_error(mut out, "ERR min or max not valid string range item"); return }
+        let .Some(max_b) = parse_lex_bound(args[3].view_of()) else { resp.encode_error(mut out, "ERR min or max not valid string range item"); return }
+        match st.zrange_by_lex(sess.db, store.Key.from_slice(args[1].view_of()), min_b, max_b, false, 0u64, .None, now_ms) {
+            .WrongType => err_wrongtype(mut out)
+            .Ok { items } => resp.encode_int(mut out, items.len().to_i64())
+        }
+    } else if cmd == "ZPOPMIN" {
+        handle_zpop(mut st, sess, args, false, now_ms, mut out)
+    } else if cmd == "ZPOPMAX" {
+        handle_zpop(mut st, sess, args, true, now_ms, mut out)
+    } else if cmd == "ZMPOP" {
+        handle_zmpop(mut st, sess, args, now_ms, mut out)
+    } else if cmd == "ZREMRANGEBYRANK" {
+        handle_zremrange(mut st, sess, args, 0u8, now_ms, mut out)
+    } else if cmd == "ZREMRANGEBYSCORE" {
+        handle_zremrange(mut st, sess, args, 1u8, now_ms, mut out)
+    } else if cmd == "ZREMRANGEBYLEX" {
+        handle_zremrange(mut st, sess, args, 2u8, now_ms, mut out)
+    } else if cmd == "ZUNION" {
+        handle_zset_algebra(mut st, sess, args, 1u8, false, false, now_ms, mut out)
+    } else if cmd == "ZUNIONSTORE" {
+        handle_zset_algebra(mut st, sess, args, 1u8, true, false, now_ms, mut out)
+    } else if cmd == "ZINTER" {
+        handle_zset_algebra(mut st, sess, args, 0u8, false, false, now_ms, mut out)
+    } else if cmd == "ZINTERCARD" {
+        handle_zset_algebra(mut st, sess, args, 0u8, false, true, now_ms, mut out)
+    } else if cmd == "ZINTERSTORE" {
+        handle_zset_algebra(mut st, sess, args, 0u8, true, false, now_ms, mut out)
+    } else if cmd == "ZDIFF" {
+        handle_zset_algebra(mut st, sess, args, 2u8, false, false, now_ms, mut out)
+    } else if cmd == "ZDIFFSTORE" {
+        handle_zset_algebra(mut st, sess, args, 2u8, true, false, now_ms, mut out)
+    } else if cmd == "ZSCAN" {
+        handle_zscan(mut st, sess, args, now_ms, mut out)
+    } else if cmd == "ZRANDMEMBER" {
+        handle_zrandmember(mut st, sess, args, now_ms, mut out)
+    // Bitmaps, SORT, and LCS
+    } else if cmd == "SETBIT" {
+        handle_setbit(mut st, sess, options, args, now_ms, mut out)
+    } else if cmd == "GETBIT" {
+        handle_getbit(mut st, sess, args, now_ms, mut out)
+    } else if cmd == "BITCOUNT" {
+        handle_bitcount(mut st, sess, args, now_ms, mut out)
+    } else if cmd == "BITPOS" {
+        handle_bitpos(mut st, sess, args, now_ms, mut out)
+    } else if cmd == "BITOP" {
+        handle_bitop(mut st, sess, args, now_ms, mut out)
+    } else if cmd == "BITFIELD" {
+        handle_bitfield(mut st, sess, options, args, false, now_ms, mut out)
+    } else if cmd == "BITFIELD_RO" {
+        handle_bitfield(mut st, sess, options, args, true, now_ms, mut out)
+    } else if cmd == "SORT" {
+        handle_sort(mut st, sess, args, false, now_ms, mut out)
+    } else if cmd == "SORT_RO" {
+        handle_sort(mut st, sess, args, true, now_ms, mut out)
+    } else if cmd == "LCS" {
+        handle_lcs(mut st, sess, args, now_ms, mut out)
     } else if cmd == "FUNCTION" && args.len() >= 2u64 && resp.bytes_eq_ascii_ci(args[1].view_of(), "FLUSH") {
         resp.encode_ok(mut out)
     } else {

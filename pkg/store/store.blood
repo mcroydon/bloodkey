@@ -48,6 +48,7 @@ pub enum Value {
     Hash { obj: HashObj }
     List { obj: ListObj }
     Set { obj: SetObj }
+    ZSet { obj: ZSetObj }
 }
 
 pub fn Value.type_name(v: Value) -> str {
@@ -56,6 +57,7 @@ pub fn Value.type_name(v: Value) -> str {
         .Hash { .. } => "hash"
         .List { .. } => "list"
         .Set { .. } => "set"
+        .ZSet { .. } => "zset"
     }
 }
 
@@ -601,6 +603,31 @@ pub fn Store.incr_by(
     .Ok { value: next_v }
 }
 
+priv fn format_f64_clean(v: f64) -> str {
+    if v == 0.0 { return "0" }
+    let s = "${v}"
+    let b = std.bytes.of_str(s)
+    let has_dot = false
+    let has_exp = false
+    for c in b {
+        if c == 46u8 { has_dot = true }
+        if c == 101u8 || c == 69u8 { has_exp = true }
+    }
+    if has_dot && !has_exp {
+        let end = b.len()
+        while end > 0u64 && b[end - 1u64] == 48u8 {
+            end = end - 1u64
+        }
+        if end > 0u64 && b[end - 1u64] == 46u8 {
+            end = end - 1u64
+        }
+        if end < b.len() {
+            return std.text.from_utf8_lossy(b.view_of()[0u64..end])
+        }
+    }
+    s
+}
+
 pub fn Store.incr_by_float(
     mut s: Store,
     db_idx: u64,
@@ -646,7 +673,7 @@ pub fn Store.incr_by_float(
         return .NanOrInf
     }
     let norm = if next_v == 0.0 { 0.0 } else { next_v }
-    let formatted = "${norm}"
+    let formatted = format_f64_clean(norm)
     let enc = std.bytes.Bytes.with_capacity(formatted.len())
     enc.push_str(formatted)
     if existing is .Some(idx) {
@@ -706,7 +733,49 @@ pub fn Store.object_encoding(mut s: Store, db_idx: u64, key: Key, now_ms: i64) -
         .Set { obj } => {
             if obj.members.len() <= 128u64 { .Some("listpack") } else { .Some("hashtable") }
         }
+        .ZSet { obj } => {
+            if obj.length <= 128u64 { .Some("listpack") } else { .Some("skiplist") }
+        }
     }
+}
+
+pub fn Store.memory_usage(mut s: Store, db_idx: u64, key: Key, now_ms: i64) -> Option<u64> {
+    let .Some(idx) = lookup_live(mut s, db_idx, key, now_ms) else {
+        return .None
+    }
+    let total: u64 = 64u64 + s.dbs[db_idx].slots[idx].key.raw.len()
+    match s.dbs[db_idx].slots[idx].val {
+        .String { data } => {
+            total = total + data.len() + 16u64
+        }
+        .Hash { obj } => {
+            total = total + 64u64
+            for e in obj.fields.entries() {
+                total = total + e.0.raw.len() + e.1.len() + 32u64
+            }
+        }
+        .List { obj } => {
+            total = total + 64u64
+            for i in 0u64..obj.items.len() {
+                if obj.items.get(i) is .Some(v) {
+                    total = total + v.len() + 24u64
+                }
+            }
+        }
+        .Set { obj } => {
+            total = total + 64u64
+            for e in obj.members.entries() {
+                total = total + e.0.raw.len() + 24u64
+            }
+        }
+        .ZSet { obj } => {
+            total = total + 128u64
+            for e in obj.dict.entries() {
+                total = total + e.0.raw.len() + 64u64
+            }
+        }
+    }
+    .Some(total)
 }
 
 pub fn Store.set_expire_at_ms(

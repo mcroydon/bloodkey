@@ -29,6 +29,17 @@ priv fn handle_lpop_rpop(mut st: store.Store, sess: Session, args: [std.bytes.By
         if c < 0i64 { resp.encode_error(mut out, "ERR value is out of range, must be positive"); return }
         count = c.to_u64()
     }
+    if has_count && count == 0u64 {
+        let t = st.type_of(sess.db, store.Key.from_slice(args[1].view_of()), now_ms)
+        if t == "none" {
+            resp.encode_null_array(mut out, sess.proto)
+        } else if t != "list" {
+            err_wrongtype(mut out)
+        } else {
+            resp.encode_array_header(mut out, 0u64)
+        }
+        return
+    }
     match st.lpop_or_rpop(sess.db, store.Key.from_slice(args[1].view_of()), left, count, now_ms) {
         .WrongType => err_wrongtype(mut out)
         .Ok { items } => {

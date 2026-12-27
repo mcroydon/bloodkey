@@ -161,6 +161,11 @@ priv fn handle_hrandfield(mut st: store.Store, sess: Session, args: [std.bytes.B
     let with_values = false
     if has_count {
         let .Some(c) = resp.parse_i64_strict(args[2].view_of()) else { err_not_int(mut out); return }
+        let min_i: i64 = -9_223_372_036_854_775_807i64 - 1i64
+        if c == min_i || c < -1_048_576i64 {
+            resp.encode_error(mut out, "ERR value is out of range")
+            return
+        }
         count = c
     }
     if args.len() == 4u64 {

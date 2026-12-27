@@ -375,7 +375,7 @@ pub fn Store.hincrbyfloat(
             return .NanOrInf
         }
         let norm = if nv == 0.0 { 0.0 } else { nv }
-        let text = "${norm}"
+        let text = format_f64_clean(norm)
         let enc = std.bytes.Bytes.with_capacity(text.len())
         enc.push_str(text)
         let _ = h.fields.insert(move fk, move enc)
@@ -385,7 +385,7 @@ pub fn Store.hincrbyfloat(
         .Ok { value: norm }
     } else {
         let norm = if delta == 0.0 { 0.0 } else { delta }
-        let text = "${norm}"
+        let text = format_f64_clean(norm)
         let enc = std.bytes.Bytes.with_capacity(text.len())
         enc.push_str(text)
         let h = HashObj.new()
@@ -459,7 +459,8 @@ pub fn Store.hrandfield(
                     }
                 }
             } else {
-                let want = (-count).to_u64()
+                let raw_want = 0u64.wrapping_sub(count.to_u64())
+                let want = if raw_want > 1_048_576u64 { 1_048_576u64 } else { raw_want }
                 for _ in 0u64..want {
                     let pi = next_rand(mut s) % pairs.len()
                     out.push(pairs[pi].0.clone())

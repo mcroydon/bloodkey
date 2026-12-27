@@ -1,7 +1,7 @@
 /// Command metadata, client session state, and runtime options for bloodkey dispatch.
 namespace dispatch
 
-pub const SERVER_VERSION: str = "0.1.0"
+pub const SERVER_VERSION: str = "0.2.0"
 pub const VALKEY_COMPAT_VERSION: str = "8.1.0"
 
 /// Per-connection session state tracked by the server reactor.
@@ -38,6 +38,7 @@ pub struct RuntimeOptions {
     pub slowlog_log_slower_than_us: i64 = 10_000i64
     pub slowlog_max_len: u64 = 128u64
     pub log_level: str = "info"
+    pub compat_params: std.Map<str, str> = std.Map.new()
 }
 
 pub fn RuntimeOptions.default() -> RuntimeOptions {
@@ -87,6 +88,7 @@ pub fn all_commands() -> Vec<CommandMeta> {
     cmds.push(CommandMeta { name: "time", arity: 1, first_key: 0, last_key: 0, step: 0, is_write: false, is_fast: true, is_admin: false })
     cmds.push(CommandMeta { name: "info", arity: -1, first_key: 0, last_key: 0, step: 0, is_write: false, is_fast: false, is_admin: false })
     cmds.push(CommandMeta { name: "config", arity: -2, first_key: 0, last_key: 0, step: 0, is_write: false, is_fast: false, is_admin: true })
+    cmds.push(CommandMeta { name: "memory", arity: -2, first_key: 0, last_key: 0, step: 0, is_write: false, is_fast: false, is_admin: false })
     // Strings
     cmds.push(CommandMeta { name: "set", arity: -3, first_key: 1, last_key: 1, step: 1, is_write: true, is_fast: false, is_admin: false })
     cmds.push(CommandMeta { name: "get", arity: 2, first_key: 1, last_key: 1, step: 1, is_write: false, is_fast: true, is_admin: false })
@@ -193,6 +195,50 @@ pub fn all_commands() -> Vec<CommandMeta> {
     cmds.push(CommandMeta { name: "sdiff", arity: -2, first_key: 1, last_key: -1, step: 1, is_write: false, is_fast: false, is_admin: false })
     cmds.push(CommandMeta { name: "sdiffstore", arity: -3, first_key: 1, last_key: -1, step: 1, is_write: true, is_fast: false, is_admin: false })
     cmds.push(CommandMeta { name: "sscan", arity: -3, first_key: 1, last_key: 1, step: 1, is_write: false, is_fast: false, is_admin: false })
+    // Sorted Sets
+    cmds.push(CommandMeta { name: "zadd", arity: -4, first_key: 1, last_key: 1, step: 1, is_write: true, is_fast: true, is_admin: false })
+    cmds.push(CommandMeta { name: "zrem", arity: -3, first_key: 1, last_key: 1, step: 1, is_write: true, is_fast: true, is_admin: false })
+    cmds.push(CommandMeta { name: "zscore", arity: 3, first_key: 1, last_key: 1, step: 1, is_write: false, is_fast: true, is_admin: false })
+    cmds.push(CommandMeta { name: "zmscore", arity: -3, first_key: 1, last_key: 1, step: 1, is_write: false, is_fast: true, is_admin: false })
+    cmds.push(CommandMeta { name: "zcard", arity: 2, first_key: 1, last_key: 1, step: 1, is_write: false, is_fast: true, is_admin: false })
+    cmds.push(CommandMeta { name: "zcount", arity: 4, first_key: 1, last_key: 1, step: 1, is_write: false, is_fast: false, is_admin: false })
+    cmds.push(CommandMeta { name: "zincrby", arity: 4, first_key: 1, last_key: 1, step: 1, is_write: true, is_fast: true, is_admin: false })
+    cmds.push(CommandMeta { name: "zrank", arity: -3, first_key: 1, last_key: 1, step: 1, is_write: false, is_fast: true, is_admin: false })
+    cmds.push(CommandMeta { name: "zrevrank", arity: -3, first_key: 1, last_key: 1, step: 1, is_write: false, is_fast: true, is_admin: false })
+    cmds.push(CommandMeta { name: "zrange", arity: -4, first_key: 1, last_key: 1, step: 1, is_write: false, is_fast: false, is_admin: false })
+    cmds.push(CommandMeta { name: "zrangestore", arity: -5, first_key: 1, last_key: 2, step: 1, is_write: true, is_fast: false, is_admin: false })
+    cmds.push(CommandMeta { name: "zrevrange", arity: -4, first_key: 1, last_key: 1, step: 1, is_write: false, is_fast: false, is_admin: false })
+    cmds.push(CommandMeta { name: "zrangebyscore", arity: -4, first_key: 1, last_key: 1, step: 1, is_write: false, is_fast: false, is_admin: false })
+    cmds.push(CommandMeta { name: "zrevrangebyscore", arity: -4, first_key: 1, last_key: 1, step: 1, is_write: false, is_fast: false, is_admin: false })
+    cmds.push(CommandMeta { name: "zrangebylex", arity: -4, first_key: 1, last_key: 1, step: 1, is_write: false, is_fast: false, is_admin: false })
+    cmds.push(CommandMeta { name: "zrevrangebylex", arity: -4, first_key: 1, last_key: 1, step: 1, is_write: false, is_fast: false, is_admin: false })
+    cmds.push(CommandMeta { name: "zlexcount", arity: 4, first_key: 1, last_key: 1, step: 1, is_write: false, is_fast: false, is_admin: false })
+    cmds.push(CommandMeta { name: "zpopmin", arity: -2, first_key: 1, last_key: 1, step: 1, is_write: true, is_fast: true, is_admin: false })
+    cmds.push(CommandMeta { name: "zpopmax", arity: -2, first_key: 1, last_key: 1, step: 1, is_write: true, is_fast: true, is_admin: false })
+    cmds.push(CommandMeta { name: "zmpop", arity: -4, first_key: 2, last_key: 2, step: 1, is_write: true, is_fast: false, is_admin: false })
+    cmds.push(CommandMeta { name: "zremrangebyrank", arity: 4, first_key: 1, last_key: 1, step: 1, is_write: true, is_fast: false, is_admin: false })
+    cmds.push(CommandMeta { name: "zremrangebyscore", arity: 4, first_key: 1, last_key: 1, step: 1, is_write: true, is_fast: false, is_admin: false })
+    cmds.push(CommandMeta { name: "zremrangebylex", arity: 4, first_key: 1, last_key: 1, step: 1, is_write: true, is_fast: false, is_admin: false })
+    cmds.push(CommandMeta { name: "zunion", arity: -3, first_key: 2, last_key: -1, step: 1, is_write: false, is_fast: false, is_admin: false })
+    cmds.push(CommandMeta { name: "zunionstore", arity: -4, first_key: 1, last_key: -1, step: 1, is_write: true, is_fast: false, is_admin: false })
+    cmds.push(CommandMeta { name: "zinter", arity: -3, first_key: 2, last_key: -1, step: 1, is_write: false, is_fast: false, is_admin: false })
+    cmds.push(CommandMeta { name: "zintercard", arity: -3, first_key: 2, last_key: -1, step: 1, is_write: false, is_fast: false, is_admin: false })
+    cmds.push(CommandMeta { name: "zinterstore", arity: -4, first_key: 1, last_key: -1, step: 1, is_write: true, is_fast: false, is_admin: false })
+    cmds.push(CommandMeta { name: "zdiff", arity: -3, first_key: 2, last_key: -1, step: 1, is_write: false, is_fast: false, is_admin: false })
+    cmds.push(CommandMeta { name: "zdiffstore", arity: -4, first_key: 1, last_key: -1, step: 1, is_write: true, is_fast: false, is_admin: false })
+    cmds.push(CommandMeta { name: "zscan", arity: -3, first_key: 1, last_key: 1, step: 1, is_write: false, is_fast: false, is_admin: false })
+    cmds.push(CommandMeta { name: "zrandmember", arity: -2, first_key: 1, last_key: 1, step: 1, is_write: false, is_fast: false, is_admin: false })
+    // Bitmaps, SORT, and LCS
+    cmds.push(CommandMeta { name: "setbit", arity: 4, first_key: 1, last_key: 1, step: 1, is_write: true, is_fast: false, is_admin: false })
+    cmds.push(CommandMeta { name: "getbit", arity: 3, first_key: 1, last_key: 1, step: 1, is_write: false, is_fast: true, is_admin: false })
+    cmds.push(CommandMeta { name: "bitcount", arity: -2, first_key: 1, last_key: 1, step: 1, is_write: false, is_fast: false, is_admin: false })
+    cmds.push(CommandMeta { name: "bitpos", arity: -3, first_key: 1, last_key: 1, step: 1, is_write: false, is_fast: false, is_admin: false })
+    cmds.push(CommandMeta { name: "bitop", arity: -4, first_key: 2, last_key: -1, step: 1, is_write: true, is_fast: false, is_admin: false })
+    cmds.push(CommandMeta { name: "bitfield", arity: -2, first_key: 1, last_key: 1, step: 1, is_write: true, is_fast: false, is_admin: false })
+    cmds.push(CommandMeta { name: "bitfield_ro", arity: -2, first_key: 1, last_key: 1, step: 1, is_write: false, is_fast: false, is_admin: false })
+    cmds.push(CommandMeta { name: "sort", arity: -2, first_key: 1, last_key: 1, step: 1, is_write: true, is_fast: false, is_admin: false })
+    cmds.push(CommandMeta { name: "sort_ro", arity: -2, first_key: 1, last_key: 1, step: 1, is_write: false, is_fast: false, is_admin: false })
+    cmds.push(CommandMeta { name: "lcs", arity: -3, first_key: 1, last_key: 2, step: 1, is_write: false, is_fast: false, is_admin: false })
     cmds
 }
 

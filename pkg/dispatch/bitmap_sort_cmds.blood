@@ -1,0 +1,436 @@
+/// Bitmap, BITFIELD/BITFIELD_RO, SORT/SORT_RO, and LCS command handlers.
+namespace dispatch
+
+priv fn parse_bf_encoding(raw: [u8]) -> Option<(bool, u32)> {
+    if raw.len() < 2u64 { return .None }
+    let signed = if raw[0] == 105u8 || raw[0] == 73u8 {
+        true
+    } else if raw[0] == 117u8 || raw[0] == 85u8 {
+        false
+    } else {
+        return .None
+    }
+    let .Some(n) = resp.parse_i64_strict(raw[1u64..raw.len()]) else { return .None }
+    if signed {
+        if n < 1i64 || n > 64i64 { return .None }
+    } else {
+        if n < 1i64 || n > 63i64 { return .None }
+    }
+    .Some((signed, n.to_u32()))
+}
+
+priv fn parse_bf_offset(raw: [u8], bits: u32) -> Option<u64> {
+    if raw.len() == 0u64 { return .None }
+    if raw[0] == 35u8 {
+        let .Some(idx) = resp.parse_i64_strict(raw[1u64..raw.len()]) else { return .None }
+        if idx < 0i64 { return .None }
+        .Some(idx.to_u64() * bits.to_u64())
+    } else {
+        let .Some(off) = resp.parse_i64_strict(raw) else { return .None }
+        if off < 0i64 { return .None }
+        .Some(off.to_u64())
+    }
+}
+
+priv fn handle_setbit(mut st: store.Store, sess: Session, options: RuntimeOptions, args: [std.bytes.Bytes], now_ms: i64, mut out: std.bytes.Bytes) {
+    if args.len() != 4u64 { err_arity(mut out, "setbit"); return }
+    let .Some(off) = resp.parse_i64_strict(args[2].view_of()) else {
+        resp.encode_error(mut out, "ERR bit offset is not an integer or out of range")
+        return
+    }
+    if off < 0i64 {
+        resp.encode_error(mut out, "ERR bit offset is not an integer or out of range")
+        return
+    }
+    let .Some(bit) = resp.parse_i64_strict(args[3].view_of()) else {
+        resp.encode_error(mut out, "ERR bit is not an integer or out of range")
+        return
+    }
+    if bit != 0i64 && bit != 1i64 {
+        resp.encode_error(mut out, "ERR bit is not an integer or out of range")
+        return
+    }
+    match st.setbit(sess.db, store.Key.from_slice(args[1].view_of()), off.to_u64(), bit.to_u8(), options.proto_max_bulk_len, now_ms) {
+        .Ok { value } => resp.encode_int(mut out, value)
+        .WrongType => err_wrongtype(mut out)
+        .OutOfRange => resp.encode_error(mut out, "ERR bit offset is not an integer or out of range")
+    }
+}
+
+priv fn handle_getbit(mut st: store.Store, sess: Session, args: [std.bytes.Bytes], now_ms: i64, mut out: std.bytes.Bytes) {
+    if args.len() != 3u64 { err_arity(mut out, "getbit"); return }
+    let .Some(off) = resp.parse_i64_strict(args[2].view_of()) else {
+        resp.encode_error(mut out, "ERR bit offset is not an integer or out of range")
+        return
+    }
+    if off < 0i64 {
+        resp.encode_error(mut out, "ERR bit offset is not an integer or out of range")
+        return
+    }
+    match st.getbit(sess.db, store.Key.from_slice(args[1].view_of()), off.to_u64(), now_ms) {
+        .Ok { value } => resp.encode_int(mut out, value)
+        .WrongType => err_wrongtype(mut out)
+        .OutOfRange => resp.encode_error(mut out, "ERR bit offset is not an integer or out of range")
+    }
+}
+
+priv fn handle_bitcount(mut st: store.Store, sess: Session, args: [std.bytes.Bytes], now_ms: i64, mut out: std.bytes.Bytes) {
+    if args.len() < 2u64 || args.len() > 5u64 {
+        err_syntax(mut out)
+        return
+    }
+    let start_opt: Option<i64> = .None
+    let end_opt: Option<i64> = .None
+    let bit_mode = false
+    if args.len() >= 3u64 {
+        let .Some(s0) = resp.parse_i64_strict(args[2].view_of()) else { err_not_int(mut out); return }
+        start_opt = .Some(s0)
+    }
+    if args.len() >= 4u64 {
+        let .Some(e0) = resp.parse_i64_strict(args[3].view_of()) else { err_not_int(mut out); return }
+        end_opt = .Some(e0)
+    }
+    if args.len() == 5u64 {
+        let u = args[4].view_of()
+        if resp.bytes_eq_ascii_ci(u, "BIT") { bit_mode = true }
+        else if resp.bytes_eq_ascii_ci(u, "BYTE") { bit_mode = false }
+        else { err_syntax(mut out); return }
+    }
+    match st.bitcount(sess.db, store.Key.from_slice(args[1].view_of()), start_opt, end_opt, bit_mode, now_ms) {
+        .Ok { value } => resp.encode_int(mut out, value)
+        .WrongType => err_wrongtype(mut out)
+        .OutOfRange => err_syntax(mut out)
+    }
+}
+
+priv fn handle_bitpos(mut st: store.Store, sess: Session, args: [std.bytes.Bytes], now_ms: i64, mut out: std.bytes.Bytes) {
+    if args.len() < 3u64 || args.len() > 6u64 { err_arity(mut out, "bitpos"); return }
+    let .Some(b) = resp.parse_i64_strict(args[2].view_of()) else { err_not_int(mut out); return }
+    if b != 0i64 && b != 1i64 {
+        resp.encode_error(mut out, "ERR The bit argument must be 1 or 0.")
+        return
+    }
+    let start_opt: Option<i64> = .None
+    let end_opt: Option<i64> = .None
+    let bit_mode = false
+    if args.len() >= 4u64 {
+        let .Some(s0) = resp.parse_i64_strict(args[3].view_of()) else { err_not_int(mut out); return }
+        start_opt = .Some(s0)
+    }
+    if args.len() >= 5u64 {
+        let .Some(e0) = resp.parse_i64_strict(args[4].view_of()) else { err_not_int(mut out); return }
+        end_opt = .Some(e0)
+    }
+    if args.len() == 6u64 {
+        let u = args[5].view_of()
+        if resp.bytes_eq_ascii_ci(u, "BIT") { bit_mode = true }
+        else if resp.bytes_eq_ascii_ci(u, "BYTE") { bit_mode = false }
+        else { err_syntax(mut out); return }
+    }
+    match st.bitpos(sess.db, store.Key.from_slice(args[1].view_of()), b.to_u8(), start_opt, end_opt, bit_mode, now_ms) {
+        .Ok { value } => resp.encode_int(mut out, value)
+        .WrongType => err_wrongtype(mut out)
+        .OutOfRange => err_syntax(mut out)
+    }
+}
+
+priv fn handle_bitop(mut st: store.Store, sess: Session, args: [std.bytes.Bytes], now_ms: i64, mut out: std.bytes.Bytes) {
+    if args.len() < 4u64 { err_arity(mut out, "bitop"); return }
+    let op_raw = args[1].view_of()
+    let op = if resp.bytes_eq_ascii_ci(op_raw, "AND") { store.BitOpKind.And }
+        else if resp.bytes_eq_ascii_ci(op_raw, "OR") { store.BitOpKind.Or }
+        else if resp.bytes_eq_ascii_ci(op_raw, "XOR") { store.BitOpKind.Xor }
+        else if resp.bytes_eq_ascii_ci(op_raw, "NOT") {
+            if args.len() != 4u64 {
+                resp.encode_error(mut out, "ERR BITOP NOT must be called with a single source key.")
+                return
+            }
+            store.BitOpKind.Not
+        } else {
+            err_syntax(mut out)
+            return
+        }
+    match st.bitop(sess.db, op, store.Key.from_slice(args[2].view_of()), args[3u64..args.len()], now_ms) {
+        .Ok { value } => resp.encode_int(mut out, value)
+        .WrongType => err_wrongtype(mut out)
+        .OutOfRange => err_syntax(mut out)
+    }
+}
+
+priv fn handle_bitfield(mut st: store.Store, sess: Session, options: RuntimeOptions, args: [std.bytes.Bytes], read_only: bool, now_ms: i64, mut out: std.bytes.Bytes) {
+    if args.len() < 2u64 { err_arity(mut out, if read_only { "bitfield_ro" } else { "bitfield" }); return }
+    let actions: Vec<store.BitfieldAction> = []
+    let overflow = store.BitfieldOverflow.Wrap
+    let i: u64 = 2u64
+    while i < args.len() {
+        let sub = args[i].view_of()
+        if resp.bytes_eq_ascii_ci(sub, "GET") {
+            if i + 2u64 >= args.len() { err_syntax(mut out); return }
+            let .Some((signed, bits)) = parse_bf_encoding(args[i + 1u64].view_of()) else {
+                resp.encode_error(mut out, "ERR Invalid bitfield type. Use something like i16 u8.")
+                return
+            }
+            let .Some(off) = parse_bf_offset(args[i + 2u64].view_of(), bits) else {
+                resp.encode_error(mut out, "ERR bit offset is not an integer or out of range")
+                return
+            }
+            actions.push(.Get { signed, bits, offset: off })
+            i = i + 3u64
+        } else if resp.bytes_eq_ascii_ci(sub, "SET") {
+            if read_only {
+                resp.encode_error(mut out, "ERR BITFIELD_RO only supports the GET subcommand")
+                return
+            }
+            if i + 3u64 >= args.len() { err_syntax(mut out); return }
+            let .Some((signed, bits)) = parse_bf_encoding(args[i + 1u64].view_of()) else {
+                resp.encode_error(mut out, "ERR Invalid bitfield type. Use something like i16 u8.")
+                return
+            }
+            let .Some(off) = parse_bf_offset(args[i + 2u64].view_of(), bits) else {
+                resp.encode_error(mut out, "ERR bit offset is not an integer or out of range")
+                return
+            }
+            let .Some(val) = resp.parse_i64_strict(args[i + 3u64].view_of()) else { err_not_int(mut out); return }
+            actions.push(.Set { signed, bits, offset: off, value: val, overflow })
+            i = i + 4u64
+        } else if resp.bytes_eq_ascii_ci(sub, "INCRBY") {
+            if read_only {
+                resp.encode_error(mut out, "ERR BITFIELD_RO only supports the GET subcommand")
+                return
+            }
+            if i + 3u64 >= args.len() { err_syntax(mut out); return }
+            let .Some((signed, bits)) = parse_bf_encoding(args[i + 1u64].view_of()) else {
+                resp.encode_error(mut out, "ERR Invalid bitfield type. Use something like i16 u8.")
+                return
+            }
+            let .Some(off) = parse_bf_offset(args[i + 2u64].view_of(), bits) else {
+                resp.encode_error(mut out, "ERR bit offset is not an integer or out of range")
+                return
+            }
+            let .Some(delta) = resp.parse_i64_strict(args[i + 3u64].view_of()) else { err_not_int(mut out); return }
+            actions.push(.IncrBy { signed, bits, offset: off, delta, overflow })
+            i = i + 4u64
+        } else if resp.bytes_eq_ascii_ci(sub, "OVERFLOW") {
+            if read_only {
+                resp.encode_error(mut out, "ERR BITFIELD_RO only supports the GET subcommand")
+                return
+            }
+            if i + 1u64 >= args.len() { err_syntax(mut out); return }
+            let ov = args[i + 1u64].view_of()
+            if resp.bytes_eq_ascii_ci(ov, "WRAP") { overflow = .Wrap }
+            else if resp.bytes_eq_ascii_ci(ov, "SAT") { overflow = .Sat }
+            else if resp.bytes_eq_ascii_ci(ov, "FAIL") { overflow = .Fail }
+            else { err_syntax(mut out); return }
+            i = i + 2u64
+        } else {
+            err_syntax(mut out)
+            return
+        }
+    }
+    match st.bitfield(sess.db, store.Key.from_slice(args[1].view_of()), actions.view_of(), options.proto_max_bulk_len, now_ms) {
+        .WrongType => err_wrongtype(mut out)
+        .OutOfRange => resp.encode_error(mut out, "ERR bit offset is not an integer or out of range")
+        .Ok { results } => {
+            resp.encode_array_header(mut out, results.len())
+            for r in results {
+                match r {
+                    .Some(v) => resp.encode_int(mut out, v)
+                    .None => resp.encode_null(mut out, sess.proto)
+                }
+            }
+        }
+    }
+}
+
+priv fn handle_sort(mut st: store.Store, sess: Session, args: [std.bytes.Bytes], read_only: bool, now_ms: i64, mut out: std.bytes.Bytes) {
+    if args.len() < 2u64 { err_arity(mut out, if read_only { "sort_ro" } else { "sort" }); return }
+    let opts = store.SortOptions {}
+    let i: u64 = 2u64
+    while i < args.len() {
+        let tok = args[i].view_of()
+        if resp.bytes_eq_ascii_ci(tok, "ASC") { opts.desc = false; i = i + 1u64 }
+        else if resp.bytes_eq_ascii_ci(tok, "DESC") { opts.desc = true; i = i + 1u64 }
+        else if resp.bytes_eq_ascii_ci(tok, "ALPHA") { opts.alpha = true; i = i + 1u64 }
+        else if resp.bytes_eq_ascii_ci(tok, "BY") {
+            if i + 1u64 >= args.len() { err_syntax(mut out); return }
+            opts.by_pattern = .Some(args[i + 1u64].clone())
+            i = i + 2u64
+        } else if resp.bytes_eq_ascii_ci(tok, "GET") {
+            if i + 1u64 >= args.len() { err_syntax(mut out); return }
+            opts.get_patterns.push(args[i + 1u64].clone())
+            i = i + 2u64
+        } else if resp.bytes_eq_ascii_ci(tok, "LIMIT") {
+            if i + 2u64 >= args.len() { err_syntax(mut out); return }
+            let .Some(o) = resp.parse_i64_strict(args[i + 1u64].view_of()) else { err_not_int(mut out); return }
+            let .Some(c) = resp.parse_i64_strict(args[i + 2u64].view_of()) else { err_not_int(mut out); return }
+            opts.offset = if o < 0i64 { 0u64 } else { o.to_u64() }
+            opts.limit = if c < 0i64 { .None } else { .Some(c.to_u64()) }
+            i = i + 3u64
+        } else if resp.bytes_eq_ascii_ci(tok, "STORE") && !read_only {
+            if i + 1u64 >= args.len() { err_syntax(mut out); return }
+            opts.store_dst = .Some(args[i + 1u64].clone())
+            i = i + 2u64
+        } else {
+            err_syntax(mut out)
+            return
+        }
+    }
+    match st.sort_key(sess.db, store.Key.from_slice(args[1].view_of()), opts, now_ms) {
+        .WrongType => err_wrongtype(mut out)
+        .NotNumeric => resp.encode_error(mut out, "ERR One or more scores can't be converted into double")
+        .Stored { count } => resp.encode_int(mut out, count)
+        .Items { items } => {
+            resp.encode_array_header(mut out, items.len())
+            for it in items {
+                match it {
+                    .Some(b) => resp.encode_bulk_slice(mut out, b.view_of())
+                    .None => resp.encode_null(mut out, sess.proto)
+                }
+            }
+        }
+    }
+}
+
+priv fn handle_lcs(mut st: store.Store, sess: Session, args: [std.bytes.Bytes], now_ms: i64, mut out: std.bytes.Bytes) {
+    // LCS key1 key2 [LEN] [IDX] [MINMATCHLEN min-match-len] [WITHMATCHLEN]
+    if args.len() < 3u64 { err_arity(mut out, "lcs"); return }
+    let len_only = false
+    let get_idx = false
+    let with_match_len = false
+    let min_match_len: u64 = 0u64
+    let ai: u64 = 3u64
+    while ai < args.len() {
+        let tok = args[ai].view_of()
+        if resp.bytes_eq_ascii_ci(tok, "LEN") { len_only = true; ai = ai + 1u64 }
+        else if resp.bytes_eq_ascii_ci(tok, "IDX") { get_idx = true; ai = ai + 1u64 }
+        else if resp.bytes_eq_ascii_ci(tok, "WITHMATCHLEN") { with_match_len = true; ai = ai + 1u64 }
+        else if resp.bytes_eq_ascii_ci(tok, "MINMATCHLEN") {
+            if ai + 1u64 >= args.len() { err_syntax(mut out); return }
+            let .Some(ml) = resp.parse_i64_strict(args[ai + 1u64].view_of()) else { err_not_int(mut out); return }
+            min_match_len = if ml < 0i64 { 0u64 } else { ml.to_u64() }
+            ai = ai + 2u64
+        } else {
+            err_syntax(mut out)
+            return
+        }
+    }
+    if len_only && get_idx {
+        resp.encode_error(mut out, "ERR If you want both the length and indexes, please just use IDX.")
+        return
+    }
+    let a = match st.get_string(sess.db, store.Key.from_slice(args[1].view_of()), now_ms) {
+        .Hit { data } => move data
+        .Miss => std.bytes.Bytes.new()
+        .WrongType => { err_wrongtype(mut out); return }
+    }
+    let b = match st.get_string(sess.db, store.Key.from_slice(args[2].view_of()), now_ms) {
+        .Hit { data } => move data
+        .Miss => std.bytes.Bytes.new()
+        .WrongType => { err_wrongtype(mut out); return }
+    }
+    let av = a.view_of()
+    let bv = b.view_of()
+    let n = av.len()
+    let m = bv.len()
+    let stride = m + 1u64
+    let dp = Vec.filled<u32>((n + 1u64) * stride, 0u32)
+    for i in 1u64..(n + 1u64) {
+        for j in 1u64..(m + 1u64) {
+            if av[i - 1u64] == bv[j - 1u64] {
+                dp[i * stride + j] = dp[(i - 1u64) * stride + (j - 1u64)] + 1u32
+            } else {
+                let up = dp[(i - 1u64) * stride + j]
+                let left = dp[i * stride + (j - 1u64)]
+                dp[i * stride + j] = if up >= left { up } else { left }
+            }
+        }
+    }
+    let lcs_len = dp[n * stride + m]
+    if len_only {
+        resp.encode_int(mut out, lcs_len.to_i64())
+        return
+    }
+    if get_idx {
+        // Backtrack contiguous match ranges (a_start, a_end, b_start, b_end)
+        let ranges: Vec<(u64, u64, u64, u64)> = []
+        let i = n
+        let j = m
+        let in_run = false
+        let a_end: u64 = 0u64
+        let b_end: u64 = 0u64
+        let a_start: u64 = 0u64
+        let b_start: u64 = 0u64
+        while i > 0u64 && j > 0u64 {
+            if av[i - 1u64] == bv[j - 1u64] {
+                if !in_run {
+                    a_end = i - 1u64
+                    b_end = j - 1u64
+                    in_run = true
+                }
+                a_start = i - 1u64
+                b_start = j - 1u64
+                i = i - 1u64
+                j = j - 1u64
+            } else {
+                if in_run {
+                    let rlen = a_end - a_start + 1u64
+                    if rlen >= min_match_len {
+                        ranges.push((a_start, a_end, b_start, b_end))
+                    }
+                    in_run = false
+                }
+                let up = dp[(i - 1u64) * stride + j]
+                let left = dp[i * stride + (j - 1u64)]
+                if up >= left { i = i - 1u64 } else { j = j - 1u64 }
+            }
+        }
+        if in_run {
+            let rlen = a_end - a_start + 1u64
+            if rlen >= min_match_len {
+                ranges.push((a_start, a_end, b_start, b_end))
+            }
+        }
+        match sess.proto {
+            .Resp3 => out.push_str("%2\r\n")
+            .Resp2 => resp.encode_array_header(mut out, 4u64)
+        }
+        resp.encode_bulk_str(mut out, "matches")
+        resp.encode_array_header(mut out, ranges.len())
+        for r in ranges {
+            resp.encode_array_header(mut out, if with_match_len { 3u64 } else { 2u64 })
+            resp.encode_array_header(mut out, 2u64)
+            resp.encode_int(mut out, r.0.to_i64())
+            resp.encode_int(mut out, r.1.to_i64())
+            resp.encode_array_header(mut out, 2u64)
+            resp.encode_int(mut out, r.2.to_i64())
+            resp.encode_int(mut out, r.3.to_i64())
+            if with_match_len {
+                resp.encode_int(mut out, (r.1 - r.0 + 1u64).to_i64())
+            }
+        }
+        resp.encode_bulk_str(mut out, "len")
+        resp.encode_int(mut out, lcs_len.to_i64())
+        return
+    }
+    let rev_bytes = Vec.with_capacity<u8>(lcs_len.to_u64())
+    let i = n
+    let j = m
+    while i > 0u64 && j > 0u64 {
+        if av[i - 1u64] == bv[j - 1u64] {
+            rev_bytes.push(av[i - 1u64])
+            i = i - 1u64
+            j = j - 1u64
+        } else if dp[(i - 1u64) * stride + j] >= dp[i * stride + (j - 1u64)] {
+            i = i - 1u64
+        } else {
+            j = j - 1u64
+        }
+    }
+    let res = std.bytes.Bytes.with_capacity(rev_bytes.len())
+    let k = rev_bytes.len()
+    while k > 0u64 {
+        k = k - 1u64
+        res.push_byte(rev_bytes[k])
+    }
+    resp.encode_bulk_slice(mut out, res.view_of())
+}

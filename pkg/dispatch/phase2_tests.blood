@@ -61,3 +61,47 @@ test "Set commands, algebra, and RESP3 set reply" {
         assert m3.byte(0u64) == 126u8 // '~' RESP3 set
     }
 }
+
+test "Skip-List Sorted Set commands (ZADD, ZRANK, ZRANGE, ZPOPMIN, ZUNIONSTORE)" {
+    provide { std.sys.Clock.Test } {
+        let st = store.Store.new(16u32)
+        let sess = Session.new(13u64, false)
+        let opts = RuntimeOptions.default()
+
+        assert run_cmd(mut st, mut sess, mut opts, ["ZADD", "lb", "100", "alice", "250", "bob", "150", "carol"]) == ":3\r\n"
+        assert run_cmd(mut st, mut sess, mut opts, ["ZCARD", "lb"]) == ":3\r\n"
+        assert run_cmd(mut st, mut sess, mut opts, ["ZRANK", "lb", "carol"]) == ":1\r\n"
+        assert run_cmd(mut st, mut sess, mut opts, ["ZREVRANK", "lb", "bob"]) == ":0\r\n"
+        assert run_cmd(mut st, mut sess, mut opts, ["ZRANGE", "lb", "0", "-1"]) == "*3\r\n$5\r\nalice\r\n$5\r\ncarol\r\n$3\r\nbob\r\n"
+        assert run_cmd(mut st, mut sess, mut opts, ["ZRANGE", "lb", "100", "200", "BYSCORE"]) == "*2\r\n$5\r\nalice\r\n$5\r\ncarol\r\n"
+        assert run_cmd(mut st, mut sess, mut opts, ["ZINCRBY", "lb", "200", "alice"]) == "$3\r\n300\r\n"
+        assert run_cmd(mut st, mut sess, mut opts, ["ZPOPMAX", "lb"]) == "*2\r\n$5\r\nalice\r\n$3\r\n300\r\n"
+        assert run_cmd(mut st, mut sess, mut opts, ["ZADD", "lb2", "50", "carol", "10", "dave"]) == ":2\r\n"
+        assert run_cmd(mut st, mut sess, mut opts, ["ZUNIONSTORE", "lb3", "2", "lb", "lb2"]) == ":3\r\n"
+        assert run_cmd(mut st, mut sess, mut opts, ["ZSCORE", "lb3", "carol"]) == "$3\r\n200\r\n"
+    }
+}
+
+test "Bitmaps, BITFIELD overflow modes, SORT, and LCS" {
+    provide { std.sys.Clock.Test } {
+        let st = store.Store.new(16u32)
+        let sess = Session.new(14u64, false)
+        let opts = RuntimeOptions.default()
+
+        assert run_cmd(mut st, mut sess, mut opts, ["SETBIT", "bm", "7", "1"]) == ":0\r\n"
+        assert run_cmd(mut st, mut sess, mut opts, ["GETBIT", "bm", "7"]) == ":1\r\n"
+        assert run_cmd(mut st, mut sess, mut opts, ["BITCOUNT", "bm"]) == ":1\r\n"
+        assert run_cmd(mut st, mut sess, mut opts, ["BITPOS", "bm", "1"]) == ":7\r\n"
+        assert run_cmd(mut st, mut sess, mut opts, ["BITFIELD", "bf", "SET", "u8", "0", "250", "OVERFLOW", "SAT", "INCRBY", "u8", "0", "20"]) == "*2\r\n:0\r\n:255\r\n"
+        assert run_cmd(mut st, mut sess, mut opts, ["BITFIELD_RO", "bf", "GET", "u8", "0"]) == "*1\r\n:255\r\n"
+
+        assert run_cmd(mut st, mut sess, mut opts, ["RPUSH", "nums", "30", "5", "100", "2"]) == ":4\r\n"
+        assert run_cmd(mut st, mut sess, mut opts, ["SORT", "nums"]) == "*4\r\n$1\r\n2\r\n$1\r\n5\r\n$2\r\n30\r\n$3\r\n100\r\n"
+        assert run_cmd(mut st, mut sess, mut opts, ["SORT_RO", "nums", "ALPHA", "DESC"]) == "*4\r\n$1\r\n5\r\n$2\r\n30\r\n$1\r\n2\r\n$3\r\n100\r\n"
+
+        assert run_cmd(mut st, mut sess, mut opts, ["SET", "s1", "ohmytext"]) == "+OK\r\n"
+        assert run_cmd(mut st, mut sess, mut opts, ["SET", "s2", "mynewtext"]) == "+OK\r\n"
+        assert run_cmd(mut st, mut sess, mut opts, ["LCS", "s1", "s2"]) == "$6\r\nmytext\r\n"
+        assert run_cmd(mut st, mut sess, mut opts, ["LCS", "s1", "s2", "LEN"]) == ":6\r\n"
+    }
+}

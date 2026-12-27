@@ -190,7 +190,8 @@ pub fn Store.srandmember(mut s: Store, db_idx: u64, key: Key, count: i64, now_ms
                     out.push(items[(start + k) % items.len()].clone())
                 }
             } else {
-                let want = (-count).to_u64()
+                let raw_want = 0u64.wrapping_sub(count.to_u64())
+                let want = if raw_want > 1_048_576u64 { 1_048_576u64 } else { raw_want }
                 for _ in 0u64..want {
                     let i = next_rand(mut s) % items.len()
                     out.push(items[i].clone())

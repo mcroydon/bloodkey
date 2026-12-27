@@ -1,0 +1,223 @@
+/// Valkey-compatible `SORT` and `SORT_RO` over Lists, Sets, and Sorted Sets.
+namespace store
+
+pub struct SortOptions {
+    pub desc: bool = false
+    pub alpha: bool = false
+    pub offset: u64 = 0u64
+    pub limit: Option<u64> = .None
+    pub by_pattern: Option<std.bytes.Bytes> = .None
+    pub get_patterns: Vec<std.bytes.Bytes> = []
+    pub store_dst: Option<std.bytes.Bytes> = .None
+}
+
+pub enum SortOutcome {
+    Items { items: Vec<Option<std.bytes.Bytes>> }
+    Stored { count: i64 }
+    WrongType
+    NotNumeric
+}
+
+priv fn subst_pattern(pat: [u8], elem: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let replaced = false
+    for i in 0u64..pat.len() {
+        if !replaced && pat[i] == 42u8 {
+            out.push_bytes(elem)
+            replaced = true
+        } else {
+            out.push_byte(pat[i])
+        }
+    }
+    out
+}
+
+priv fn lookup_sort_pattern(mut s: Store, db_idx: u64, pat: [u8], elem: [u8], now_ms: i64) -> Option<std.bytes.Bytes> {
+    if pat.len() == 1u64 && pat[0] == 35u8 {
+        let b = std.bytes.Bytes.with_capacity(elem.len())
+        b.push_bytes(elem)
+        return .Some(move b)
+    }
+    // Check for hash field separator "->"
+    let arrow: Option<u64> = for i in 0u64..pat.len() {
+        if i + 1u64 < pat.len() && pat[i] == 45u8 && pat[i + 1u64] == 62u8 {
+            break .Some(i)
+        }
+    } else {
+        .None
+    }
+    if arrow is .Some(pos) {
+        let key_b = subst_pattern(pat[0u64..pos], elem)
+        let field_b = pat[(pos + 2u64)..pat.len()]
+        match s.hget(db_idx, Key.from_slice(key_b.view_of()), field_b, now_ms) {
+            .Hit { data } => .Some(move data)
+            _ => .None
+        }
+    } else {
+        let key_b = subst_pattern(pat, elem)
+        match s.get_string(db_idx, Key.from_slice(key_b.view_of()), now_ms) {
+            .Hit { data } => .Some(move data)
+            _ => .None
+        }
+    }
+}
+
+priv fn parse_sort_f64(b: [u8]) -> Option<f64> {
+    if b.len() == 0u64 { return .Some(0.0) }
+    try {
+        let v = std.num.parse_f64_bytes(b)?
+        if v != v { .None } else { .Some(v) }
+    } catch {
+        std.Malformed { .. } => .None
+    }
+}
+
+priv struct SortEntry {
+    elem: std.bytes.Bytes
+    num_key: f64
+    str_key: std.bytes.Bytes
+}
+
+pub fn Store.sort_key(
+    mut s: Store,
+    db_idx: u64,
+    key: Key,
+    options: SortOptions,
+    now_ms: i64,
+) -> SortOutcome {
+    let raw_elems: Vec<std.bytes.Bytes> = []
+    if lookup_live(mut s, db_idx, key, now_ms) is .Some(idx) {
+        match s.dbs[db_idx].slots[idx].val {
+            .List { obj } => {
+                for i in 0u64..obj.items.len() {
+                    if obj.items.get(i) is .Some(v) {
+                        raw_elems.push(v.to_owned())
+                    }
+                }
+            }
+            .Set { obj } => {
+                for e in obj.members.entries() {
+                    raw_elems.push(e.0.raw.clone())
+                }
+            }
+            .ZSet { obj } => {
+                let cur = obj.nodes[0].forward[0]
+                while cur != 0u64 {
+                    raw_elems.push(obj.nodes[cur].member.raw.clone())
+                    cur = obj.nodes[cur].forward[0]
+                }
+            }
+            _ => return .WrongType
+        }
+    }
+
+    let do_sort = true
+    if options.by_pattern is .Some(bp) {
+        let bv = bp.view_of()
+        if bv.len() == 6u64 && bv[0] == 110u8 && bv[1] == 111u8 && bv[2] == 115u8 && bv[3] == 111u8 && bv[4] == 114u8 && bv[5] == 116u8 {
+            do_sort = false
+        }
+    }
+
+    let entries: Vec<SortEntry> = Vec.with_capacity<SortEntry>(raw_elems.len())
+    for el in raw_elems {
+        let sort_val: std.bytes.Bytes = if do_sort {
+            match options.by_pattern {
+                .Some(bp) => {
+                    match lookup_sort_pattern(mut s, db_idx, bp.view_of(), el.view_of(), now_ms) {
+                        .Some(v) => move v
+                        .None => std.bytes.Bytes.new()
+                    }
+                }
+                .None => el.clone()
+            }
+        } else {
+            std.bytes.Bytes.new()
+        }
+        let num: f64 = 0.0
+        if do_sort && !options.alpha {
+            let .Some(fv) = parse_sort_f64(sort_val.view_of()) else {
+                return .NotNumeric
+            }
+            num = fv
+        }
+        entries.push(SortEntry { elem: el.clone(), num_key: num, str_key: move sort_val })
+    }
+
+    // Insertion / shell sort (stable, deterministic, zero allocator churn)
+    if do_sort && entries.len() > 1u64 {
+        let n = entries.len()
+        let gap = n / 2u64
+        while gap > 0u64 {
+            for i in gap..n {
+                let cur_el = entries[i].elem.clone()
+                let cur_num = entries[i].num_key
+                let cur_str = entries[i].str_key.clone()
+                let j = i
+                while j >= gap {
+                    let prev = j - gap
+                    let cmp: i8 = if options.alpha {
+                        bytes_cmp(entries[prev].str_key.view_of(), cur_str.view_of())
+                    } else {
+                        if entries[prev].num_key < cur_num { -1i8 }
+                        else if entries[prev].num_key > cur_num { 1i8 }
+                        else { bytes_cmp(entries[prev].elem.view_of(), cur_el.view_of()) }
+                    }
+                    let should_swap = if options.desc { cmp < 0i8 } else { cmp > 0i8 }
+                    if !should_swap { break }
+                    entries[j].elem = entries[prev].elem.clone()
+                    entries[j].num_key = entries[prev].num_key
+                    entries[j].str_key = entries[prev].str_key.clone()
+                    j = prev
+                }
+                entries[j].elem = move cur_el
+                entries[j].num_key = cur_num
+                entries[j].str_key = move cur_str
+            }
+            gap = gap / 2u64
+        }
+    }
+
+    // Apply LIMIT offset count
+    let start = options.offset
+    let end: u64 = if start >= entries.len() {
+        start
+    } else {
+        match options.limit {
+            .Some(cnt) => if start + cnt < entries.len() { start + cnt } else { entries.len() }
+            .None => entries.len()
+        }
+    }
+
+    let out: Vec<Option<std.bytes.Bytes>> = []
+    if start < end {
+        for i in start..end {
+            if options.get_patterns.len() == 0u64 {
+                out.push(.Some(entries[i].elem.clone()))
+            } else {
+                for gp in options.get_patterns {
+                    out.push(lookup_sort_pattern(mut s, db_idx, gp.view_of(), entries[i].elem.view_of(), now_ms))
+                }
+            }
+        }
+    }
+
+    if options.store_dst is .Some(dst_b) {
+        let dst = Key.from_slice(dst_b.view_of())
+        let _ = s.del_key(db_idx, dst, now_ms)
+        let flat: Vec<std.bytes.Bytes> = []
+        for item in out {
+            match item {
+                .Some(b) => flat.push(b.clone())
+                .None => flat.push(std.bytes.Bytes.new())
+            }
+        }
+        let cnt = flat.len().to_i64()
+        if flat.len() > 0u64 {
+            let _ = s.lpush_or_rpush(db_idx, move dst, flat.view_of(), .Right, false, now_ms)
+        }
+        .Stored { count: cnt }
+    } else {
+        .Items { items: move out }
+    }
+}

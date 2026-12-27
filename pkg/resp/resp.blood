@@ -666,10 +666,31 @@ pub fn encode_command_bytes(mut out: std.bytes.Bytes, args: [std.bytes.Bytes]) {
 }
 
 pub fn format_f64_resp(v: f64) -> str {
+    if v != v { return "nan" }
     if v == 1.0 / 0.0 { return "inf" }
     if v == -1.0 / 0.0 { return "-inf" }
     if v == 0.0 { return "0" }
-    "${v}"
+    let s = "${v}"
+    let b = std.bytes.of_str(s)
+    let has_dot = false
+    let has_exp = false
+    for c in b {
+        if c == 46u8 { has_dot = true }
+        if c == 101u8 || c == 69u8 { has_exp = true }
+    }
+    if has_dot && !has_exp {
+        let end = b.len()
+        while end > 0u64 && b[end - 1u64] == 48u8 {
+            end = end - 1u64
+        }
+        if end > 0u64 && b[end - 1u64] == 46u8 {
+            end = end - 1u64
+        }
+        if end < b.len() {
+            return std.text.from_utf8_lossy(b.view_of()[0u64..end])
+        }
+    }
+    s
 }
 
 pub fn encode_value(mut out: std.bytes.Bytes, val: Value, proto: Protocol) {

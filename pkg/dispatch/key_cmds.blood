@@ -152,3 +152,29 @@ priv fn handle_object(mut st: store.Store, sess: Session, args: [std.bytes.Bytes
         resp.encode_error(mut out, "ERR unknown subcommand for OBJECT")
     }
 }
+
+priv fn handle_memory(mut st: store.Store, sess: Session, args: [std.bytes.Bytes], now_ms: i64, mut out: std.bytes.Bytes) {
+    if args.len() < 2u64 { err_arity(mut out, "memory"); return }
+    let sub = args[1].view_of()
+    if resp.bytes_eq_ascii_ci(sub, "USAGE") {
+        if args.len() < 3u64 { err_arity(mut out, "memory|usage"); return }
+        // Optional SAMPLES <count>
+        if args.len() == 5u64 && resp.bytes_eq_ascii_ci(args[3].view_of(), "SAMPLES") {
+            let .Some(sc) = resp.parse_i64_strict(args[4].view_of()) else { err_not_int(mut out); return }
+            if sc < 0i64 { err_syntax(mut out); return }
+        } else if args.len() != 3u64 {
+            err_syntax(mut out)
+            return
+        }
+        match st.memory_usage(sess.db, store.Key.from_slice(args[2].view_of()), now_ms) {
+            .Some(bytes) => resp.encode_int(mut out, bytes.to_i64())
+            .None => resp.encode_null(mut out, sess.proto)
+        }
+    } else if resp.bytes_eq_ascii_ci(sub, "DOCTOR") {
+        resp.encode_bulk_str(mut out, "Sam, I have no memory problems")
+    } else if resp.bytes_eq_ascii_ci(sub, "PURGE") {
+        resp.encode_ok(mut out)
+    } else {
+        resp.encode_error(mut out, "ERR unknown subcommand for MEMORY")
+    }
+}

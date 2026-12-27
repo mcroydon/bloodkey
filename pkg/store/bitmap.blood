@@ -1,0 +1,404 @@
+/// Bitmap and BITFIELD operations over Valkey String values (big-endian bit numbering).
+namespace store
+
+@derive(Copy)
+pub enum BitOutcome {
+    Ok { value: i64 }
+    WrongType
+    OutOfRange
+}
+
+@derive(Eq, Show, Copy)
+pub enum BitOpKind {
+    And
+    Or
+    Xor
+    Not
+}
+
+@derive(Eq, Show, Copy)
+pub enum BitfieldOverflow {
+    Wrap
+    Sat
+    Fail
+}
+
+@derive(Copy)
+pub enum BitfieldAction {
+    Get { signed: bool, bits: u32, offset: u64 }
+    Set { signed: bool, bits: u32, offset: u64, value: i64, overflow: BitfieldOverflow }
+    IncrBy { signed: bool, bits: u32, offset: u64, delta: i64, overflow: BitfieldOverflow }
+}
+
+pub enum BitfieldOutcome {
+    Ok { results: Vec<Option<i64>> }
+    WrongType
+    OutOfRange
+}
+
+priv fn popcount_u8(x: u8) -> u64 {
+    let v = x
+    let c: u64 = 0u64
+    while v != 0u8 {
+        c = c + (v & 1u8).to_u64()
+        v = v >> 1u8
+    }
+    c
+}
+
+priv fn read_bit(data: [u8], bit_off: u64) -> u8 {
+    let byte_idx = bit_off / 8u64
+    if byte_idx >= data.len() { return 0u8 }
+    let shift = 7u8 - (bit_off % 8u64).to_u8()
+    (data[byte_idx] >> shift) & 1u8
+}
+
+priv fn write_bit_vec(mut buf: Vec<u8>, bit_off: u64, bit_val: u8) {
+    let byte_idx = bit_off / 8u64
+    let need = byte_idx + 1u64
+    if need > buf.len() {
+        buf.resize_u8(need, 0u8)
+    }
+    let mask: u8 = 1u8 << (7u8 - (bit_off % 8u64).to_u8())
+    if bit_val != 0u8 {
+        buf[byte_idx] = buf[byte_idx] | mask
+    } else {
+        buf[byte_idx] = buf[byte_idx] & (255u8 ^ mask)
+    }
+}
+
+priv fn read_bits_u64(data: [u8], offset: u64, bits: u32) -> u64 {
+    let acc: u64 = 0u64
+    for i in 0u64..bits.to_u64() {
+        acc = (acc << 1u64) | read_bit(data, offset + i).to_u64()
+    }
+    acc
+}
+
+priv fn write_bits_u64(mut buf: Vec<u8>, offset: u64, bits: u32, val: u64) {
+    for i in 0u64..bits.to_u64() {
+        let shift = (bits.to_u64() - 1u64 - i)
+        let bit = ((val >> shift) & 1u64).to_u8()
+        write_bit_vec(mut buf, offset + i, bit)
+    }
+}
+
+priv fn sign_extend(raw: u64, bits: u32) -> i64 {
+    if bits >= 64u32 { return raw.to_i64() }
+    let mask: u64 = (1u64 << bits.to_u64()) - 1u64
+    let v = raw & mask
+    let sign_bit: u64 = 1u64 << (bits - 1u32).to_u64()
+    if (v & sign_bit) != 0u64 {
+        let ext = v | (18_446_744_073_709_551_615u64 ^ mask)
+        ext.to_i64()
+    } else {
+        v.to_i64()
+    }
+}
+
+pub fn Store.getbit(mut s: Store, db_idx: u64, key: Key, offset: u64, now_ms: i64) -> BitOutcome {
+    let .Some(idx) = lookup_live(mut s, db_idx, key, now_ms) else { return .Ok { value: 0i64 } }
+    match s.dbs[db_idx].slots[idx].val {
+        .String { data } => .Ok { value: read_bit(data.view_of(), offset).to_i64() }
+        _ => .WrongType
+    }
+}
+
+pub fn Store.setbit(mut s: Store, db_idx: u64, move key: Key, offset: u64, bit: u8, max_bytes: u64, now_ms: i64) -> BitOutcome {
+    let byte_idx = offset / 8u64
+    if byte_idx >= max_bytes { return .OutOfRange }
+    let existing = lookup_live(mut s, db_idx, key, now_ms)
+    let buf: Vec<u8> = []
+    if existing is .Some(idx) {
+        match s.dbs[db_idx].slots[idx].val {
+            .String { data } => {
+                let v = data.view_of()
+                for i in 0u64..v.len() { buf.push(v[i]) }
+            }
+            _ => return .WrongType
+        }
+    }
+    let prev = read_bit(buf.view_of(), offset).to_i64()
+    write_bit_vec(mut buf, offset, bit)
+    let out = std.bytes.Bytes.with_capacity(buf.len())
+    out.push_bytes(buf.view_of())
+    if existing is .Some(idx) {
+        s.dbs[db_idx].slots[idx].val = .String { data: move out }
+        s.dbs[db_idx].slots[idx].version = next_version(mut s)
+        s.dbs[db_idx].slots[idx].lru_ms = now_ms
+    } else {
+        let _ = insert_new_slot(mut s, db_idx, move key, .String { data: move out }, false, 0i64, now_ms)
+    }
+    .Ok { value: prev }
+}
+
+pub fn Store.bitcount(
+    mut s: Store,
+    db_idx: u64,
+    key: Key,
+    start_opt: Option<i64>,
+    end_opt: Option<i64>,
+    bit_mode: bool,
+    now_ms: i64,
+) -> BitOutcome {
+    let .Some(idx) = lookup_live(mut s, db_idx, key, now_ms) else { return .Ok { value: 0i64 } }
+    match s.dbs[db_idx].slots[idx].val {
+        .String { data } => {
+            let view = data.view_of()
+            if view.len() == 0u64 { return .Ok { value: 0i64 } }
+            if !bit_mode {
+                let n = view.len().to_i64()
+                let s0 = match start_opt { .Some(v) => if v < 0i64 { n + v } else { v }, .None => 0i64 }
+                let e0 = match end_opt { .Some(v) => if v < 0i64 { n + v } else { v }, .None => n - 1i64 }
+                if s0 < 0i64 { s0 = 0i64 }
+                if e0 >= n { e0 = n - 1i64 }
+                if s0 > e0 || s0 >= n { return .Ok { value: 0i64 } }
+                let total: u64 = 0u64
+                for i in s0.to_u64()..(e0.to_u64() + 1u64) {
+                    total = total + popcount_u8(view[i])
+                }
+                .Ok { value: total.to_i64() }
+            } else {
+                let nbits = (view.len() * 8u64).to_i64()
+                let s0 = match start_opt { .Some(v) => if v < 0i64 { nbits + v } else { v }, .None => 0i64 }
+                let e0 = match end_opt { .Some(v) => if v < 0i64 { nbits + v } else { v }, .None => nbits - 1i64 }
+                if s0 < 0i64 { s0 = 0i64 }
+                if e0 >= nbits { e0 = nbits - 1i64 }
+                if s0 > e0 || s0 >= nbits { return .Ok { value: 0i64 } }
+                let total: u64 = 0u64
+                for i in s0.to_u64()..(e0.to_u64() + 1u64) {
+                    total = total + read_bit(view, i).to_u64()
+                }
+                .Ok { value: total.to_i64() }
+            }
+        }
+        _ => .WrongType
+    }
+}
+
+pub fn Store.bitpos(
+    mut s: Store,
+    db_idx: u64,
+    key: Key,
+    target_bit: u8,
+    start_opt: Option<i64>,
+    end_opt: Option<i64>,
+    bit_mode: bool,
+    now_ms: i64,
+) -> BitOutcome {
+    let .Some(idx) = lookup_live(mut s, db_idx, key, now_ms) else {
+        return .Ok { value: if target_bit == 0u8 { 0i64 } else { -1i64 } }
+    }
+    match s.dbs[db_idx].slots[idx].val {
+        .String { data } => {
+            let view = data.view_of()
+            if view.len() == 0u64 {
+                return .Ok { value: if target_bit == 0u8 && (end_opt is .None) { 0i64 } else { -1i64 } }
+            }
+            let total_bits = (view.len() * 8u64).to_i64()
+            let s_bit: i64 = 0i64
+            let e_bit: i64 = total_bits - 1i64
+            if bit_mode {
+                if start_opt is .Some(sv) { s_bit = if sv < 0i64 { total_bits + sv } else { sv } }
+                if end_opt is .Some(ev) { e_bit = if ev < 0i64 { total_bits + ev } else { ev } }
+            } else {
+                let n = view.len().to_i64()
+                let sb = match start_opt { .Some(v) => if v < 0i64 { n + v } else { v }, .None => 0i64 }
+                let eb = match end_opt { .Some(v) => if v < 0i64 { n + v } else { v }, .None => n - 1i64 }
+                if sb < 0i64 { sb = 0i64 }
+                if eb >= n { eb = n - 1i64 }
+                if sb > eb || sb >= n { return .Ok { value: -1i64 } }
+                s_bit = sb * 8i64
+                e_bit = (eb + 1i64) * 8i64 - 1i64
+            }
+            if s_bit < 0i64 { s_bit = 0i64 }
+            if e_bit >= total_bits { e_bit = total_bits - 1i64 }
+            if s_bit > e_bit || s_bit >= total_bits { return .Ok { value: -1i64 } }
+            for b in s_bit.to_u64()..(e_bit.to_u64() + 1u64) {
+                if read_bit(view, b) == target_bit {
+                    return .Ok { value: b.to_i64() }
+                }
+            }
+            if target_bit == 0u8 && (end_opt is .None) {
+                .Ok { value: total_bits }
+            } else {
+                .Ok { value: -1i64 }
+            }
+        }
+        _ => .WrongType
+    }
+}
+
+pub fn Store.bitop(
+    mut s: Store,
+    db_idx: u64,
+    op: BitOpKind,
+    move dst: Key,
+    src_keys: [std.bytes.Bytes],
+    now_ms: i64,
+) -> BitOutcome {
+    let bufs: Vec<std.bytes.Bytes> = []
+    let max_len: u64 = 0u64
+    for sk in src_keys {
+        if lookup_live(mut s, db_idx, Key.from_slice(sk.view_of()), now_ms) is .Some(idx) {
+            match s.dbs[db_idx].slots[idx].val {
+                .String { data } => {
+                    if data.len() > max_len { max_len = data.len() }
+                    bufs.push(data.clone())
+                }
+                _ => return .WrongType
+            }
+        } else {
+            bufs.push(std.bytes.Bytes.new())
+        }
+    }
+    if max_len == 0u64 {
+        let _ = s.del_key(db_idx, dst, now_ms)
+        return .Ok { value: 0i64 }
+    }
+    let out = std.bytes.Bytes.with_capacity(max_len)
+    for i in 0u64..max_len {
+        let b: u8 = if op == .Not {
+            let v0 = if i < bufs[0].len() { bufs[0].view_of()[i] } else { 0u8 }
+            255u8 ^ v0
+        } else {
+            let acc = if i < bufs[0].len() { bufs[0].view_of()[i] } else { 0u8 }
+            for k in 1u64..bufs.len() {
+                let vk = if i < bufs[k].len() { bufs[k].view_of()[i] } else { 0u8 }
+                acc = match op {
+                    .And => acc & vk
+                    .Or => acc | vk
+                    .Xor => acc ^ vk
+                    .Not => acc
+                }
+            }
+            acc
+        }
+        out.push_byte(b)
+    }
+    let _ = s.set_string(db_idx, move dst, move out, SetOptions {}, now_ms)
+    .Ok { value: max_len.to_i64() }
+}
+
+pub fn Store.bitfield(
+    mut s: Store,
+    db_idx: u64,
+    move key: Key,
+    actions: [BitfieldAction],
+    max_bytes: u64,
+    now_ms: i64,
+) -> BitfieldOutcome {
+    let existing = lookup_live(mut s, db_idx, key, now_ms)
+    let buf: Vec<u8> = []
+    if existing is .Some(idx) {
+        match s.dbs[db_idx].slots[idx].val {
+            .String { data } => {
+                let v = data.view_of()
+                for i in 0u64..v.len() { buf.push(v[i]) }
+            }
+            _ => return .WrongType
+        }
+    }
+    let results: Vec<Option<i64>> = []
+    let mutated = false
+    for act in actions {
+        match act {
+            .Get { signed, bits, offset } => {
+                let raw = read_bits_u64(buf.view_of(), offset, bits)
+                let val = if signed { sign_extend(raw, bits) } else { raw.to_i64() }
+                results.push(.Some(val))
+            }
+            .Set { signed, bits, offset, value, overflow } => {
+                if (offset + bits.to_u64() + 7u64) / 8u64 > max_bytes { return .OutOfRange }
+                let prev_raw = read_bits_u64(buf.view_of(), offset, bits)
+                let prev = if signed { sign_extend(prev_raw, bits) } else { prev_raw.to_i64() }
+                if signed {
+                    let min_v: i64 = if bits >= 64u32 { -9_223_372_036_854_775_807i64 - 1i64 } else { -((1u64 << (bits - 1u32).to_u64()).to_i64()) }
+                    let max_v: i64 = if bits >= 64u32 { 9_223_372_036_854_775_807i64 } else { (1u64 << (bits - 1u32).to_u64()).to_i64() - 1i64 }
+                    let ovf = value < min_v || value > max_v
+                    if ovf && overflow == .Fail {
+                        results.push(.None)
+                    } else {
+                        let wv: i64 = if ovf && overflow == .Sat {
+                            if value > max_v { max_v } else { min_v }
+                        } else {
+                            sign_extend(value.to_u64(), bits)
+                        }
+                        write_bits_u64(mut buf, offset, bits, wv.to_u64())
+                        mutated = true
+                        results.push(.Some(prev))
+                    }
+                } else {
+                    let max_u: u64 = (1u64 << bits.to_u64()) - 1u64
+                    let ovf = value < 0i64 || value.to_u64() > max_u
+                    if ovf && overflow == .Fail {
+                        results.push(.None)
+                    } else {
+                        let wu: u64 = if ovf && overflow == .Sat {
+                            if value < 0i64 { 0u64 } else { max_u }
+                        } else {
+                            value.to_u64() & max_u
+                        }
+                        write_bits_u64(mut buf, offset, bits, wu)
+                        mutated = true
+                        results.push(.Some(prev))
+                    }
+                }
+            }
+            .IncrBy { signed, bits, offset, delta, overflow } => {
+                if (offset + bits.to_u64() + 7u64) / 8u64 > max_bytes { return .OutOfRange }
+                let cur_raw = read_bits_u64(buf.view_of(), offset, bits)
+                if signed {
+                    let cur = sign_extend(cur_raw, bits)
+                    let min_v: i64 = if bits >= 64u32 { -9_223_372_036_854_775_807i64 - 1i64 } else { -((1u64 << (bits - 1u32).to_u64()).to_i64()) }
+                    let max_v: i64 = if bits >= 64u32 { 9_223_372_036_854_775_807i64 } else { (1u64 << (bits - 1u32).to_u64()).to_i64() - 1i64 }
+                    let ovf = (delta > 0i64 && cur > max_v - delta) || (delta < 0i64 && cur < min_v - delta)
+                    if ovf && overflow == .Fail {
+                        results.push(.None)
+                    } else {
+                        let next_v: i64 = if ovf && overflow == .Sat {
+                            if delta > 0i64 { max_v } else { min_v }
+                        } else {
+                            let w = cur.to_u64().wrapping_add(delta.to_u64())
+                            sign_extend(w, bits)
+                        }
+                        write_bits_u64(mut buf, offset, bits, next_v.to_u64())
+                        mutated = true
+                        results.push(.Some(next_v))
+                    }
+                } else {
+                    let max_u: u64 = (1u64 << bits.to_u64()) - 1u64
+                    let ovf = if delta >= 0i64 {
+                        delta.to_u64() > max_u - cur_raw
+                    } else {
+                        0u64.wrapping_sub(delta.to_u64()) > cur_raw
+                    }
+                    if ovf && overflow == .Fail {
+                        results.push(.None)
+                    } else {
+                        let next_u: u64 = if ovf && overflow == .Sat {
+                            if delta >= 0i64 { max_u } else { 0u64 }
+                        } else {
+                            cur_raw.wrapping_add(delta.to_u64()) & max_u
+                        }
+                        write_bits_u64(mut buf, offset, bits, next_u)
+                        mutated = true
+                        results.push(.Some(next_u.to_i64()))
+                    }
+                }
+            }
+        }
+    }
+    if mutated {
+        let out = std.bytes.Bytes.with_capacity(buf.len())
+        out.push_bytes(buf.view_of())
+        if existing is .Some(idx) {
+            s.dbs[db_idx].slots[idx].val = .String { data: move out }
+            s.dbs[db_idx].slots[idx].version = next_version(mut s)
+            s.dbs[db_idx].slots[idx].lru_ms = now_ms
+        } else {
+            let _ = insert_new_slot(mut s, db_idx, move key, .String { data: move out }, false, 0i64, now_ms)
+        }
+    }
+    .Ok { results: move results }
+}

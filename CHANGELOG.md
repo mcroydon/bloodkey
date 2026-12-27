@@ -5,6 +5,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.2.0] — 2026-12-27
+
+Phase 2 release: full Valkey core data structures (`151 / 243` top-level commands, 100% parity across Connection, String, Hash, Set, and Bitmap groups).
+
+### Added
+- **Hashes + Valkey 8/9 per-field TTL (`pkg/store/hash.blood`, `pkg/dispatch/hash_cmds.blood`)**: Complete 16/16 Valkey 8.1 Hash command surface (`HSET`, `HGET`, `HDEL`, `HEXISTS`, `HLEN`, `HGETALL`, `HKEYS`, `HVALS`, `HMGET`, `HMSET`, `HSETNX`, `HINCRBY`, `HINCRBYFLOAT`, `HSTRLEN`, `HSCAN`, `HRANDFIELD`) plus Valkey 8/9 field-level expiration (`HEXPIRE`, `HPEXPIRE`, `HEXPIREAT`, `HPEXPIREAT`, `HTTL`, `HPTTL`, `HEXPIRETIME`, `HPEXPIRETIME`, `HPERSIST`).
+- **Lists (`pkg/store/list.blood`, `pkg/dispatch/list_cmds.blood`)**: `std.VecDeque`-backed doubly-ended lists (`LPUSH`, `RPUSH`, `LPUSHX`, `RPUSHX`, `LPOP`, `RPOP`, `LLEN`, `LRANGE`, `LINDEX`, `LSET`, `LTRIM`, `LREM`, `LINSERT`, `LPOS`, `LMOVE`, `RPOPLPUSH`, `LMPOP`).
+- **Sets (`pkg/store/set.blood`, `pkg/dispatch/set_cmds.blood`)**: Complete 17/17 Valkey Set command surface (`SADD`, `SREM`, `SISMEMBER`, `SMISMEMBER`, `SMEMBERS`, `SCARD`, `SPOP`, `SRANDMEMBER`, `SMOVE`, `SINTER`, `SINTERCARD`, `SINTERSTORE`, `SUNION`, `SUNIONSTORE`, `SDIFF`, `SDIFFSTORE`, `SSCAN`).
+- **Skip-List Sorted Sets (`pkg/store/zset.blood`, `pkg/dispatch/zset_cmds.blood`)**: Arena-backed 32-level skip list + dictionary (`ZADD` with `NX`/`XX`/`GT`/`LT`/`CH`/`INCR`, `ZREM`, `ZSCORE`, `ZMSCORE`, `ZCARD`, `ZCOUNT`, `ZINCRBY`, `ZRANK`/`ZREVRANK` with `WITHSCORE`, `ZRANGE`/`ZRANGESTORE`/`ZREVRANGE`, `ZRANGEBYSCORE`/`ZREVRANGEBYSCORE`, `ZRANGEBYLEX`/`ZREVRANGEBYLEX`, `ZLEXCOUNT`, `ZPOPMIN`/`ZPOPMAX`, `ZMPOP`, `ZREMRANGEBYRANK`/`SCORE`/`LEX`, `ZUNION`/`ZINTER`/`ZDIFF` + `*STORE` + `ZINTERCARD`, `ZSCAN`, `ZRANDMEMBER`).
+- **Bitmaps, `BITFIELD`, `SORT`, `LCS`, & `MEMORY USAGE` (`pkg/store/bitmap.blood`, `pkg/store/sort.blood`, `pkg/dispatch/bitmap_sort_cmds.blood`)**: Complete 7/7 Bitmap commands (`SETBIT`, `GETBIT`, `BITCOUNT`, `BITPOS`, `BITOP`, `BITFIELD`/`BITFIELD_RO` with `WRAP`/`SAT`/`FAIL`), full `SORT`/`SORT_RO` (`BY`, `GET`, `ALPHA`, `DESC`, `LIMIT`, `STORE`, `key->field`), full `LCS` (`LEN`, `IDX`, `MINMATCHLEN`, `WITHMATCHLEN`), and `MEMORY USAGE`.
+- **Conformance (`tools/conformance/valkey_py_suite.py`)**: Added MIT `valkey-py` RESP2 + RESP3 conformance suite (14/14 passing) alongside Valkey 8.1.0 Tcl suites (`unit/bitfield` 18/18, `unit/type/zset` 96/97 non-blocking, `unit/type/string` 83/85) and `security_probe.py` (20/20).
+
+### Security
+- Guarded `SRANDMEMBER`, `HRANDFIELD`, and `ZRANDMEMBER` against `i64::MIN` negation overflow and unbounded negative-count allocation.
+
 ## [0.1.0] — 2026-12-27
 
 Initial public release built and verified on **Blood `0.0.25`** under the **MIT License**.

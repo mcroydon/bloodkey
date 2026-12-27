@@ -1,0 +1,756 @@
+/// Arena-backed Skip List + Hash Map Sorted Set (`ZSetObj`) with O(log N) rank, score, and lex queries.
+namespace store
+
+priv const SKIPLIST_MAXLEVEL: u32 = 32u32
+
+priv struct SkipNode {
+    alive: bool
+    member: Key
+    score: f64
+    level: u32
+    forward: Vec<u64>
+    span: Vec<u64>
+    backward: u64
+}
+
+pub struct ZSetObj {
+    pub dict: std.Map<Key, f64>
+    priv nodes: Vec<SkipNode>
+    priv free_nodes: Vec<u64>
+    priv tail: u64
+    priv level: u32
+    pub length: u64
+    priv rng: u64
+}
+
+pub fn ZSetObj.new() -> ZSetObj {
+    let fwd = Vec.filled<u64>(SKIPLIST_MAXLEVEL.to_u64(), 0u64)
+    let spn = Vec.filled<u64>(SKIPLIST_MAXLEVEL.to_u64(), 0u64)
+    let head = SkipNode {
+        alive: true
+        member: Key.from_str("")
+        score: 0.0
+        level: SKIPLIST_MAXLEVEL
+        forward: move fwd
+        span: move spn
+        backward: 0u64
+    }
+    let nodes: Vec<SkipNode> = []
+    nodes.push(move head)
+    ZSetObj {
+        dict: std.Map.new<Key, f64>()
+        nodes: move nodes
+        free_nodes: []
+        tail: 0u64
+        level: 1u32
+        length: 0u64
+        rng: 0x5117_25e7_1999_0001u64
+    }
+}
+
+priv fn bytes_cmp(a: [u8], b: [u8]) -> i8 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0u64..n {
+        if a[i] < b[i] { return -1i8 }
+        if a[i] > b[i] { return 1i8 }
+    }
+    if a.len() < b.len() { -1i8 }
+    else if a.len() > b.len() { 1i8 }
+    else { 0i8 }
+}
+
+priv fn zset_less(s1: f64, m1: [u8], s2: f64, m2: [u8]) -> bool {
+    if s1 < s2 { return true }
+    if s1 > s2 { return false }
+    bytes_cmp(m1, m2) < 0i8
+}
+
+priv fn zset_random_level(mut z: ZSetObj) -> u32 {
+    let lvl: u32 = 1u32
+    while lvl < SKIPLIST_MAXLEVEL {
+        z.rng = z.rng.wrapping_add(0x9e37_79b9_7f4a_7c15u64)
+        let r = (z.rng ^ (z.rng >> 30u64)).wrapping_mul(0xbf58_476d_1ce4_e5b9u64)
+        if (r & 3u64) != 0u64 { break }
+        lvl = lvl + 1u32
+    }
+    lvl
+}
+
+priv fn zset_sl_insert(mut z: ZSetObj, score: f64, move member: Key) {
+    let update = Vec.filled<u64>(SKIPLIST_MAXLEVEL.to_u64(), 0u64)
+    let rank = Vec.filled<u64>(SKIPLIST_MAXLEVEL.to_u64(), 0u64)
+    let x: u64 = 0u64
+    let lv = z.level
+    while lv > 0u32 {
+        let li = (lv - 1u32).to_u64()
+        rank[li] = if lv == z.level { 0u64 } else { rank[li + 1u64] }
+        loop {
+            let nx = z.nodes[x].forward[li]
+            if nx == 0u64 { break }
+            if zset_less(z.nodes[nx].score, z.nodes[nx].member.raw.view_of(), score, member.raw.view_of()) {
+                rank[li] = rank[li] + z.nodes[x].span[li]
+                x = nx
+            } else {
+                break
+            }
+        }
+        update[li] = x
+        lv = lv - 1u32
+    }
+
+    let new_lvl = zset_random_level(mut z)
+    if new_lvl > z.level {
+        for i in z.level.to_u64()..new_lvl.to_u64() {
+            rank[i] = 0u64
+            update[i] = 0u64
+            z.nodes[0].span[i] = z.length
+        }
+        z.level = new_lvl
+    }
+
+    let node = SkipNode {
+        alive: true
+        member: move member
+        score
+        level: new_lvl
+        forward: Vec.filled<u64>(new_lvl.to_u64(), 0u64)
+        span: Vec.filled<u64>(new_lvl.to_u64(), 0u64)
+        backward: 0u64
+    }
+    let nid: u64 = if z.free_nodes.len() > 0u64 {
+        let fi = z.free_nodes.pop() ?? 0u64
+        z.nodes[fi] = move node
+        fi
+    } else {
+        let ni = z.nodes.len()
+        z.nodes.push(move node)
+        ni
+    }
+
+    for i in 0u64..new_lvl.to_u64() {
+        let u = update[i]
+        z.nodes[nid].forward[i] = z.nodes[u].forward[i]
+        z.nodes[u].forward[i] = nid
+        z.nodes[nid].span[i] = z.nodes[u].span[i] - (rank[0] - rank[i])
+        z.nodes[u].span[i] = (rank[0] - rank[i]) + 1u64
+    }
+    for i in new_lvl.to_u64()..z.level.to_u64() {
+        let u = update[i]
+        z.nodes[u].span[i] = z.nodes[u].span[i] + 1u64
+    }
+    let prev = update[0]
+    z.nodes[nid].backward = prev
+    let next0 = z.nodes[nid].forward[0]
+    if next0 != 0u64 {
+        z.nodes[next0].backward = nid
+    } else {
+        z.tail = nid
+    }
+    z.length = z.length + 1u64
+}
+
+priv fn zset_sl_delete(mut z: ZSetObj, score: f64, member: [u8]) -> bool {
+    let update = Vec.filled<u64>(SKIPLIST_MAXLEVEL.to_u64(), 0u64)
+    let x: u64 = 0u64
+    let lv = z.level
+    while lv > 0u32 {
+        let li = (lv - 1u32).to_u64()
+        loop {
+            let nx = z.nodes[x].forward[li]
+            if nx == 0u64 { break }
+            if zset_less(z.nodes[nx].score, z.nodes[nx].member.raw.view_of(), score, member) {
+                x = nx
+            } else {
+                break
+            }
+        }
+        update[li] = x
+        lv = lv - 1u32
+    }
+    let target = z.nodes[x].forward[0]
+    if target == 0u64 || z.nodes[target].score != score || !bytes_equal(z.nodes[target].member.raw.view_of(), member) {
+        return false
+    }
+    for i in 0u64..z.level.to_u64() {
+        let u = update[i]
+        if z.nodes[u].forward[i] == target {
+            z.nodes[u].span[i] = z.nodes[u].span[i] + z.nodes[target].span[i] - 1u64
+            z.nodes[u].forward[i] = z.nodes[target].forward[i]
+        } else {
+            z.nodes[u].span[i] = z.nodes[u].span[i] - 1u64
+        }
+    }
+    let next0 = z.nodes[target].forward[0]
+    if next0 != 0u64 {
+        z.nodes[next0].backward = z.nodes[target].backward
+    } else {
+        z.tail = z.nodes[target].backward
+    }
+    while z.level > 1u32 && z.nodes[0].forward[(z.level - 1u32).to_u64()] == 0u64 {
+        z.level = z.level - 1u32
+    }
+    z.nodes[target].alive = false
+    z.nodes[target].member = Key.from_str("")
+    z.free_nodes.push(target)
+    z.length = z.length - 1u64
+    true
+}
+
+priv fn zset_sl_rank(z: ZSetObj, score: f64, member: [u8]) -> Option<u64> {
+    let rank: u64 = 0u64
+    let x: u64 = 0u64
+    let lv = z.level
+    while lv > 0u32 {
+        let li = (lv - 1u32).to_u64()
+        loop {
+            let nx = z.nodes[x].forward[li]
+            if nx == 0u64 { break }
+            let ns = z.nodes[nx].score
+            let nm = z.nodes[nx].member.raw.view_of()
+            if ns < score || (ns == score && bytes_cmp(nm, member) <= 0i8) {
+                rank = rank + z.nodes[x].span[li]
+                x = nx
+            } else {
+                break
+            }
+        }
+        if x != 0u64 && z.nodes[x].score == score && bytes_equal(z.nodes[x].member.raw.view_of(), member) {
+            return .Some(rank - 1u64)
+        }
+        lv = lv - 1u32
+    }
+    .None
+}
+
+priv fn zset_node_at_rank(z: ZSetObj, target_rank_1based: u64) -> u64 {
+    let traversed: u64 = 0u64
+    let x: u64 = 0u64
+    let lv = z.level
+    while lv > 0u32 {
+        let li = (lv - 1u32).to_u64()
+        loop {
+            let nx = z.nodes[x].forward[li]
+            if nx == 0u64 || traversed + z.nodes[x].span[li] > target_rank_1based { break }
+            traversed = traversed + z.nodes[x].span[li]
+            x = nx
+        }
+        if traversed == target_rank_1based { return x }
+        lv = lv - 1u32
+    }
+    0u64
+}
+
+@derive(Copy)
+pub struct ZAddOptions {
+    pub nx: bool = false
+    pub xx: bool = false
+    pub gt: bool = false
+    pub lt: bool = false
+    pub ch: bool = false
+    pub incr: bool = false
+}
+
+@derive(Copy)
+pub struct ScoreBound {
+    pub value: f64
+    pub exclusive: bool
+}
+
+pub enum LexBound {
+    NegInf
+    PosInf
+    Exact { data: std.bytes.Bytes, exclusive: bool }
+}
+
+@derive(Copy)
+pub enum ZAddOutcome {
+    Count { value: i64 }
+    IncrScore { value: f64 }
+    IncrNull
+    WrongType
+    NanResult
+}
+
+@derive(Copy)
+pub enum ZIntOutcome {
+    Ok { value: i64 }
+    WrongType
+}
+
+@derive(Copy)
+pub enum ZScoreOutcome {
+    Hit { value: f64 }
+    Miss
+    WrongType
+}
+
+@derive(Copy)
+pub enum ZRankOutcome {
+    Hit { rank: i64, score: f64 }
+    Miss
+    WrongType
+}
+
+pub enum ZRangeOutcome {
+    Ok { items: Vec<(std.bytes.Bytes, f64)> }
+    WrongType
+}
+
+pub enum ZScanOutcome {
+    Ok { next_cursor: u64, items: Vec<(std.bytes.Bytes, f64)> }
+    WrongType
+}
+
+priv fn score_gte(s: f64, b: ScoreBound) -> bool {
+    if b.exclusive { s > b.value } else { s >= b.value }
+}
+
+priv fn score_lte(s: f64, b: ScoreBound) -> bool {
+    if b.exclusive { s < b.value } else { s <= b.value }
+}
+
+priv fn lex_gte(m: [u8], b: LexBound) -> bool {
+    match b {
+        .NegInf => true
+        .PosInf => false
+        .Exact { data, exclusive } => {
+            let c = bytes_cmp(m, data.view_of())
+            if exclusive { c > 0i8 } else { c >= 0i8 }
+        }
+    }
+}
+
+priv fn lex_lte(m: [u8], b: LexBound) -> bool {
+    match b {
+        .NegInf => false
+        .PosInf => true
+        .Exact { data, exclusive } => {
+            let c = bytes_cmp(m, data.view_of())
+            if exclusive { c < 0i8 } else { c <= 0i8 }
+        }
+    }
+}
+
+pub fn Store.zadd(
+    mut s: Store,
+    db_idx: u64,
+    move key: Key,
+    entries: [(f64, std.bytes.Bytes)],
+    options: ZAddOptions,
+    now_ms: i64,
+) -> ZAddOutcome {
+    let existing = lookup_live(mut s, db_idx, key, now_ms)
+    if existing is .Some(idx) {
+        if !(s.dbs[db_idx].slots[idx].val is .ZSet { .. }) { return .WrongType }
+    } else if options.xx {
+        return if options.incr { .IncrNull } else { .Count { value: 0i64 } }
+    }
+    let z = if existing is .Some(idx) {
+        let old = std.mem.replace(mut s.dbs[db_idx].slots[idx].val, .String { data: std.bytes.Bytes.new() })
+        match move old {
+            .ZSet { obj } => move obj
+            _ => ZSetObj.new()
+        }
+    } else {
+        ZSetObj.new()
+    }
+
+    let added: i64 = 0i64
+    let changed: i64 = 0i64
+    let last_score: f64 = 0.0
+    let incr_applied = false
+
+    for entry in entries {
+        let raw_score = entry.0
+        let mk = Key.from_slice(entry.1.view_of())
+        let cur_opt = z.dict.get_cloned(mk)
+        if cur_opt is .Some(cur_score) {
+            if options.nx { continue }
+            let target_score = if options.incr { cur_score + raw_score } else { raw_score }
+            if target_score != target_score {
+                if existing is .Some(idx) { s.dbs[db_idx].slots[idx].val = .ZSet { obj: move z } }
+                return .NanResult
+            }
+            let norm = if target_score == 0.0 { 0.0 } else { target_score }
+            if options.gt && !(norm > cur_score) { continue }
+            if options.lt && !(norm < cur_score) { continue }
+            if norm != cur_score {
+                let _ = zset_sl_delete(mut z, cur_score, mk.raw.view_of())
+                zset_sl_insert(mut z, norm, mk.clone())
+                let _ = z.dict.insert(move mk, norm)
+                changed = changed + 1i64
+            }
+            last_score = norm
+            incr_applied = true
+        } else {
+            if options.xx { continue }
+            if raw_score != raw_score {
+                if existing is .Some(idx) { s.dbs[db_idx].slots[idx].val = .ZSet { obj: move z } }
+                return .NanResult
+            }
+            let norm = if raw_score == 0.0 { 0.0 } else { raw_score }
+            zset_sl_insert(mut z, norm, mk.clone())
+            let _ = z.dict.insert(move mk, norm)
+            added = added + 1i64
+            changed = changed + 1i64
+            last_score = norm
+            incr_applied = true
+        }
+    }
+
+    let is_empty = z.length == 0u64
+    if existing is .Some(idx) {
+        s.dbs[db_idx].slots[idx].val = .ZSet { obj: move z }
+        if is_empty {
+            remove_slot(mut s.dbs[db_idx], idx)
+        } else if changed > 0i64 {
+            s.dbs[db_idx].slots[idx].version = next_version(mut s)
+            s.dbs[db_idx].slots[idx].lru_ms = now_ms
+        }
+    } else if !is_empty {
+        let _ = insert_new_slot(mut s, db_idx, move key, .ZSet { obj: move z }, false, 0i64, now_ms)
+    }
+
+    if options.incr {
+        if incr_applied { .IncrScore { value: last_score } } else { .IncrNull }
+    } else {
+        .Count { value: if options.ch { changed } else { added } }
+    }
+}
+
+pub fn Store.zrem(mut s: Store, db_idx: u64, key: Key, members: [std.bytes.Bytes], now_ms: i64) -> ZIntOutcome {
+    let .Some(idx) = lookup_live(mut s, db_idx, key, now_ms) else { return .Ok { value: 0i64 } }
+    if !(s.dbs[db_idx].slots[idx].val is .ZSet { .. }) { return .WrongType }
+    let old = std.mem.replace(mut s.dbs[db_idx].slots[idx].val, .String { data: std.bytes.Bytes.new() })
+    let z = match move old {
+        .ZSet { obj } => move obj
+        _ => ZSetObj.new()
+    }
+    let removed: i64 = 0i64
+    for m in members {
+        let mk = Key.from_slice(m.view_of())
+        if z.dict.remove(mk) is .Some(sc) {
+            let _ = zset_sl_delete(mut z, sc, m.view_of())
+            removed = removed + 1i64
+        }
+    }
+    let empty = z.length == 0u64
+    s.dbs[db_idx].slots[idx].val = .ZSet { obj: move z }
+    if empty {
+        remove_slot(mut s.dbs[db_idx], idx)
+    } else if removed > 0i64 {
+        s.dbs[db_idx].slots[idx].version = next_version(mut s)
+        s.dbs[db_idx].slots[idx].lru_ms = now_ms
+    }
+    .Ok { value: removed }
+}
+
+pub fn Store.zscore(mut s: Store, db_idx: u64, key: Key, member: [u8], now_ms: i64) -> ZScoreOutcome {
+    let .Some(idx) = lookup_live(mut s, db_idx, key, now_ms) else { return .Miss }
+    match s.dbs[db_idx].slots[idx].val {
+        .ZSet { obj } => {
+            match obj.dict.get_cloned(Key.from_slice(member)) {
+                .Some(sc) => .Hit { value: sc }
+                .None => .Miss
+            }
+        }
+        _ => .WrongType
+    }
+}
+
+pub fn Store.zcard(mut s: Store, db_idx: u64, key: Key, now_ms: i64) -> ZIntOutcome {
+    let .Some(idx) = lookup_live(mut s, db_idx, key, now_ms) else { return .Ok { value: 0i64 } }
+    match s.dbs[db_idx].slots[idx].val {
+        .ZSet { obj } => .Ok { value: obj.length.to_i64() }
+        _ => .WrongType
+    }
+}
+
+pub fn Store.zrank(mut s: Store, db_idx: u64, key: Key, member: [u8], rev: bool, now_ms: i64) -> ZRankOutcome {
+    let .Some(idx) = lookup_live(mut s, db_idx, key, now_ms) else { return .Miss }
+    match s.dbs[db_idx].slots[idx].val {
+        .ZSet { obj } => {
+            let .Some(sc) = obj.dict.get_cloned(Key.from_slice(member)) else { return .Miss }
+            let .Some(r) = zset_sl_rank(obj, sc, member) else { return .Miss }
+            let out_r = if rev { (obj.length - 1u64 - r).to_i64() } else { r.to_i64() }
+            .Hit { rank: out_r, score: sc }
+        }
+        _ => .WrongType
+    }
+}
+
+pub fn Store.zrange_by_rank(
+    mut s: Store,
+    db_idx: u64,
+    key: Key,
+    start_raw: i64,
+    stop_raw: i64,
+    rev: bool,
+    now_ms: i64,
+) -> ZRangeOutcome {
+    let .Some(idx) = lookup_live(mut s, db_idx, key, now_ms) else { return .Ok { items: [] } }
+    match s.dbs[db_idx].slots[idx].val {
+        .ZSet { obj } => {
+            let len = obj.length.to_i64()
+            if len == 0i64 { return .Ok { items: [] } }
+            let start = if start_raw < 0i64 { len + start_raw } else { start_raw }
+            let stop = if stop_raw < 0i64 { len + stop_raw } else { stop_raw }
+            if start < 0i64 { start = 0i64 }
+            if stop >= len { stop = len - 1i64 }
+            if start > stop || start >= len { return .Ok { items: [] } }
+            let count = (stop - start + 1i64).to_u64()
+            let out = Vec.with_capacity<(std.bytes.Bytes, f64)>(count)
+            let cur: u64 = if rev {
+                zset_node_at_rank(obj, (len - start).to_u64())
+            } else {
+                zset_node_at_rank(obj, (start + 1i64).to_u64())
+            }
+            for _ in 0u64..count {
+                if cur == 0u64 { break }
+                out.push((obj.nodes[cur].member.raw.clone(), obj.nodes[cur].score))
+                cur = if rev { obj.nodes[cur].backward } else { obj.nodes[cur].forward[0] }
+            }
+            .Ok { items: move out }
+        }
+        _ => .WrongType
+    }
+}
+
+pub fn Store.zrange_by_score(
+    mut s: Store,
+    db_idx: u64,
+    key: Key,
+    min_b: ScoreBound,
+    max_b: ScoreBound,
+    rev: bool,
+    offset: u64,
+    limit: Option<u64>,
+    now_ms: i64,
+) -> ZRangeOutcome {
+    let .Some(idx) = lookup_live(mut s, db_idx, key, now_ms) else { return .Ok { items: [] } }
+    match s.dbs[db_idx].slots[idx].val {
+        .ZSet { obj } => {
+            let all: Vec<(std.bytes.Bytes, f64)> = []
+            let cur = if rev { obj.tail } else { obj.nodes[0].forward[0] }
+            while cur != 0u64 {
+                let sc = obj.nodes[cur].score
+                if score_gte(sc, min_b) && score_lte(sc, max_b) {
+                    all.push((obj.nodes[cur].member.raw.clone(), sc))
+                }
+                cur = if rev { obj.nodes[cur].backward } else { obj.nodes[cur].forward[0] }
+            }
+            let out: Vec<(std.bytes.Bytes, f64)> = []
+            if offset < all.len() {
+                let max_n = match limit {
+                    .Some(l) => l
+                    .None => all.len() - offset
+                }
+                let end = if offset + max_n < all.len() { offset + max_n } else { all.len() }
+                for i in offset..end {
+                    out.push((all[i].0.clone(), all[i].1))
+                }
+            }
+            .Ok { items: move out }
+        }
+        _ => .WrongType
+    }
+}
+
+pub fn Store.zrange_by_lex(
+    mut s: Store,
+    db_idx: u64,
+    key: Key,
+    min_b: LexBound,
+    max_b: LexBound,
+    rev: bool,
+    offset: u64,
+    limit: Option<u64>,
+    now_ms: i64,
+) -> ZRangeOutcome {
+    let .Some(idx) = lookup_live(mut s, db_idx, key, now_ms) else { return .Ok { items: [] } }
+    match s.dbs[db_idx].slots[idx].val {
+        .ZSet { obj } => {
+            let all: Vec<(std.bytes.Bytes, f64)> = []
+            let cur = if rev { obj.tail } else { obj.nodes[0].forward[0] }
+            while cur != 0u64 {
+                let mv = obj.nodes[cur].member.raw.view_of()
+                if lex_gte(mv, min_b) && lex_lte(mv, max_b) {
+                    all.push((obj.nodes[cur].member.raw.clone(), obj.nodes[cur].score))
+                }
+                cur = if rev { obj.nodes[cur].backward } else { obj.nodes[cur].forward[0] }
+            }
+            let out: Vec<(std.bytes.Bytes, f64)> = []
+            if offset < all.len() {
+                let max_n = match limit {
+                    .Some(l) => l
+                    .None => all.len() - offset
+                }
+                let end = if offset + max_n < all.len() { offset + max_n } else { all.len() }
+                for i in offset..end {
+                    out.push((all[i].0.clone(), all[i].1))
+                }
+            }
+            .Ok { items: move out }
+        }
+        _ => .WrongType
+    }
+}
+
+pub fn Store.zpop(mut s: Store, db_idx: u64, key: Key, max_side: bool, count: u64, now_ms: i64) -> ZRangeOutcome {
+    let .Some(idx) = lookup_live(mut s, db_idx, key, now_ms) else { return .Ok { items: [] } }
+    if !(s.dbs[db_idx].slots[idx].val is .ZSet { .. }) { return .WrongType }
+    let old = std.mem.replace(mut s.dbs[db_idx].slots[idx].val, .String { data: std.bytes.Bytes.new() })
+    let z = match move old {
+        .ZSet { obj } => move obj
+        _ => ZSetObj.new()
+    }
+    let out: Vec<(std.bytes.Bytes, f64)> = []
+    for _ in 0u64..count {
+        let nid = if max_side { z.tail } else { z.nodes[0].forward[0] }
+        if nid == 0u64 { break }
+        let mem = z.nodes[nid].member.raw.clone()
+        let sc = z.nodes[nid].score
+        let _ = z.dict.remove(Key.from_slice(mem.view_of()))
+        let _ = zset_sl_delete(mut z, sc, mem.view_of())
+        out.push((move mem, sc))
+    }
+    let empty = z.length == 0u64
+    s.dbs[db_idx].slots[idx].val = .ZSet { obj: move z }
+    if empty {
+        remove_slot(mut s.dbs[db_idx], idx)
+    } else if out.len() > 0u64 {
+        s.dbs[db_idx].slots[idx].version = next_version(mut s)
+        s.dbs[db_idx].slots[idx].lru_ms = now_ms
+    }
+    .Ok { items: move out }
+}
+
+pub fn Store.zscan(
+    mut s: Store,
+    db_idx: u64,
+    key: Key,
+    cursor: u64,
+    pattern: Option<[u8]>,
+    count_hint: u64,
+    now_ms: i64,
+) -> ZScanOutcome {
+    match s.zrange_by_rank(db_idx, key, 0i64, -1i64, false, now_ms) {
+        .WrongType => .WrongType
+        .Ok { items } => {
+            let limit = if count_hint == 0u64 { 10u64 } else { count_hint }
+            let out: Vec<(std.bytes.Bytes, f64)> = []
+            if cursor >= items.len() { return .Ok { next_cursor: 0u64, items: move out } }
+            let i = cursor
+            while i < items.len() && out.len() < limit {
+                let ok = match pattern {
+                    .Some(pat) => glob_match(pat, items[i].0.view_of())
+                    .None => true
+                }
+                if ok { out.push((items[i].0.clone(), items[i].1)) }
+                i = i + 1u64
+            }
+            let next_c: u64 = if i >= items.len() { 0u64 } else { i }
+            .Ok { next_cursor: next_c, items: move out }
+        }
+    }
+}
+
+/// Set algebra over ZSets/Sets: op = 0 (INTER), 1 (UNION), 2 (DIFF); agg = 0 (SUM), 1 (MIN), 2 (MAX).
+pub fn Store.zset_algebra(
+    mut s: Store,
+    db_idx: u64,
+    keys: [std.bytes.Bytes],
+    weights: [f64],
+    op: u8,
+    agg: u8,
+    now_ms: i64,
+) -> ZRangeOutcome {
+    if keys.len() == 0u64 { return .Ok { items: [] } }
+    let maps: Vec<std.Map<Key, f64>> = []
+    for ki in 0u64..keys.len() {
+        let k = Key.from_slice(keys[ki].view_of())
+        let w: f64 = if ki < weights.len() { weights[ki] } else { 1.0 }
+        let m = std.Map.new<Key, f64>()
+        if lookup_live(mut s, db_idx, k, now_ms) is .Some(idx) {
+            match s.dbs[db_idx].slots[idx].val {
+                .ZSet { obj } => {
+                    for e in obj.dict.entries() {
+                        let prod = e.1 * w
+                        let sc = if prod != prod { 0.0 } else { prod }
+                        let _ = m.insert(e.0.clone(), sc)
+                    }
+                }
+                .Set { obj } => {
+                    for e in obj.members.entries() {
+                        let _ = m.insert(e.0.clone(), w)
+                    }
+                }
+                _ => return .WrongType
+            }
+        }
+        maps.push(move m)
+    }
+
+    let tmp = ZSetObj.new()
+    if op == 0u8 {
+        // INTER
+        for e in maps[0].entries() {
+            let acc = e.1
+            let ok = for i in 1u64..maps.len() {
+                if maps[i].get_cloned(e.0) is .Some(sc) {
+                    if agg == 0u8 { acc = acc + sc }
+                    else if agg == 1u8 { if sc < acc { acc = sc } }
+                    else { if sc > acc { acc = sc } }
+                } else {
+                    break false
+                }
+            } else {
+                true
+            }
+            if ok {
+                let norm = if acc != acc || acc == 0.0 { 0.0 } else { acc }
+                zset_sl_insert(mut tmp, norm, e.0.clone())
+            }
+        }
+    } else if op == 1u8 {
+        // UNION
+        let combined = std.Map.new<Key, f64>()
+        for m in maps {
+            for e in m.entries() {
+                if combined.get_cloned(e.0) is .Some(prev) {
+                    let next_s = if agg == 0u8 { prev + e.1 }
+                        else if agg == 1u8 { if e.1 < prev { e.1 } else { prev } }
+                        else { if e.1 > prev { e.1 } else { prev } }
+                    let _ = combined.insert(e.0.clone(), next_s)
+                } else {
+                    let _ = combined.insert(e.0.clone(), e.1)
+                }
+            }
+        }
+        for e in combined.entries() {
+            let norm = if e.1 != e.1 || e.1 == 0.0 { 0.0 } else { e.1 }
+            zset_sl_insert(mut tmp, norm, e.0.clone())
+        }
+    } else {
+        // DIFF (first minus rest)
+        for e in maps[0].entries() {
+            let excluded = for i in 1u64..maps.len() {
+                if maps[i].contains(e.0) { break true }
+            } else {
+                false
+            }
+            if !excluded {
+                let norm = if e.1 != e.1 || e.1 == 0.0 { 0.0 } else { e.1 }
+                zset_sl_insert(mut tmp, norm, e.0.clone())
+            }
+        }
+    }
+
+    let out = Vec.with_capacity<(std.bytes.Bytes, f64)>(tmp.length)
+    let cur = tmp.nodes[0].forward[0]
+    while cur != 0u64 {
+        out.push((tmp.nodes[cur].member.raw.clone(), tmp.nodes[cur].score))
+        cur = tmp.nodes[cur].forward[0]
+    }
+    .Ok { items: move out }
+}

@@ -51,7 +51,8 @@ if [ -z "$TCLSH" ]; then
 fi
 
 cd "$VALKEY_DIR"
+TAGS="${VALKEY_TCL_TAGS:--needs:repl -needs:debug -needs:save -cluster -external:skip}"
 for t in "${TESTS[@]}"; do
   echo "=== Running Valkey Tcl suite (${TCLSH}): ${t} against bloodkey:${PORT} ==="
-  "$TCLSH" tests/test_helper.tcl --host 127.0.0.1 --port "$PORT" --single "$t" --dont-clean || true
+  "$TCLSH" tests/test_helper.tcl --host 127.0.0.1 --port "$PORT" --single "$t" --tags "$TAGS" --dont-clean || true
 done

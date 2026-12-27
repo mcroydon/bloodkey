@@ -1,0 +1,489 @@
+/// Sorted Set command handlers (ZADD, ZREM, ZSCORE, ZMSCORE, ZCARD, ZCOUNT, ZINCRBY, ZRANK, ZRANGE, ZPOP, ZUNION/ZINTER/ZDIFF, ZSCAN, ZRANDMEMBER).
+namespace dispatch
+
+priv fn parse_score_bound(raw: [u8]) -> Option<store.ScoreBound> {
+    if raw.len() == 0u64 { return .None }
+    if raw[0] == 40u8 {
+        let .Some(v) = resp.parse_f64_valkey(raw[1u64..raw.len()]) else { return .None }
+        .Some(store.ScoreBound { value: v, exclusive: true })
+    } else {
+        let .Some(v) = resp.parse_f64_valkey(raw) else { return .None }
+        .Some(store.ScoreBound { value: v, exclusive: false })
+    }
+}
+
+priv fn parse_lex_bound(raw: [u8]) -> Option<store.LexBound> {
+    if raw.len() == 0u64 { return .None }
+    if raw.len() == 1u64 && raw[0] == 45u8 { return .Some(.NegInf) }
+    if raw.len() == 1u64 && raw[0] == 43u8 { return .Some(.PosInf) }
+    if raw[0] == 91u8 || raw[0] == 40u8 {
+        let b = std.bytes.Bytes.with_capacity(raw.len() - 1u64)
+        b.push_bytes(raw[1u64..raw.len()])
+        .Some(.Exact { data: move b, exclusive: raw[0] == 40u8 })
+    } else {
+        .None
+    }
+}
+
+priv fn encode_zrange_items(mut out: std.bytes.Bytes, items: [(std.bytes.Bytes, f64)], with_scores: bool, proto: resp.Protocol) {
+    if with_scores && proto == .Resp3 {
+        resp.encode_array_header(mut out, items.len())
+        for pair in items {
+            resp.encode_array_header(mut out, 2u64)
+            resp.encode_bulk_slice(mut out, pair.0.view_of())
+            resp.encode_value(mut out, .Double { value: pair.1 }, proto)
+        }
+    } else if with_scores {
+        resp.encode_array_header(mut out, items.len() * 2u64)
+        for pair in items {
+            resp.encode_bulk_slice(mut out, pair.0.view_of())
+            resp.encode_bulk_str(mut out, resp.format_f64_resp(pair.1))
+        }
+    } else {
+        resp.encode_array_header(mut out, items.len())
+        for pair in items {
+            resp.encode_bulk_slice(mut out, pair.0.view_of())
+        }
+    }
+}
+
+priv fn handle_zadd(mut st: store.Store, sess: Session, args: [std.bytes.Bytes], now_ms: i64, mut out: std.bytes.Bytes) {
+    if args.len() < 4u64 { err_arity(mut out, "zadd"); return }
+    let opts = store.ZAddOptions {}
+    let i: u64 = 2u64
+    while i < args.len() {
+        let tok = args[i].view_of()
+        if resp.bytes_eq_ascii_ci(tok, "NX") { opts.nx = true; i = i + 1u64 }
+        else if resp.bytes_eq_ascii_ci(tok, "XX") { opts.xx = true; i = i + 1u64 }
+        else if resp.bytes_eq_ascii_ci(tok, "GT") { opts.gt = true; i = i + 1u64 }
+        else if resp.bytes_eq_ascii_ci(tok, "LT") { opts.lt = true; i = i + 1u64 }
+        else if resp.bytes_eq_ascii_ci(tok, "CH") { opts.ch = true; i = i + 1u64 }
+        else if resp.bytes_eq_ascii_ci(tok, "INCR") { opts.incr = true; i = i + 1u64 }
+        else { break }
+    }
+    if opts.nx && opts.xx {
+        resp.encode_error(mut out, "ERR XX and NX options at the same time are not compatible")
+        return
+    }
+    if (opts.gt && opts.lt) || (opts.nx && (opts.gt || opts.lt)) {
+        resp.encode_error(mut out, "ERR GT, LT, and/or NX options at the same time are not compatible")
+        return
+    }
+    let rem = args.len() - i
+    if rem == 0u64 || (rem % 2u64) != 0u64 { err_syntax(mut out); return }
+    if opts.incr && rem != 2u64 {
+        resp.encode_error(mut out, "ERR INCR option supports a single increment-element pair")
+        return
+    }
+    let pairs: Vec<(f64, std.bytes.Bytes)> = []
+    while i + 1u64 < args.len() {
+        let .Some(sc) = resp.parse_f64_valkey(args[i].view_of()) else { err_not_float(mut out); return }
+        pairs.push((sc, args[i + 1u64].clone()))
+        i = i + 2u64
+    }
+    match st.zadd(sess.db, store.Key.from_slice(args[1].view_of()), pairs.view_of(), opts, now_ms) {
+        .WrongType => err_wrongtype(mut out)
+        .NanResult => resp.encode_error(mut out, "ERR resulting score is not a number (NaN)")
+        .Count { value } => resp.encode_int(mut out, value)
+        .IncrScore { value } => resp.encode_value(mut out, .Double { value }, sess.proto)
+        .IncrNull => resp.encode_null(mut out, sess.proto)
+    }
+}
+
+priv fn handle_zrange(mut st: store.Store, sess: Session, args: [std.bytes.Bytes], store_dst: bool, now_ms: i64, mut out: std.bytes.Bytes) {
+    let min_args: u64 = if store_dst { 5u64 } else { 4u64 }
+    if args.len() < min_args { err_arity(mut out, if store_dst { "zrangestore" } else { "zrange" }); return }
+    let key_idx: u64 = if store_dst { 2u64 } else { 1u64 }
+    let s_idx = key_idx + 1u64
+    let e_idx = key_idx + 2u64
+    let by_score = false
+    let by_lex = false
+    let rev = false
+    let with_scores = false
+    let offset: u64 = 0u64
+    let limit: Option<u64> = .None
+
+    let i = key_idx + 3u64
+    while i < args.len() {
+        let tok = args[i].view_of()
+        if resp.bytes_eq_ascii_ci(tok, "BYSCORE") { by_score = true; i = i + 1u64 }
+        else if resp.bytes_eq_ascii_ci(tok, "BYLEX") { by_lex = true; i = i + 1u64 }
+        else if resp.bytes_eq_ascii_ci(tok, "REV") { rev = true; i = i + 1u64 }
+        else if resp.bytes_eq_ascii_ci(tok, "WITHSCORES") && !store_dst { with_scores = true; i = i + 1u64 }
+        else if resp.bytes_eq_ascii_ci(tok, "LIMIT") {
+            if i + 2u64 >= args.len() { err_syntax(mut out); return }
+            let .Some(o) = resp.parse_i64_strict(args[i + 1u64].view_of()) else { err_not_int(mut out); return }
+            let .Some(c) = resp.parse_i64_strict(args[i + 2u64].view_of()) else { err_not_int(mut out); return }
+            offset = if o < 0i64 { 0u64 } else { o.to_u64() }
+            limit = if c < 0i64 { .None } else { .Some(c.to_u64()) }
+            i = i + 3u64
+        } else {
+            err_syntax(mut out)
+            return
+        }
+    }
+    if by_score && by_lex { err_syntax(mut out); return }
+
+    let key = store.Key.from_slice(args[key_idx].view_of())
+    let res = if by_score {
+        let b1 = if rev { args[e_idx].view_of() } else { args[s_idx].view_of() }
+        let b2 = if rev { args[s_idx].view_of() } else { args[e_idx].view_of() }
+        let .Some(min_b) = parse_score_bound(b1) else { resp.encode_error(mut out, "ERR min or max is not a float"); return }
+        let .Some(max_b) = parse_score_bound(b2) else { resp.encode_error(mut out, "ERR min or max is not a float"); return }
+        st.zrange_by_score(sess.db, key, min_b, max_b, rev, offset, limit, now_ms)
+    } else if by_lex {
+        let b1 = if rev { args[e_idx].view_of() } else { args[s_idx].view_of() }
+        let b2 = if rev { args[s_idx].view_of() } else { args[e_idx].view_of() }
+        let .Some(min_b) = parse_lex_bound(b1) else { resp.encode_error(mut out, "ERR min or max not valid string range item"); return }
+        let .Some(max_b) = parse_lex_bound(b2) else { resp.encode_error(mut out, "ERR min or max not valid string range item"); return }
+        st.zrange_by_lex(sess.db, key, min_b, max_b, rev, offset, limit, now_ms)
+    } else {
+        let .Some(s0) = resp.parse_i64_strict(args[s_idx].view_of()) else { err_not_int(mut out); return }
+        let .Some(e0) = resp.parse_i64_strict(args[e_idx].view_of()) else { err_not_int(mut out); return }
+        st.zrange_by_rank(sess.db, key, s0, e0, rev, now_ms)
+    }
+
+    match res {
+        .WrongType => err_wrongtype(mut out)
+        .Ok { items } => {
+            if store_dst {
+                let dst = store.Key.from_slice(args[1].view_of())
+                let _ = st.del_key(sess.db, dst, now_ms)
+                let cnt = items.len().to_i64()
+                if items.len() > 0u64 {
+                    let entries = Vec.with_capacity<(f64, std.bytes.Bytes)>(items.len())
+                    for p in items { entries.push((p.1, p.0.clone())) }
+                    let _ = st.zadd(sess.db, move dst, entries.view_of(), store.ZAddOptions {}, now_ms)
+                }
+                resp.encode_int(mut out, cnt)
+            } else {
+                encode_zrange_items(mut out, items.view_of(), with_scores, sess.proto)
+            }
+        }
+    }
+}
+
+priv fn handle_zrange_legacy_score(mut st: store.Store, sess: Session, args: [std.bytes.Bytes], rev: bool, now_ms: i64, mut out: std.bytes.Bytes) {
+    if args.len() < 4u64 { err_arity(mut out, if rev { "zrevrangebyscore" } else { "zrangebyscore" }); return }
+    let b1 = if rev { args[3].view_of() } else { args[2].view_of() }
+    let b2 = if rev { args[2].view_of() } else { args[3].view_of() }
+    let .Some(min_b) = parse_score_bound(b1) else { resp.encode_error(mut out, "ERR min or max is not a float"); return }
+    let .Some(max_b) = parse_score_bound(b2) else { resp.encode_error(mut out, "ERR min or max is not a float"); return }
+    let with_scores = false
+    let offset: u64 = 0u64
+    let limit: Option<u64> = .None
+    let i: u64 = 4u64
+    while i < args.len() {
+        let tok = args[i].view_of()
+        if resp.bytes_eq_ascii_ci(tok, "WITHSCORES") { with_scores = true; i = i + 1u64 }
+        else if resp.bytes_eq_ascii_ci(tok, "LIMIT") {
+            if i + 2u64 >= args.len() { err_syntax(mut out); return }
+            let .Some(o) = resp.parse_i64_strict(args[i + 1u64].view_of()) else { err_not_int(mut out); return }
+            let .Some(c) = resp.parse_i64_strict(args[i + 2u64].view_of()) else { err_not_int(mut out); return }
+            offset = if o < 0i64 { 0u64 } else { o.to_u64() }
+            limit = if c < 0i64 { .None } else { .Some(c.to_u64()) }
+            i = i + 3u64
+        } else { err_syntax(mut out); return }
+    }
+    match st.zrange_by_score(sess.db, store.Key.from_slice(args[1].view_of()), min_b, max_b, rev, offset, limit, now_ms) {
+        .WrongType => err_wrongtype(mut out)
+        .Ok { items } => encode_zrange_items(mut out, items.view_of(), with_scores, sess.proto)
+    }
+}
+
+priv fn handle_zrange_legacy_lex(mut st: store.Store, sess: Session, args: [std.bytes.Bytes], rev: bool, now_ms: i64, mut out: std.bytes.Bytes) {
+    if args.len() < 4u64 { err_arity(mut out, if rev { "zrevrangebylex" } else { "zrangebylex" }); return }
+    let b1 = if rev { args[3].view_of() } else { args[2].view_of() }
+    let b2 = if rev { args[2].view_of() } else { args[3].view_of() }
+    let .Some(min_b) = parse_lex_bound(b1) else { resp.encode_error(mut out, "ERR min or max not valid string range item"); return }
+    let .Some(max_b) = parse_lex_bound(b2) else { resp.encode_error(mut out, "ERR min or max not valid string range item"); return }
+    let offset: u64 = 0u64
+    let limit: Option<u64> = .None
+    let i: u64 = 4u64
+    while i < args.len() {
+        if resp.bytes_eq_ascii_ci(args[i].view_of(), "LIMIT") {
+            if i + 2u64 >= args.len() { err_syntax(mut out); return }
+            let .Some(o) = resp.parse_i64_strict(args[i + 1u64].view_of()) else { err_not_int(mut out); return }
+            let .Some(c) = resp.parse_i64_strict(args[i + 2u64].view_of()) else { err_not_int(mut out); return }
+            offset = if o < 0i64 { 0u64 } else { o.to_u64() }
+            limit = if c < 0i64 { .None } else { .Some(c.to_u64()) }
+            i = i + 3u64
+        } else { err_syntax(mut out); return }
+    }
+    match st.zrange_by_lex(sess.db, store.Key.from_slice(args[1].view_of()), min_b, max_b, rev, offset, limit, now_ms) {
+        .WrongType => err_wrongtype(mut out)
+        .Ok { items } => encode_zrange_items(mut out, items.view_of(), false, sess.proto)
+    }
+}
+
+priv fn handle_zremrange(mut st: store.Store, sess: Session, args: [std.bytes.Bytes], mode: u8, now_ms: i64, mut out: std.bytes.Bytes) {
+    // mode: 0=BYRANK, 1=BYSCORE, 2=BYLEX
+    if args.len() != 4u64 { err_arity(mut out, "zremrange"); return }
+    let key = store.Key.from_slice(args[1].view_of())
+    let found = if mode == 0u8 {
+        let .Some(s0) = resp.parse_i64_strict(args[2].view_of()) else { err_not_int(mut out); return }
+        let .Some(e0) = resp.parse_i64_strict(args[3].view_of()) else { err_not_int(mut out); return }
+        st.zrange_by_rank(sess.db, key, s0, e0, false, now_ms)
+    } else if mode == 1u8 {
+        let .Some(min_b) = parse_score_bound(args[2].view_of()) else { resp.encode_error(mut out, "ERR min or max is not a float"); return }
+        let .Some(max_b) = parse_score_bound(args[3].view_of()) else { resp.encode_error(mut out, "ERR min or max is not a float"); return }
+        st.zrange_by_score(sess.db, key, min_b, max_b, false, 0u64, .None, now_ms)
+    } else {
+        let .Some(min_b) = parse_lex_bound(args[2].view_of()) else { resp.encode_error(mut out, "ERR min or max not valid string range item"); return }
+        let .Some(max_b) = parse_lex_bound(args[3].view_of()) else { resp.encode_error(mut out, "ERR min or max not valid string range item"); return }
+        st.zrange_by_lex(sess.db, key, min_b, max_b, false, 0u64, .None, now_ms)
+    }
+    match found {
+        .WrongType => err_wrongtype(mut out)
+        .Ok { items } => {
+            if items.len() == 0u64 {
+                resp.encode_int(mut out, 0i64)
+            } else {
+                let members = Vec.with_capacity<std.bytes.Bytes>(items.len())
+                for p in items { members.push(p.0.clone()) }
+                match st.zrem(sess.db, key, members.view_of(), now_ms) {
+                    .Ok { value } => resp.encode_int(mut out, value)
+                    .WrongType => err_wrongtype(mut out)
+                }
+            }
+        }
+    }
+}
+
+priv fn handle_zset_algebra(mut st: store.Store, sess: Session, args: [std.bytes.Bytes], op: u8, store_dst: bool, card_only: bool, now_ms: i64, mut out: std.bytes.Bytes) {
+    let nk_idx: u64 = if store_dst { 2u64 } else { 1u64 }
+    if args.len() <= nk_idx + 1u64 { err_arity(mut out, "zsetop"); return }
+    let .Some(nk) = resp.parse_i64_strict(args[nk_idx].view_of()) else { err_not_int(mut out); return }
+    if nk <= 0i64 {
+        if card_only {
+            resp.encode_error(mut out, "ERR numkeys should be greater than 0")
+        } else {
+            resp.encode_error(mut out, "ERR at least 1 input key is needed")
+        }
+        return
+    }
+    let keys_start = nk_idx + 1u64
+    let keys_end = keys_start + nk.to_u64()
+    if keys_end > args.len() { err_syntax(mut out); return }
+
+    let weights: Vec<f64> = []
+    let agg: u8 = 0u8
+    let with_scores = false
+    let limit: u64 = 0u64
+    let i = keys_end
+    while i < args.len() {
+        let tok = args[i].view_of()
+        if resp.bytes_eq_ascii_ci(tok, "WEIGHTS") && op != 2u8 && !card_only {
+            if i + nk.to_u64() >= args.len() { err_syntax(mut out); return }
+            for k in 0u64..nk.to_u64() {
+                let .Some(w) = resp.parse_f64_valkey(args[i + 1u64 + k].view_of()) else {
+                    resp.encode_error(mut out, "ERR weight value is not a float")
+                    return
+                }
+                weights.push(w)
+            }
+            i = i + 1u64 + nk.to_u64()
+        } else if resp.bytes_eq_ascii_ci(tok, "AGGREGATE") && op != 2u8 && !card_only {
+            if i + 1u64 >= args.len() { err_syntax(mut out); return }
+            let a = args[i + 1u64].view_of()
+            if resp.bytes_eq_ascii_ci(a, "SUM") { agg = 0u8 }
+            else if resp.bytes_eq_ascii_ci(a, "MIN") { agg = 1u8 }
+            else if resp.bytes_eq_ascii_ci(a, "MAX") { agg = 2u8 }
+            else { err_syntax(mut out); return }
+            i = i + 2u64
+        } else if resp.bytes_eq_ascii_ci(tok, "WITHSCORES") && !store_dst && !card_only {
+            with_scores = true
+            i = i + 1u64
+        } else if resp.bytes_eq_ascii_ci(tok, "LIMIT") && card_only {
+            if i + 1u64 >= args.len() { err_syntax(mut out); return }
+            let .Some(lv) = resp.parse_i64_strict(args[i + 1u64].view_of()) else { err_not_int(mut out); return }
+            if lv < 0i64 { resp.encode_error(mut out, "ERR LIMIT can't be negative"); return }
+            limit = lv.to_u64()
+            i = i + 2u64
+        } else {
+            err_syntax(mut out)
+            return
+        }
+    }
+
+    match st.zset_algebra(sess.db, args[keys_start..keys_end], weights.view_of(), op, agg, now_ms) {
+        .WrongType => err_wrongtype(mut out)
+        .Ok { items } => {
+            if card_only {
+                let cnt = if limit > 0u64 && items.len() > limit { limit } else { items.len() }
+                resp.encode_int(mut out, cnt.to_i64())
+            } else if store_dst {
+                let dst = store.Key.from_slice(args[1].view_of())
+                let _ = st.del_key(sess.db, dst, now_ms)
+                let cnt = items.len().to_i64()
+                if items.len() > 0u64 {
+                    let entries = Vec.with_capacity<(f64, std.bytes.Bytes)>(items.len())
+                    for p in items { entries.push((p.1, p.0.clone())) }
+                    let _ = st.zadd(sess.db, move dst, entries.view_of(), store.ZAddOptions {}, now_ms)
+                }
+                resp.encode_int(mut out, cnt)
+            } else {
+                encode_zrange_items(mut out, items.view_of(), with_scores, sess.proto)
+            }
+        }
+    }
+}
+
+priv fn handle_zpop(mut st: store.Store, sess: Session, args: [std.bytes.Bytes], max_side: bool, now_ms: i64, mut out: std.bytes.Bytes) {
+    if args.len() < 2u64 || args.len() > 3u64 { err_arity(mut out, if max_side { "zpopmax" } else { "zpopmin" }); return }
+    let count: u64 = 1u64
+    if args.len() == 3u64 {
+        let .Some(c) = resp.parse_i64_strict(args[2].view_of()) else { err_not_int(mut out); return }
+        if c < 0i64 { resp.encode_error(mut out, "ERR value is out of range, must be positive"); return }
+        count = c.to_u64()
+    }
+    match st.zpop(sess.db, store.Key.from_slice(args[1].view_of()), max_side, count, now_ms) {
+        .WrongType => err_wrongtype(mut out)
+        .Ok { items } => encode_zrange_items(mut out, items.view_of(), true, sess.proto)
+    }
+}
+
+priv fn handle_zmpop(mut st: store.Store, sess: Session, args: [std.bytes.Bytes], now_ms: i64, mut out: std.bytes.Bytes) {
+    if args.len() < 4u64 { err_arity(mut out, "zmpop"); return }
+    let .Some(nk) = resp.parse_i64_strict(args[1].view_of()) else { err_not_int(mut out); return }
+    if nk <= 0i64 { resp.encode_error(mut out, "ERR numkeys should be greater than 0"); return }
+    let dir_idx = 2u64 + nk.to_u64()
+    if dir_idx >= args.len() { err_syntax(mut out); return }
+    let max_side = if resp.bytes_eq_ascii_ci(args[dir_idx].view_of(), "MAX") {
+        true
+    } else if resp.bytes_eq_ascii_ci(args[dir_idx].view_of(), "MIN") {
+        false
+    } else {
+        err_syntax(mut out)
+        return
+    }
+    let count: u64 = 1u64
+    if dir_idx + 1u64 < args.len() {
+        if dir_idx + 3u64 != args.len() || !resp.bytes_eq_ascii_ci(args[dir_idx + 1u64].view_of(), "COUNT") {
+            err_syntax(mut out)
+            return
+        }
+        let .Some(c) = resp.parse_i64_strict(args[dir_idx + 2u64].view_of()) else { err_not_int(mut out); return }
+        if c <= 0i64 { resp.encode_error(mut out, "ERR count should be greater than 0"); return }
+        count = c.to_u64()
+    }
+    for ki in 2u64..dir_idx {
+        match st.zpop(sess.db, store.Key.from_slice(args[ki].view_of()), max_side, count, now_ms) {
+            .WrongType => { err_wrongtype(mut out); return }
+            .Ok { items } => {
+                if items.len() > 0u64 {
+                    resp.encode_array_header(mut out, 2u64)
+                    resp.encode_bulk_slice(mut out, args[ki].view_of())
+                    resp.encode_array_header(mut out, items.len())
+                    for p in items {
+                        resp.encode_array_header(mut out, 2u64)
+                        resp.encode_bulk_slice(mut out, p.0.view_of())
+                        resp.encode_value(mut out, .Double { value: p.1 }, sess.proto)
+                    }
+                    return
+                }
+            }
+        }
+    }
+    resp.encode_null_array(mut out, sess.proto)
+}
+
+priv fn handle_zscan(mut st: store.Store, sess: Session, args: [std.bytes.Bytes], now_ms: i64, mut out: std.bytes.Bytes) {
+    if args.len() < 3u64 { err_arity(mut out, "zscan"); return }
+    let .Some(cur_i) = resp.parse_i64_strict(args[2].view_of()) else {
+        resp.encode_error(mut out, "ERR invalid cursor")
+        return
+    }
+    if cur_i < 0i64 { resp.encode_error(mut out, "ERR invalid cursor"); return }
+    let match_idx: Option<u64> = .None
+    let count_hint: u64 = 10u64
+    let i: u64 = 3u64
+    while i < args.len() {
+        let opt = args[i].view_of()
+        if resp.bytes_eq_ascii_ci(opt, "MATCH") {
+            if i + 1u64 >= args.len() { err_syntax(mut out); return }
+            match_idx = .Some(i + 1u64)
+            i = i + 2u64
+        } else if resp.bytes_eq_ascii_ci(opt, "COUNT") {
+            if i + 1u64 >= args.len() { err_syntax(mut out); return }
+            let .Some(c) = resp.parse_i64_strict(args[i + 1u64].view_of()) else { err_not_int(mut out); return }
+            if c <= 0i64 { err_syntax(mut out); return }
+            count_hint = c.to_u64()
+            i = i + 2u64
+        } else { err_syntax(mut out); return }
+    }
+    let pat: Option<[u8]> = match match_idx {
+        .Some(mi) => .Some(args[mi].view_of())
+        .None => .None
+    }
+    match st.zscan(sess.db, store.Key.from_slice(args[1].view_of()), cur_i.to_u64(), pat, count_hint, now_ms) {
+        .WrongType => err_wrongtype(mut out)
+        .Ok { next_cursor, items } => {
+            resp.encode_array_header(mut out, 2u64)
+            resp.encode_bulk_str(mut out, "${next_cursor}")
+            resp.encode_array_header(mut out, items.len() * 2u64)
+            for p in items {
+                resp.encode_bulk_slice(mut out, p.0.view_of())
+                resp.encode_bulk_str(mut out, resp.format_f64_resp(p.1))
+            }
+        }
+    }
+}
+
+priv fn handle_zrandmember(mut st: store.Store, sess: Session, args: [std.bytes.Bytes], now_ms: i64, mut out: std.bytes.Bytes) {
+    if args.len() < 2u64 || args.len() > 4u64 { err_arity(mut out, "zrandmember"); return }
+    let has_count = args.len() >= 3u64
+    let count: i64 = 1i64
+    let with_scores = false
+    if has_count {
+        let .Some(c) = resp.parse_i64_strict(args[2].view_of()) else { err_not_int(mut out); return }
+        let min_i: i64 = -9_223_372_036_854_775_807i64 - 1i64
+        if c == min_i || c < -1_048_576i64 {
+            resp.encode_error(mut out, "ERR value is out of range")
+            return
+        }
+        count = c
+    }
+    if args.len() == 4u64 {
+        if !resp.bytes_eq_ascii_ci(args[3].view_of(), "WITHSCORES") {
+            err_syntax(mut out)
+            return
+        }
+        with_scores = true
+    }
+    match st.zrange_by_rank(sess.db, store.Key.from_slice(args[1].view_of()), 0i64, -1i64, false, now_ms) {
+        .WrongType => err_wrongtype(mut out)
+        .Ok { items } => {
+            if !has_count {
+                if items.len() == 0u64 {
+                    resp.encode_null(mut out, sess.proto)
+                } else {
+                    let idx = (st.total_commands_processed + items.len()) % items.len()
+                    resp.encode_bulk_slice(mut out, items[idx].0.view_of())
+                }
+                return
+            }
+            let picked: Vec<(std.bytes.Bytes, f64)> = []
+            if items.len() > 0u64 && count != 0i64 {
+                if count > 0i64 {
+                    let take = if count.to_u64() < items.len() { count.to_u64() } else { items.len() }
+                    let start = st.total_commands_processed % items.len()
+                    for k in 0u64..take {
+                        let p = items[(start + k) % items.len()]
+                        picked.push((p.0.clone(), p.1))
+                    }
+                } else {
+                    let raw_want = 0u64.wrapping_sub(count.to_u64())
+                    let want = if raw_want > 1_048_576u64 { 1_048_576u64 } else { raw_want }
+                    let seed = st.total_commands_processed.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+                    for _ in 0u64..want {
+                        seed = seed.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+                        let p = items[(seed >> 16u64) % items.len()]
+                        picked.push((p.0.clone(), p.1))
+                    }
+                }
+            }
+            encode_zrange_items(mut out, picked.view_of(), with_scores, sess.proto)
+        }
+    }
+}
