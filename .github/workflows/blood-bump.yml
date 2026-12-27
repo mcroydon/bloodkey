@@ -1,0 +1,93 @@
+name: Blood Toolchain Bump
+
+on:
+  schedule:
+    - cron: "0 14 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+jobs:
+  blood-bump:
+    name: Check & Test Latest Blood Release
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - name: Detect pinned vs latest Blood release
+        id: versions
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          CURRENT=$(sed -n 's/.*toolchain:[[:space:]]*"\([^"]*\)".*/\1/p' workspace.blood | head -n1)
+          LATEST=$(gh api repos/anomalyco/blood/releases/latest --jq '.tag_name | ltrimstr("v")')
+          printf 'current=%s\n' "$CURRENT" >> "$GITHUB_OUTPUT"
+          printf 'latest=%s\n' "$LATEST" >> "$GITHUB_OUTPUT"
+          if [ "$CURRENT" = "$LATEST" ]; then
+            echo "needs_bump=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "needs_bump=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install Clang on Linux
+        if: steps.versions.outputs.needs_bump == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld
+
+      - name: Setup latest Blood toolchain
+        if: steps.versions.outputs.needs_bump == 'true'
+        uses: anomalyco/blood/.github/actions/setup-blood@427981f4d5a53da52eaa1f70b75170bd23c2de46 # v0.0.25
+        with:
+          version: ${{ steps.versions.outputs.latest }}
+
+      - name: Bump pin, update lockfile, and verify
+        if: steps.versions.outputs.needs_bump == 'true'
+        id: verify
+        continue-on-error: true
+        env:
+          LATEST: ${{ steps.versions.outputs.latest }}
+        run: |
+          set -euo pipefail
+          BLOOD_TOOLCHAIN="$LATEST" blood toolchain use "$LATEST"
+          BLOOD_TOOLCHAIN="$LATEST" blood pkg update
+          BLOOD_TOOLCHAIN="$LATEST" blood pkg fetch
+          BLOOD_TOOLCHAIN="$LATEST" blood check
+          BLOOD_TOOLCHAIN="$LATEST" blood test
+          lint_out=$(BLOOD_TOOLCHAIN="$LATEST" blood lint 2>&1 | grep -E '^(app|pkg)/' || true)
+          if [ -n "$lint_out" ]; then
+            echo "$lint_out"
+            exit 1
+          fi
+          BLOOD_TOOLCHAIN="$LATEST" blood build bloodkey.main --opt 3 --lto thin -o target/bloodkey
+          BLOOD_TOOLCHAIN="$LATEST" blood build bloodkey_cli.main --opt 3 --lto thin -o target/bloodkey-cli
+          python3 tools/conformance/security_probe.py ./target/bloodkey
+
+      - name: Open or update bump PR on success
+        if: steps.versions.outputs.needs_bump == 'true' && steps.verify.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CURRENT: ${{ steps.versions.outputs.current }}
+          LATEST: ${{ steps.versions.outputs.latest }}
+        run: |
+          set -euo pipefail
+          BRANCH="chore/blood-$LATEST"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$BRANCH"
+          git add workspace.blood package.lock
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: bump Blood toolchain $CURRENT -> $LATEST"
+            git push -f origin "$BRANCH"
+            gh pr create --title "chore: bump Blood toolchain $CURRENT -> $LATEST" \
+              --body "Automated toolchain check passed `blood check`, `blood test`, `blood lint`, release builds, and RESP security probes on Blood \`$LATEST\`." \
+              --head "$BRANCH" --base main || true
+          fi

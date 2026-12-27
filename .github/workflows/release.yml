@@ -1,0 +1,125 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build Release Binaries (${{ matrix.target_suffix }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            target_suffix: macos-arm64
+          - os: ubuntu-24.04
+            target_suffix: linux-x86_64
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Clang on Linux
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld
+
+      - name: Setup Blood toolchain (pinned to workspace.blood)
+        uses: anomalyco/blood/.github/actions/setup-blood@427981f4d5a53da52eaa1f70b75170bd23c2de46 # v0.0.25
+
+      - name: Fetch locked dependencies
+        run: blood pkg fetch
+
+      - name: Verify tests, check, and lint
+        run: |
+          blood check
+          blood test
+          out=$(blood lint 2>&1 | grep -E '^(app|pkg)/' || true)
+          if [ -n "$out" ]; then
+            echo "$out"
+            exit 1
+          fi
+
+      - name: Build optimized release binaries
+        env:
+          SUFFIX: ${{ matrix.target_suffix }}
+        run: |
+          mkdir -p dist
+          blood build bloodkey.main --opt 3 --lto thin -o "dist/bloodkey-$SUFFIX"
+          blood build bloodkey_cli.main --opt 3 --lto thin -o "dist/bloodkey-cli-$SUFFIX"
+          chmod +x "dist/bloodkey-$SUFFIX" "dist/bloodkey-cli-$SUFFIX"
+
+      - name: Verify binaries with all 4 config formats and security probes
+        env:
+          SUFFIX: ${{ matrix.target_suffix }}
+        run: |
+          "./dist/bloodkey-$SUFFIX" --config examples/bloodkey.toml --check-config
+          "./dist/bloodkey-$SUFFIX" --config examples/bloodkey.yaml --check-config
+          "./dist/bloodkey-$SUFFIX" --config examples/bloodkey.json --check-config
+          "./dist/bloodkey-$SUFFIX" --config examples/bloodkey.conf --check-config
+          python3 tools/conformance/security_probe.py "./dist/bloodkey-$SUFFIX"
+
+      - name: Compute SHA256 checksums
+        env:
+          SUFFIX: ${{ matrix.target_suffix }}
+        run: |
+          cd dist
+          shasum -a 256 "bloodkey-$SUFFIX" > "bloodkey-${SUFFIX}.sha256"
+          shasum -a 256 "bloodkey-cli-$SUFFIX" > "bloodkey-cli-${SUFFIX}.sha256"
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bloodkey-${{ matrix.target_suffix }}
+          path: |
+            dist/bloodkey-${{ matrix.target_suffix }}
+            dist/bloodkey-${{ matrix.target_suffix }}.sha256
+            dist/bloodkey-cli-${{ matrix.target_suffix }}
+            dist/bloodkey-cli-${{ matrix.target_suffix }}.sha256
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Combine checksums
+        run: |
+          cd dist
+          cat *.sha256 > SHA256SUMS.txt
+          ls -la
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          PIN=$(sed -n 's/.*toolchain:[[:space:]]*"\([^"]*\)".*/\1/p' workspace.blood | head -n1)
+          gh release create "$RELEASE_TAG" \
+            --repo "${GITHUB_REPOSITORY}" \
+            dist/bloodkey-macos-arm64 \
+            dist/bloodkey-cli-macos-arm64 \
+            dist/bloodkey-linux-x86_64 \
+            dist/bloodkey-cli-linux-x86_64 \
+            dist/SHA256SUMS.txt \
+            --title "bloodkey $RELEASE_TAG" \
+            --generate-notes \
+            --notes "Pure-Blood Valkey API server & CLI built and verified with Blood \`$PIN\` (MIT licensed)."
