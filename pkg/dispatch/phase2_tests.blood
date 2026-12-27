@@ -1,0 +1,63 @@
+namespace dispatch
+
+test "Hash commands and Valkey 8/9 HEXPIRE/HTTL/HPERSIST" {
+    provide { std.sys.Clock.Test } {
+        let st = store.Store.new(16u32)
+        let sess = Session.new(10u64, false)
+        let opts = RuntimeOptions.default()
+
+        assert run_cmd(mut st, mut sess, mut opts, ["HSET", "user:1", "name", "matt", "age", "40"]) == ":2\r\n"
+        assert run_cmd(mut st, mut sess, mut opts, ["HGET", "user:1", "name"]) == "$4\r\nmatt\r\n"
+        assert run_cmd(mut st, mut sess, mut opts, ["HINCRBY", "user:1", "age", "2"]) == ":42\r\n"
+        assert run_cmd(mut st, mut sess, mut opts, ["HEXISTS", "user:1", "age"]) == ":1\r\n"
+        assert run_cmd(mut st, mut sess, mut opts, ["HLEN", "user:1"]) == ":2\r\n"
+        assert run_cmd(mut st, mut sess, mut opts, ["HSETNX", "user:1", "name", "other"]) == ":0\r\n"
+        assert run_cmd(mut st, mut sess, mut opts, ["HSTRLEN", "user:1", "name"]) == ":4\r\n"
+
+        // Field-level TTL with deterministic Test clock
+        assert run_cmd(mut st, mut sess, mut opts, ["HPEXPIRE", "user:1", "500", "FIELDS", "1", "name"]) == "*1\r\n:1\r\n"
+        assert run_cmd(mut st, mut sess, mut opts, ["HPTTL", "user:1", "FIELDS", "2", "name", "age"]) == "*2\r\n:500\r\n:-1\r\n"
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 600_000_000i64 })
+        assert run_cmd(mut st, mut sess, mut opts, ["HGET", "user:1", "name"]) == "$-1\r\n"
+        assert run_cmd(mut st, mut sess, mut opts, ["HLEN", "user:1"]) == ":1\r\n"
+        assert run_cmd(mut st, mut sess, mut opts, ["HDEL", "user:1", "age"]) == ":1\r\n"
+        assert run_cmd(mut st, mut sess, mut opts, ["EXISTS", "user:1"]) == ":0\r\n"
+    }
+}
+
+test "List commands and WRONGTYPE enforcement" {
+    provide { std.sys.Clock.Test } {
+        let st = store.Store.new(16u32)
+        let sess = Session.new(11u64, false)
+        let opts = RuntimeOptions.default()
+
+        assert run_cmd(mut st, mut sess, mut opts, ["RPUSH", "q", "a", "b", "c"]) == ":3\r\n"
+        assert run_cmd(mut st, mut sess, mut opts, ["LPUSH", "q", "z"]) == ":4\r\n"
+        assert run_cmd(mut st, mut sess, mut opts, ["LRANGE", "q", "0", "-1"]) == "*4\r\n$1\r\nz\r\n$1\r\na\r\n$1\r\nb\r\n$1\r\nc\r\n"
+        assert run_cmd(mut st, mut sess, mut opts, ["LINSERT", "q", "BEFORE", "b", "x"]) == ":5\r\n"
+        assert run_cmd(mut st, mut sess, mut opts, ["LPOS", "q", "x"]) == ":2\r\n"
+        assert run_cmd(mut st, mut sess, mut opts, ["LMOVE", "q", "q2", "RIGHT", "LEFT"]) == "$1\r\nc\r\n"
+        assert run_cmd(mut st, mut sess, mut opts, ["LLEN", "q2"]) == ":1\r\n"
+        let wt = run_cmd(mut st, mut sess, mut opts, ["INCR", "q"])
+        assert wt == "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n"
+    }
+}
+
+test "Set commands, algebra, and RESP3 set reply" {
+    provide { std.sys.Clock.Test } {
+        let st = store.Store.new(16u32)
+        let sess = Session.new(12u64, false)
+        let opts = RuntimeOptions.default()
+
+        assert run_cmd(mut st, mut sess, mut opts, ["SADD", "s1", "a", "b", "c"]) == ":3\r\n"
+        assert run_cmd(mut st, mut sess, mut opts, ["SADD", "s2", "b", "c", "d"]) == ":3\r\n"
+        assert run_cmd(mut st, mut sess, mut opts, ["SINTERCARD", "2", "s1", "s2"]) == ":2\r\n"
+        assert run_cmd(mut st, mut sess, mut opts, ["SDIFFSTORE", "s3", "s1", "s2"]) == ":1\r\n"
+        assert run_cmd(mut st, mut sess, mut opts, ["SISMEMBER", "s3", "a"]) == ":1\r\n"
+        assert run_cmd(mut st, mut sess, mut opts, ["SMOVE", "s3", "s2", "a"]) == ":1\r\n"
+        assert run_cmd(mut st, mut sess, mut opts, ["EXISTS", "s3"]) == ":0\r\n"
+        let _ = run_cmd(mut st, mut sess, mut opts, ["HELLO", "3"])
+        let m3 = run_cmd(mut st, mut sess, mut opts, ["SMEMBERS", "s1"])
+        assert m3.byte(0u64) == 126u8 // '~' RESP3 set
+    }
+}

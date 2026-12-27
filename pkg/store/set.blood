@@ -1,0 +1,328 @@
+/// Binary-safe Set object backed by `std.Map<Key, u8>`.
+namespace store
+
+pub struct SetObj {
+    pub members: std.Map<Key, u8>
+}
+
+pub fn SetObj.new() -> SetObj {
+    SetObj { members: std.Map.new<Key, u8>() }
+}
+
+@derive(Copy)
+pub enum SetIntOutcome {
+    Ok { value: i64 }
+    WrongType
+}
+
+pub enum SetMembersOutcome {
+    Ok { items: Vec<std.bytes.Bytes> }
+    WrongType
+}
+
+pub enum SetScanOutcome {
+    Ok { next_cursor: u64, items: Vec<std.bytes.Bytes> }
+    WrongType
+}
+
+pub fn Store.sadd(
+    mut s: Store,
+    db_idx: u64,
+    move key: Key,
+    members: [std.bytes.Bytes],
+    now_ms: i64,
+) -> SetIntOutcome {
+    let added: i64 = 0i64
+    if lookup_live(mut s, db_idx, key, now_ms) is .Some(idx) {
+        if !(s.dbs[db_idx].slots[idx].val is .Set { .. }) { return .WrongType }
+        let old = std.mem.replace(mut s.dbs[db_idx].slots[idx].val, .String { data: std.bytes.Bytes.new() })
+        let st = match move old {
+            .Set { obj } => move obj
+            _ => SetObj.new()
+        }
+        for m in members {
+            let mk = Key.from_slice(m.view_of())
+            if !st.members.contains(mk) {
+                let _ = st.members.insert(move mk, 1u8)
+                added = added + 1i64
+            }
+        }
+        s.dbs[db_idx].slots[idx].val = .Set { obj: move st }
+        if added > 0i64 {
+            s.dbs[db_idx].slots[idx].version = next_version(mut s)
+        }
+        s.dbs[db_idx].slots[idx].lru_ms = now_ms
+        .Ok { value: added }
+    } else {
+        if members.len() == 0u64 { return .Ok { value: 0i64 } }
+        let st = SetObj.new()
+        for m in members {
+            let mk = Key.from_slice(m.view_of())
+            if !st.members.contains(mk) {
+                let _ = st.members.insert(move mk, 1u8)
+                added = added + 1i64
+            }
+        }
+        let _ = insert_new_slot(mut s, db_idx, move key, .Set { obj: move st }, false, 0i64, now_ms)
+        .Ok { value: added }
+    }
+}
+
+pub fn Store.srem(
+    mut s: Store,
+    db_idx: u64,
+    key: Key,
+    members: [std.bytes.Bytes],
+    now_ms: i64,
+) -> SetIntOutcome {
+    let .Some(idx) = lookup_live(mut s, db_idx, key, now_ms) else {
+        return .Ok { value: 0i64 }
+    }
+    if !(s.dbs[db_idx].slots[idx].val is .Set { .. }) { return .WrongType }
+    let old = std.mem.replace(mut s.dbs[db_idx].slots[idx].val, .String { data: std.bytes.Bytes.new() })
+    let st = match move old {
+        .Set { obj } => move obj
+        _ => SetObj.new()
+    }
+    let removed: i64 = 0i64
+    for m in members {
+        let mk = Key.from_slice(m.view_of())
+        if st.members.remove(mk) is .Some(_) {
+            removed = removed + 1i64
+        }
+    }
+    let empty = st.members.len() == 0u64
+    s.dbs[db_idx].slots[idx].val = .Set { obj: move st }
+    if empty {
+        remove_slot(mut s.dbs[db_idx], idx)
+    } else if removed > 0i64 {
+        s.dbs[db_idx].slots[idx].version = next_version(mut s)
+        s.dbs[db_idx].slots[idx].lru_ms = now_ms
+    }
+    .Ok { value: removed }
+}
+
+pub fn Store.scard(mut s: Store, db_idx: u64, key: Key, now_ms: i64) -> SetIntOutcome {
+    let .Some(idx) = lookup_live(mut s, db_idx, key, now_ms) else {
+        return .Ok { value: 0i64 }
+    }
+    match s.dbs[db_idx].slots[idx].val {
+        .Set { obj } => .Ok { value: obj.members.len().to_i64() }
+        _ => .WrongType
+    }
+}
+
+pub fn Store.sismember(mut s: Store, db_idx: u64, key: Key, member: [u8], now_ms: i64) -> SetIntOutcome {
+    let .Some(idx) = lookup_live(mut s, db_idx, key, now_ms) else {
+        return .Ok { value: 0i64 }
+    }
+    match s.dbs[db_idx].slots[idx].val {
+        .Set { obj } => {
+            let mk = Key.from_slice(member)
+            .Ok { value: if obj.members.contains(mk) { 1i64 } else { 0i64 } }
+        }
+        _ => .WrongType
+    }
+}
+
+pub fn Store.smembers(mut s: Store, db_idx: u64, key: Key, now_ms: i64) -> SetMembersOutcome {
+    let .Some(idx) = lookup_live(mut s, db_idx, key, now_ms) else {
+        return .Ok { items: [] }
+    }
+    match s.dbs[db_idx].slots[idx].val {
+        .Set { obj } => {
+            let ents = obj.members.entries()
+            let out = Vec.with_capacity<std.bytes.Bytes>(ents.len())
+            for e in ents {
+                out.push(e.0.raw.clone())
+            }
+            .Ok { items: move out }
+        }
+        _ => .WrongType
+    }
+}
+
+pub fn Store.spop(mut s: Store, db_idx: u64, key: Key, count: u64, now_ms: i64) -> SetMembersOutcome {
+    let .Some(idx) = lookup_live(mut s, db_idx, key, now_ms) else {
+        return .Ok { items: [] }
+    }
+    if !(s.dbs[db_idx].slots[idx].val is .Set { .. }) { return .WrongType }
+    if count == 0u64 { return .Ok { items: [] } }
+    let old = std.mem.replace(mut s.dbs[db_idx].slots[idx].val, .String { data: std.bytes.Bytes.new() })
+    let st = match move old {
+        .Set { obj } => move obj
+        _ => SetObj.new()
+    }
+    let ents = st.members.entries()
+    let take = if count < ents.len() { count } else { ents.len() }
+    let out = Vec.with_capacity<std.bytes.Bytes>(take)
+    let start = if ents.len() > 0u64 { next_rand(mut s) % ents.len() } else { 0u64 }
+    for k in 0u64..take {
+        let ei = (start + k) % ents.len()
+        let mk = ents[ei].0.clone()
+        let _ = st.members.remove(mk)
+        out.push(ents[ei].0.raw.clone())
+    }
+    let empty = st.members.len() == 0u64
+    s.dbs[db_idx].slots[idx].val = .Set { obj: move st }
+    if empty {
+        remove_slot(mut s.dbs[db_idx], idx)
+    } else if out.len() > 0u64 {
+        s.dbs[db_idx].slots[idx].version = next_version(mut s)
+        s.dbs[db_idx].slots[idx].lru_ms = now_ms
+    }
+    .Ok { items: move out }
+}
+
+pub fn Store.srandmember(mut s: Store, db_idx: u64, key: Key, count: i64, now_ms: i64) -> SetMembersOutcome {
+    match s.smembers(db_idx, key, now_ms) {
+        .WrongType => .WrongType
+        .Ok { items } => {
+            let out: Vec<std.bytes.Bytes> = []
+            if items.len() == 0u64 || count == 0i64 {
+                return .Ok { items: move out }
+            }
+            if count > 0i64 {
+                let want = count.to_u64()
+                let take = if want < items.len() { want } else { items.len() }
+                let start = next_rand(mut s) % items.len()
+                for k in 0u64..take {
+                    out.push(items[(start + k) % items.len()].clone())
+                }
+            } else {
+                let want = (-count).to_u64()
+                for _ in 0u64..want {
+                    let i = next_rand(mut s) % items.len()
+                    out.push(items[i].clone())
+                }
+            }
+            .Ok { items: move out }
+        }
+    }
+}
+
+pub fn Store.smove(
+    mut s: Store,
+    db_idx: u64,
+    src: Key,
+    move dst: Key,
+    member: [u8],
+    now_ms: i64,
+) -> SetIntOutcome {
+    if lookup_live(mut s, db_idx, src, now_ms) is .Some(sidx) {
+        if !(s.dbs[db_idx].slots[sidx].val is .Set { .. }) { return .WrongType }
+    } else {
+        return .Ok { value: 0i64 }
+    }
+    if lookup_live(mut s, db_idx, dst, now_ms) is .Some(didx) {
+        if !(s.dbs[db_idx].slots[didx].val is .Set { .. }) { return .WrongType }
+    }
+    let m_bytes = std.bytes.Bytes.with_capacity(member.len())
+    m_bytes.push_bytes(member)
+    let one: [std.bytes.Bytes; 1] = [m_bytes.clone()]
+    match s.srem(db_idx, src, one, now_ms) {
+        .WrongType => .WrongType
+        .Ok { value } => {
+            if value == 0i64 { return .Ok { value: 0i64 } }
+            let one2: [std.bytes.Bytes; 1] = [move m_bytes]
+            let _ = s.sadd(db_idx, move dst, one2, now_ms)
+            .Ok { value: 1i64 }
+        }
+    }
+}
+
+/// Set algebra: op = 0 (INTER), 1 (UNION), 2 (DIFF).
+pub fn Store.set_algebra(
+    mut s: Store,
+    db_idx: u64,
+    keys: [std.bytes.Bytes],
+    op: u8,
+    now_ms: i64,
+) -> SetMembersOutcome {
+    if keys.len() == 0u64 { return .Ok { items: [] } }
+    // Verify all keys are either missing or Set
+    let sets: Vec<std.Map<Key, u8>> = []
+    for kb in keys {
+        let k = Key.from_slice(kb.view_of())
+        if lookup_live(mut s, db_idx, k, now_ms) is .Some(idx) {
+            match s.dbs[db_idx].slots[idx].val {
+                .Set { obj } => sets.push(obj.members.clone())
+                _ => return .WrongType
+            }
+        } else {
+            sets.push(std.Map.new<Key, u8>())
+        }
+    }
+    let out: Vec<std.bytes.Bytes> = []
+    if op == 0u8 {
+        // INTER
+        let first = sets[0].entries()
+        for e in first {
+            let in_all = for i in 1u64..sets.len() {
+                if !sets[i].contains(e.0) {
+                    break false
+                }
+            } else {
+                true
+            }
+            if in_all { out.push(e.0.raw.clone()) }
+        }
+    } else if op == 1u8 {
+        // UNION
+        let acc = std.Map.new<Key, u8>()
+        for m in sets {
+            for e in m.entries() {
+                let _ = acc.insert(e.0.clone(), 1u8)
+            }
+        }
+        for e in acc.entries() {
+            out.push(e.0.raw.clone())
+        }
+    } else {
+        // DIFF
+        let first = sets[0].entries()
+        for e in first {
+            let excluded = for i in 1u64..sets.len() {
+                if sets[i].contains(e.0) {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !excluded { out.push(e.0.raw.clone()) }
+        }
+    }
+    .Ok { items: move out }
+}
+
+pub fn Store.sscan(
+    mut s: Store,
+    db_idx: u64,
+    key: Key,
+    cursor: u64,
+    pattern: Option<[u8]>,
+    count_hint: u64,
+    now_ms: i64,
+) -> SetScanOutcome {
+    match s.smembers(db_idx, key, now_ms) {
+        .WrongType => .WrongType
+        .Ok { items } => {
+            let limit = if count_hint == 0u64 { 10u64 } else { count_hint }
+            let out: Vec<std.bytes.Bytes> = []
+            if cursor >= items.len() {
+                return .Ok { next_cursor: 0u64, items: move out }
+            }
+            let i = cursor
+            while i < items.len() && out.len() < limit {
+                let ok = match pattern {
+                    .Some(pat) => glob_match(pat, items[i].view_of())
+                    .None => true
+                }
+                if ok { out.push(items[i].clone()) }
+                i = i + 1u64
+            }
+            let next_c: u64 = if i >= items.len() { 0u64 } else { i }
+            .Ok { next_cursor: next_c, items: move out }
+        }
+    }
+}

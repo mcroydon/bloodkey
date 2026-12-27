@@ -1,0 +1,258 @@
+/// Hash & Valkey 8/9 field-expiry command handlers.
+namespace dispatch
+
+priv fn handle_hset(mut st: store.Store, sess: Session, args: [std.bytes.Bytes], is_hmset: bool, now_ms: i64, mut out: std.bytes.Bytes) {
+    let cname = if is_hmset { "hmset" } else { "hset" }
+    if args.len() < 4u64 || (args.len() % 2u64) != 0u64 {
+        err_arity(mut out, cname)
+        return
+    }
+    let pairs: Vec<(std.bytes.Bytes, std.bytes.Bytes)> = []
+    let i: u64 = 2u64
+    while i + 1u64 < args.len() {
+        pairs.push((args[i].clone(), args[i + 1u64].clone()))
+        i = i + 2u64
+    }
+    match st.hset(sess.db, store.Key.from_slice(args[1].view_of()), pairs.view_of(), now_ms) {
+        .WrongType => err_wrongtype(mut out)
+        .Ok { value } => {
+            if is_hmset { resp.encode_ok(mut out) } else { resp.encode_int(mut out, value) }
+        }
+        _ => err_syntax(mut out)
+    }
+}
+
+priv fn handle_hget(mut st: store.Store, sess: Session, args: [std.bytes.Bytes], now_ms: i64, mut out: std.bytes.Bytes) {
+    if args.len() != 3u64 { err_arity(mut out, "hget"); return }
+    match st.hget(sess.db, store.Key.from_slice(args[1].view_of()), args[2].view_of(), now_ms) {
+        .Hit { data } => resp.encode_bulk_slice(mut out, data.view_of())
+        .Miss => resp.encode_null(mut out, sess.proto)
+        .WrongType => err_wrongtype(mut out)
+    }
+}
+
+priv fn handle_hmget(mut st: store.Store, sess: Session, args: [std.bytes.Bytes], now_ms: i64, mut out: std.bytes.Bytes) {
+    if args.len() < 3u64 { err_arity(mut out, "hmget"); return }
+    let key = store.Key.from_slice(args[1].view_of())
+    let vals: Vec<Option<std.bytes.Bytes>> = []
+    for i in 2u64..args.len() {
+        match st.hget(sess.db, key, args[i].view_of(), now_ms) {
+            .WrongType => { err_wrongtype(mut out); return }
+            .Hit { data } => vals.push(.Some(move data))
+            .Miss => vals.push(.None)
+        }
+    }
+    resp.encode_array_header(mut out, vals.len())
+    for item in vals {
+        match item {
+            .Some(b) => resp.encode_bulk_slice(mut out, b.view_of())
+            .None => resp.encode_null(mut out, sess.proto)
+        }
+    }
+}
+
+priv fn handle_hgetall(mut st: store.Store, sess: Session, args: [std.bytes.Bytes], mode: u8, now_ms: i64, mut out: std.bytes.Bytes) {
+    // mode: 0 = HGETALL, 1 = HKEYS, 2 = HVALS
+    let cname = if mode == 0u8 { "hgetall" } else if mode == 1u8 { "hkeys" } else { "hvals" }
+    if args.len() != 2u64 { err_arity(mut out, cname); return }
+    match st.hgetall(sess.db, store.Key.from_slice(args[1].view_of()), now_ms) {
+        .WrongType => err_wrongtype(mut out)
+        .Ok { pairs } => {
+            if mode == 0u8 {
+                let entries = Vec.with_capacity<resp.Pair>(pairs.len())
+                for p in pairs {
+                    entries.push(resp.Pair {
+                        key: .BulkString { data: p.0.clone() }
+                        val: .BulkString { data: p.1.clone() }
+                    })
+                }
+                resp.encode_value(mut out, .Map { entries: move entries }, sess.proto)
+            } else if mode == 1u8 {
+                resp.encode_array_header(mut out, pairs.len())
+                for p in pairs { resp.encode_bulk_slice(mut out, p.0.view_of()) }
+            } else {
+                resp.encode_array_header(mut out, pairs.len())
+                for p in pairs { resp.encode_bulk_slice(mut out, p.1.view_of()) }
+            }
+        }
+    }
+}
+
+priv fn handle_hdel(mut st: store.Store, sess: Session, args: [std.bytes.Bytes], now_ms: i64, mut out: std.bytes.Bytes) {
+    if args.len() < 3u64 { err_arity(mut out, "hdel"); return }
+    match st.hdel(sess.db, store.Key.from_slice(args[1].view_of()), args[2u64..args.len()], now_ms) {
+        .WrongType => err_wrongtype(mut out)
+        .Ok { value } => resp.encode_int(mut out, value)
+        _ => err_syntax(mut out)
+    }
+}
+
+priv fn handle_hincrby(mut st: store.Store, sess: Session, args: [std.bytes.Bytes], now_ms: i64, mut out: std.bytes.Bytes) {
+    if args.len() != 4u64 { err_arity(mut out, "hincrby"); return }
+    let .Some(d) = resp.parse_i64_strict(args[3].view_of()) else { err_not_int(mut out); return }
+    match st.hincrby(sess.db, store.Key.from_slice(args[1].view_of()), args[2].view_of(), d, now_ms) {
+        .Ok { value } => resp.encode_int(mut out, value)
+        .WrongType => err_wrongtype(mut out)
+        .NotInteger => resp.encode_error(mut out, "ERR hash value is not an integer")
+        .Overflow => err_overflow(mut out)
+    }
+}
+
+priv fn handle_hincrbyfloat(mut st: store.Store, sess: Session, args: [std.bytes.Bytes], now_ms: i64, mut out: std.bytes.Bytes) {
+    if args.len() != 4u64 { err_arity(mut out, "hincrbyfloat"); return }
+    let .Some(d) = resp.parse_f64_valkey(args[3].view_of()) else { err_not_float(mut out); return }
+    match st.hincrbyfloat(sess.db, store.Key.from_slice(args[1].view_of()), args[2].view_of(), d, now_ms) {
+        .Ok { value } => resp.encode_bulk_str(mut out, resp.format_f64_resp(value))
+        .WrongType => err_wrongtype(mut out)
+        .NotFloat => resp.encode_error(mut out, "ERR hash value is not a float")
+        .NanOrInf => resp.encode_error(mut out, "ERR increment would produce NaN or Infinity")
+    }
+}
+
+priv fn handle_hscan(mut st: store.Store, sess: Session, args: [std.bytes.Bytes], now_ms: i64, mut out: std.bytes.Bytes) {
+    if args.len() < 3u64 { err_arity(mut out, "hscan"); return }
+    let .Some(cur_i) = resp.parse_i64_strict(args[2].view_of()) else {
+        resp.encode_error(mut out, "ERR invalid cursor")
+        return
+    }
+    if cur_i < 0i64 { resp.encode_error(mut out, "ERR invalid cursor"); return }
+    let match_idx: Option<u64> = .None
+    let count_hint: u64 = 10u64
+    let i: u64 = 3u64
+    while i < args.len() {
+        let opt = args[i].view_of()
+        if resp.bytes_eq_ascii_ci(opt, "MATCH") {
+            if i + 1u64 >= args.len() { err_syntax(mut out); return }
+            match_idx = .Some(i + 1u64)
+            i = i + 2u64
+        } else if resp.bytes_eq_ascii_ci(opt, "COUNT") {
+            if i + 1u64 >= args.len() { err_syntax(mut out); return }
+            let .Some(c) = resp.parse_i64_strict(args[i + 1u64].view_of()) else { err_not_int(mut out); return }
+            if c <= 0i64 { err_syntax(mut out); return }
+            count_hint = c.to_u64()
+            i = i + 2u64
+        } else {
+            err_syntax(mut out)
+            return
+        }
+    }
+    let pat: Option<[u8]> = match match_idx {
+        .Some(mi) => .Some(args[mi].view_of())
+        .None => .None
+    }
+    match st.hscan(sess.db, store.Key.from_slice(args[1].view_of()), cur_i.to_u64(), pat, count_hint, now_ms) {
+        .WrongType => err_wrongtype(mut out)
+        .Ok { next_cursor, pairs } => {
+            resp.encode_array_header(mut out, 2u64)
+            resp.encode_bulk_str(mut out, "${next_cursor}")
+            resp.encode_array_header(mut out, pairs.len() * 2u64)
+            for p in pairs {
+                resp.encode_bulk_slice(mut out, p.0.view_of())
+                resp.encode_bulk_slice(mut out, p.1.view_of())
+            }
+        }
+    }
+}
+
+priv fn handle_hrandfield(mut st: store.Store, sess: Session, args: [std.bytes.Bytes], now_ms: i64, mut out: std.bytes.Bytes) {
+    if args.len() < 2u64 || args.len() > 4u64 { err_arity(mut out, "hrandfield"); return }
+    let has_count = args.len() >= 3u64
+    let count: i64 = 1i64
+    let with_values = false
+    if has_count {
+        let .Some(c) = resp.parse_i64_strict(args[2].view_of()) else { err_not_int(mut out); return }
+        count = c
+    }
+    if args.len() == 4u64 {
+        if resp.bytes_eq_ascii_ci(args[3].view_of(), "WITHVALUES") {
+            with_values = true
+        } else {
+            err_syntax(mut out)
+            return
+        }
+    }
+    match st.hrandfield(sess.db, store.Key.from_slice(args[1].view_of()), count, with_values, now_ms) {
+        .WrongType => err_wrongtype(mut out)
+        .Ok { items } => {
+            if !has_count {
+                if items.len() == 0u64 {
+                    resp.encode_null(mut out, sess.proto)
+                } else {
+                    resp.encode_bulk_slice(mut out, items[0].view_of())
+                }
+            } else {
+                resp.encode_array_header(mut out, items.len())
+                for it in items {
+                    resp.encode_bulk_slice(mut out, it.view_of())
+                }
+            }
+        }
+    }
+}
+
+priv fn handle_hexpire_family(
+    mut st: store.Store,
+    sess: Session,
+    args: [std.bytes.Bytes],
+    is_ms: bool,
+    is_abs: bool,
+    now_ms: i64,
+    mut out: std.bytes.Bytes,
+) {
+    // HEXPIRE key seconds [NX|XX|GT|LT] FIELDS numfields field [field ...]
+    if args.len() < 6u64 { err_arity(mut out, "hexpire"); return }
+    let .Some(val) = resp.parse_i64_strict(args[2].view_of()) else { err_not_int(mut out); return }
+    let flags = store.ExpireFlags.None
+    let idx: u64 = 3u64
+    if idx < args.len() && !resp.bytes_eq_ascii_ci(args[idx].view_of(), "FIELDS") {
+        let f = args[idx].view_of()
+        if resp.bytes_eq_ascii_ci(f, "NX") { flags = .Nx }
+        else if resp.bytes_eq_ascii_ci(f, "XX") { flags = .Xx }
+        else if resp.bytes_eq_ascii_ci(f, "GT") { flags = .Gt }
+        else if resp.bytes_eq_ascii_ci(f, "LT") { flags = .Lt }
+        else { err_syntax(mut out); return }
+        idx = idx + 1u64
+    }
+    if idx + 2u64 >= args.len() || !resp.bytes_eq_ascii_ci(args[idx].view_of(), "FIELDS") {
+        err_syntax(mut out)
+        return
+    }
+    let .Some(nf) = resp.parse_i64_strict(args[idx + 1u64].view_of()) else { err_not_int(mut out); return }
+    if nf <= 0i64 || idx + 2u64 + nf.to_u64() != args.len() {
+        resp.encode_error(mut out, "ERR The `numfields` parameter must match the number of arguments")
+        return
+    }
+    let at_ms: i64 = if is_abs {
+        if is_ms { val } else { val * 1000i64 }
+    } else {
+        if is_ms { now_ms + val } else { now_ms + val * 1000i64 }
+    }
+    let fields = args[(idx + 2u64)..args.len()]
+    match st.hexpire_fields(sess.db, store.Key.from_slice(args[1].view_of()), fields, at_ms, flags, now_ms) {
+        .WrongType => err_wrongtype(mut out)
+        .Ok { results } => {
+            resp.encode_array_header(mut out, results.len())
+            for r in results { resp.encode_int(mut out, r) }
+        }
+    }
+}
+
+priv fn handle_hfield_ttl(mut st: store.Store, sess: Session, args: [std.bytes.Bytes], mode: u8, now_ms: i64, mut out: std.bytes.Bytes) {
+    // HTTL key FIELDS numfields field [field ...]
+    if args.len() < 5u64 || !resp.bytes_eq_ascii_ci(args[2].view_of(), "FIELDS") {
+        err_syntax(mut out)
+        return
+    }
+    let .Some(nf) = resp.parse_i64_strict(args[3].view_of()) else { err_not_int(mut out); return }
+    if nf <= 0i64 || 4u64 + nf.to_u64() != args.len() {
+        resp.encode_error(mut out, "ERR The `numfields` parameter must match the number of arguments")
+        return
+    }
+    match st.hfield_ttl_op(sess.db, store.Key.from_slice(args[1].view_of()), args[4u64..args.len()], mode, now_ms) {
+        .WrongType => err_wrongtype(mut out)
+        .Ok { results } => {
+            resp.encode_array_header(mut out, results.len())
+            for r in results { resp.encode_int(mut out, r) }
+        }
+    }
+}

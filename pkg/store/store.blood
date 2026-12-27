@@ -42,14 +42,20 @@ impl std.Hash for Key {
     }
 }
 
-/// Stored value variants (Phase 1: String; Phase 2+: Hash, List, Set, ZSet, Stream).
+/// Stored value variants across all Valkey data types.
 pub enum Value {
     String { data: std.bytes.Bytes }
+    Hash { obj: HashObj }
+    List { obj: ListObj }
+    Set { obj: SetObj }
 }
 
 pub fn Value.type_name(v: Value) -> str {
     match v {
         .String { .. } => "string"
+        .Hash { .. } => "hash"
+        .List { .. } => "list"
+        .Set { .. } => "set"
     }
 }
 
@@ -136,6 +142,42 @@ priv fn next_rand(mut s: Store) -> u64 {
 priv fn next_version(mut s: Store) -> u64 {
     s.version_seq = s.version_seq + 1u64
     s.version_seq
+}
+
+priv fn insert_new_slot(
+    mut s: Store,
+    db_idx: u64,
+    move key: Key,
+    move val: Value,
+    has_expire: bool,
+    expire_at_ms: i64,
+    now_ms: i64,
+) -> u64 {
+    let ver = next_version(mut s)
+    let slot = EntrySlot {
+        alive: true
+        key: key.clone()
+        val: move val
+        has_expire
+        expire_at_ms
+        version: ver
+        lru_ms: now_ms
+    }
+    let slot_idx: u64 = if s.dbs[db_idx].free_list.len() > 0u64 {
+        let fi = s.dbs[db_idx].free_list.pop() ?? 0u64
+        s.dbs[db_idx].slots[fi] = move slot
+        fi
+    } else {
+        let ni = s.dbs[db_idx].slots.len()
+        s.dbs[db_idx].slots.push(move slot)
+        ni
+    }
+    let _ = s.dbs[db_idx].index.insert(move key, slot_idx)
+    s.dbs[db_idx].live_count = s.dbs[db_idx].live_count + 1u64
+    if has_expire {
+        s.dbs[db_idx].expire_count = s.dbs[db_idx].expire_count + 1u64
+    }
+    slot_idx
 }
 
 /// Remove a live slot by index (internal helper).
@@ -328,6 +370,7 @@ pub fn Store.get_string(mut s: Store, db_idx: u64, key: Key, now_ms: i64) -> Get
     s.dbs[db_idx].slots[idx].lru_ms = now_ms
     match s.dbs[db_idx].slots[idx].val {
         .String { data } => .Hit { data: data.clone() }
+        _ => .WrongType
     }
 }
 
@@ -345,6 +388,7 @@ pub fn Store.set_string(
         if existing is .Some(idx) {
             match s.dbs[db_idx].slots[idx].val {
                 .String { data } => { old_val = .Some(data.clone()) }
+                _ => return .WrongType
             }
         }
     }
@@ -445,11 +489,13 @@ pub fn Store.append_string(
     if lookup_live(mut s, db_idx, key, now_ms) is .Some(idx) {
         let cur_len = match s.dbs[db_idx].slots[idx].val {
             .String { data } => data.len()
+            _ => return .WrongType
         }
         if cur_len + suffix.len() > max_len { return .TooLarge }
         let merged = std.bytes.Bytes.with_capacity(cur_len + suffix.len())
         match s.dbs[db_idx].slots[idx].val {
             .String { data } => merged.push_bytes(data.view_of())
+            _ => return .WrongType
         }
         merged.push_bytes(suffix)
         let nl = merged.len()
@@ -482,6 +528,7 @@ pub fn Store.setrange_string(
         if existing is .Some(idx) {
             let len = match s.dbs[db_idx].slots[idx].val {
                 .String { data } => data.len()
+                _ => return .WrongType
             }
             return .Ok { new_len: len }
         }
@@ -495,6 +542,7 @@ pub fn Store.setrange_string(
     if existing is .Some(idx) {
         match s.dbs[db_idx].slots[idx].val {
             .String { data } => buf.push_bytes(data.view_of())
+            _ => return .WrongType
         }
     }
     let target_len = if end_pos > buf.len() { end_pos } else { buf.len() }
@@ -532,6 +580,7 @@ pub fn Store.incr_by(
     if existing is .Some(idx) {
         let parsed = match s.dbs[db_idx].slots[idx].val {
             .String { data } => parse_i64_strict(data.view_of())
+            _ => return .WrongType
         }
         let .Some(iv) = parsed else { return .NotInteger }
         cur_val = iv
@@ -587,6 +636,7 @@ pub fn Store.incr_by_float(
                     }
                 }
             }
+            _ => return .WrongType
         }
         let .Some(fv) = ok else { return .NotFloat }
         cur_val = fv
@@ -646,6 +696,15 @@ pub fn Store.object_encoding(mut s: Store, db_idx: u64, key: Key, now_ms: i64) -
             } else {
                 .Some("raw")
             }
+        }
+        .Hash { obj } => {
+            if obj.fields.len() <= 128u64 { .Some("listpack") } else { .Some("hashtable") }
+        }
+        .List { obj } => {
+            if obj.items.len() <= 128u64 { .Some("listpack") } else { .Some("quicklist") }
+        }
+        .Set { obj } => {
+            if obj.members.len() <= 128u64 { .Some("listpack") } else { .Some("hashtable") }
         }
     }
 }

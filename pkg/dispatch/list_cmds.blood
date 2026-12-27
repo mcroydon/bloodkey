@@ -1,0 +1,233 @@
+/// List command handlers (LPUSH, RPUSH, LPOP, RPOP, LRANGE, LINDEX, LSET, LREM, LTRIM, LINSERT, LPOS, LMOVE, LMPOP).
+namespace dispatch
+
+priv fn handle_lpush_rpush(
+    mut st: store.Store,
+    sess: Session,
+    args: [std.bytes.Bytes],
+    left: bool,
+    only_if_exists: bool,
+    now_ms: i64,
+    mut out: std.bytes.Bytes,
+) {
+    if args.len() < 3u64 { err_arity(mut out, if left { "lpush" } else { "rpush" }); return }
+    let side = if left { store.ListSide.Left } else { store.ListSide.Right }
+    match st.lpush_or_rpush(sess.db, store.Key.from_slice(args[1].view_of()), args[2u64..args.len()], side, only_if_exists, now_ms) {
+        .WrongType => err_wrongtype(mut out)
+        .Ok { value } => resp.encode_int(mut out, value)
+        .OutOfRange => err_syntax(mut out)
+    }
+}
+
+priv fn handle_lpop_rpop(mut st: store.Store, sess: Session, args: [std.bytes.Bytes], left: bool, now_ms: i64, mut out: std.bytes.Bytes) {
+    let cname = if left { "lpop" } else { "rpop" }
+    if args.len() < 2u64 || args.len() > 3u64 { err_arity(mut out, cname); return }
+    let has_count = args.len() == 3u64
+    let count: u64 = 1u64
+    if has_count {
+        let .Some(c) = resp.parse_i64_strict(args[2].view_of()) else { err_not_int(mut out); return }
+        if c < 0i64 { resp.encode_error(mut out, "ERR value is out of range, must be positive"); return }
+        count = c.to_u64()
+    }
+    match st.lpop_or_rpop(sess.db, store.Key.from_slice(args[1].view_of()), left, count, now_ms) {
+        .WrongType => err_wrongtype(mut out)
+        .Ok { items } => {
+            if !has_count {
+                if items.len() == 0u64 {
+                    resp.encode_null(mut out, sess.proto)
+                } else {
+                    resp.encode_bulk_slice(mut out, items[0].view_of())
+                }
+            } else {
+                if items.len() == 0u64 {
+                    resp.encode_null_array(mut out, sess.proto)
+                } else {
+                    resp.encode_array_header(mut out, items.len())
+                    for it in items { resp.encode_bulk_slice(mut out, it.view_of()) }
+                }
+            }
+        }
+    }
+}
+
+priv fn handle_lrange(mut st: store.Store, sess: Session, args: [std.bytes.Bytes], now_ms: i64, mut out: std.bytes.Bytes) {
+    if args.len() != 4u64 { err_arity(mut out, "lrange"); return }
+    let .Some(start) = resp.parse_i64_strict(args[2].view_of()) else { err_not_int(mut out); return }
+    let .Some(stop) = resp.parse_i64_strict(args[3].view_of()) else { err_not_int(mut out); return }
+    match st.lrange(sess.db, store.Key.from_slice(args[1].view_of()), start, stop, now_ms) {
+        .WrongType => err_wrongtype(mut out)
+        .Ok { items } => {
+            resp.encode_array_header(mut out, items.len())
+            for it in items { resp.encode_bulk_slice(mut out, it.view_of()) }
+        }
+    }
+}
+
+priv fn handle_lindex(mut st: store.Store, sess: Session, args: [std.bytes.Bytes], now_ms: i64, mut out: std.bytes.Bytes) {
+    if args.len() != 3u64 { err_arity(mut out, "lindex"); return }
+    let .Some(idx) = resp.parse_i64_strict(args[2].view_of()) else { err_not_int(mut out); return }
+    match st.lindex(sess.db, store.Key.from_slice(args[1].view_of()), idx, now_ms) {
+        .WrongType => err_wrongtype(mut out)
+        .Miss => resp.encode_null(mut out, sess.proto)
+        .Hit { data } => resp.encode_bulk_slice(mut out, data.view_of())
+    }
+}
+
+priv fn handle_lset(mut st: store.Store, sess: Session, args: [std.bytes.Bytes], now_ms: i64, mut out: std.bytes.Bytes) {
+    if args.len() != 4u64 { err_arity(mut out, "lset"); return }
+    let .Some(idx) = resp.parse_i64_strict(args[2].view_of()) else { err_not_int(mut out); return }
+    let rc = st.lset(sess.db, store.Key.from_slice(args[1].view_of()), idx, args[3].clone(), now_ms)
+    if rc == -2i8 { err_wrongtype(mut out) }
+    else if rc == -1i8 { resp.encode_error(mut out, "ERR no such key") }
+    else if rc == 0i8 { resp.encode_error(mut out, "ERR index out of range") }
+    else { resp.encode_ok(mut out) }
+}
+
+priv fn handle_ltrim(mut st: store.Store, sess: Session, args: [std.bytes.Bytes], now_ms: i64, mut out: std.bytes.Bytes) {
+    if args.len() != 4u64 { err_arity(mut out, "ltrim"); return }
+    let .Some(start) = resp.parse_i64_strict(args[2].view_of()) else { err_not_int(mut out); return }
+    let .Some(stop) = resp.parse_i64_strict(args[3].view_of()) else { err_not_int(mut out); return }
+    if st.ltrim(sess.db, store.Key.from_slice(args[1].view_of()), start, stop, now_ms) {
+        resp.encode_ok(mut out)
+    } else {
+        err_wrongtype(mut out)
+    }
+}
+
+priv fn handle_lrem(mut st: store.Store, sess: Session, args: [std.bytes.Bytes], now_ms: i64, mut out: std.bytes.Bytes) {
+    if args.len() != 4u64 { err_arity(mut out, "lrem"); return }
+    let .Some(cnt) = resp.parse_i64_strict(args[2].view_of()) else { err_not_int(mut out); return }
+    match st.lrem(sess.db, store.Key.from_slice(args[1].view_of()), cnt, args[3].view_of(), now_ms) {
+        .WrongType => err_wrongtype(mut out)
+        .Ok { value } => resp.encode_int(mut out, value)
+        .OutOfRange => err_syntax(mut out)
+    }
+}
+
+priv fn handle_linsert(mut st: store.Store, sess: Session, args: [std.bytes.Bytes], now_ms: i64, mut out: std.bytes.Bytes) {
+    if args.len() != 5u64 { err_arity(mut out, "linsert"); return }
+    let dir = args[2].view_of()
+    let before = if resp.bytes_eq_ascii_ci(dir, "BEFORE") {
+        true
+    } else if resp.bytes_eq_ascii_ci(dir, "AFTER") {
+        false
+    } else {
+        err_syntax(mut out)
+        return
+    }
+    match st.linsert(sess.db, store.Key.from_slice(args[1].view_of()), before, args[3].view_of(), args[4].clone(), now_ms) {
+        .WrongType => err_wrongtype(mut out)
+        .Ok { value } => resp.encode_int(mut out, value)
+        .OutOfRange => err_syntax(mut out)
+    }
+}
+
+priv fn handle_lpos(mut st: store.Store, sess: Session, args: [std.bytes.Bytes], now_ms: i64, mut out: std.bytes.Bytes) {
+    if args.len() < 3u64 { err_arity(mut out, "lpos"); return }
+    let rank: i64 = 1i64
+    let has_count = false
+    let count: u64 = 1u64
+    let maxlen: u64 = 0u64
+    let i: u64 = 3u64
+    while i < args.len() {
+        let opt = args[i].view_of()
+        if i + 1u64 >= args.len() { err_syntax(mut out); return }
+        let .Some(v) = resp.parse_i64_strict(args[i + 1u64].view_of()) else { err_not_int(mut out); return }
+        if resp.bytes_eq_ascii_ci(opt, "RANK") {
+            if v == 0i64 { resp.encode_error(mut out, "ERR RANK can't be zero"); return }
+            rank = v
+        } else if resp.bytes_eq_ascii_ci(opt, "COUNT") {
+            if v < 0i64 { resp.encode_error(mut out, "ERR COUNT can't be negative"); return }
+            has_count = true
+            count = v.to_u64()
+        } else if resp.bytes_eq_ascii_ci(opt, "MAXLEN") {
+            if v < 0i64 { resp.encode_error(mut out, "ERR MAXLEN can't be negative"); return }
+            maxlen = v.to_u64()
+        } else {
+            err_syntax(mut out)
+            return
+        }
+        i = i + 2u64
+    }
+    let .Some(matches) = st.lpos(sess.db, store.Key.from_slice(args[1].view_of()), args[2].view_of(), rank, count, maxlen, now_ms) else {
+        err_wrongtype(mut out)
+        return
+    }
+    if !has_count {
+        if matches.len() == 0u64 {
+            resp.encode_null(mut out, sess.proto)
+        } else {
+            resp.encode_int(mut out, matches[0])
+        }
+    } else {
+        resp.encode_array_header(mut out, matches.len())
+        for m in matches { resp.encode_int(mut out, m) }
+    }
+}
+
+priv fn handle_lmove(mut st: store.Store, sess: Session, args: [std.bytes.Bytes], is_rpoplpush: bool, now_ms: i64, mut out: std.bytes.Bytes) {
+    let src_left = false
+    let dst_left = true
+    if is_rpoplpush {
+        if args.len() != 3u64 { err_arity(mut out, "rpoplpush"); return }
+    } else {
+        if args.len() != 5u64 { err_arity(mut out, "lmove"); return }
+        let d1 = args[3].view_of()
+        let d2 = args[4].view_of()
+        if resp.bytes_eq_ascii_ci(d1, "LEFT") { src_left = true }
+        else if resp.bytes_eq_ascii_ci(d1, "RIGHT") { src_left = false }
+        else { err_syntax(mut out); return }
+        if resp.bytes_eq_ascii_ci(d2, "LEFT") { dst_left = true }
+        else if resp.bytes_eq_ascii_ci(d2, "RIGHT") { dst_left = false }
+        else { err_syntax(mut out); return }
+    }
+    let ss = if src_left { store.ListSide.Left } else { store.ListSide.Right }
+    let ds = if dst_left { store.ListSide.Left } else { store.ListSide.Right }
+    match st.lmove(sess.db, store.Key.from_slice(args[1].view_of()), store.Key.from_slice(args[2].view_of()), ss, ds, now_ms) {
+        .WrongType => err_wrongtype(mut out)
+        .Miss => resp.encode_null(mut out, sess.proto)
+        .Hit { data } => resp.encode_bulk_slice(mut out, data.view_of())
+    }
+}
+
+priv fn handle_lmpop(mut st: store.Store, sess: Session, args: [std.bytes.Bytes], now_ms: i64, mut out: std.bytes.Bytes) {
+    // LMPOP numkeys key [key ...] <LEFT|RIGHT> [COUNT count]
+    if args.len() < 4u64 { err_arity(mut out, "lmpop"); return }
+    let .Some(nk) = resp.parse_i64_strict(args[1].view_of()) else { err_not_int(mut out); return }
+    if nk <= 0i64 { resp.encode_error(mut out, "ERR numkeys should be greater than 0"); return }
+    let dir_idx = 2u64 + nk.to_u64()
+    if dir_idx >= args.len() { err_syntax(mut out); return }
+    let left = if resp.bytes_eq_ascii_ci(args[dir_idx].view_of(), "LEFT") {
+        true
+    } else if resp.bytes_eq_ascii_ci(args[dir_idx].view_of(), "RIGHT") {
+        false
+    } else {
+        err_syntax(mut out)
+        return
+    }
+    let count: u64 = 1u64
+    if dir_idx + 1u64 < args.len() {
+        if dir_idx + 3u64 != args.len() || !resp.bytes_eq_ascii_ci(args[dir_idx + 1u64].view_of(), "COUNT") {
+            err_syntax(mut out)
+            return
+        }
+        let .Some(c) = resp.parse_i64_strict(args[dir_idx + 2u64].view_of()) else { err_not_int(mut out); return }
+        if c <= 0i64 { resp.encode_error(mut out, "ERR count should be greater than 0"); return }
+        count = c.to_u64()
+    }
+    for ki in 2u64..dir_idx {
+        match st.lpop_or_rpop(sess.db, store.Key.from_slice(args[ki].view_of()), left, count, now_ms) {
+            .WrongType => { err_wrongtype(mut out); return }
+            .Ok { items } => {
+                if items.len() > 0u64 {
+                    resp.encode_array_header(mut out, 2u64)
+                    resp.encode_bulk_slice(mut out, args[ki].view_of())
+                    resp.encode_array_header(mut out, items.len())
+                    for it in items { resp.encode_bulk_slice(mut out, it.view_of()) }
+                    return
+                }
+            }
+        }
+    }
+    resp.encode_null_array(mut out, sess.proto)
+}

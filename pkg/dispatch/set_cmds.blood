@@ -1,0 +1,179 @@
+/// Set command handlers (SADD, SREM, SMEMBERS, SISMEMBER, SMISMEMBER, SCARD, SPOP, SRANDMEMBER, SMOVE, algebra, SSCAN).
+namespace dispatch
+
+priv fn handle_sadd_srem(mut st: store.Store, sess: Session, args: [std.bytes.Bytes], is_add: bool, now_ms: i64, mut out: std.bytes.Bytes) {
+    if args.len() < 3u64 { err_arity(mut out, if is_add { "sadd" } else { "srem" }); return }
+    let res = if is_add {
+        st.sadd(sess.db, store.Key.from_slice(args[1].view_of()), args[2u64..args.len()], now_ms)
+    } else {
+        st.srem(sess.db, store.Key.from_slice(args[1].view_of()), args[2u64..args.len()], now_ms)
+    }
+    match res {
+        .WrongType => err_wrongtype(mut out)
+        .Ok { value } => resp.encode_int(mut out, value)
+    }
+}
+
+priv fn handle_smembers(mut st: store.Store, sess: Session, args: [std.bytes.Bytes], now_ms: i64, mut out: std.bytes.Bytes) {
+    if args.len() != 2u64 { err_arity(mut out, "smembers"); return }
+    match st.smembers(sess.db, store.Key.from_slice(args[1].view_of()), now_ms) {
+        .WrongType => err_wrongtype(mut out)
+        .Ok { items } => {
+            let vals = Vec.with_capacity<resp.Value>(items.len())
+            for it in items { vals.push(.BulkString { data: it.clone() }) }
+            resp.encode_value(mut out, .Set { items: move vals }, sess.proto)
+        }
+    }
+}
+
+priv fn handle_smismember(mut st: store.Store, sess: Session, args: [std.bytes.Bytes], now_ms: i64, mut out: std.bytes.Bytes) {
+    if args.len() < 3u64 { err_arity(mut out, "smismember"); return }
+    let key = store.Key.from_slice(args[1].view_of())
+    let res: Vec<i64> = []
+    for i in 2u64..args.len() {
+        match st.sismember(sess.db, key, args[i].view_of(), now_ms) {
+            .WrongType => { err_wrongtype(mut out); return }
+            .Ok { value } => res.push(value)
+        }
+    }
+    resp.encode_array_header(mut out, res.len())
+    for v in res { resp.encode_int(mut out, v) }
+}
+
+priv fn handle_spop(mut st: store.Store, sess: Session, args: [std.bytes.Bytes], now_ms: i64, mut out: std.bytes.Bytes) {
+    if args.len() < 2u64 || args.len() > 3u64 { err_arity(mut out, "spop"); return }
+    let has_count = args.len() == 3u64
+    let count: u64 = 1u64
+    if has_count {
+        let .Some(c) = resp.parse_i64_strict(args[2].view_of()) else { err_not_int(mut out); return }
+        if c < 0i64 { resp.encode_error(mut out, "ERR value is out of range, must be positive"); return }
+        count = c.to_u64()
+    }
+    match st.spop(sess.db, store.Key.from_slice(args[1].view_of()), count, now_ms) {
+        .WrongType => err_wrongtype(mut out)
+        .Ok { items } => {
+            if !has_count {
+                if items.len() == 0u64 { resp.encode_null(mut out, sess.proto) }
+                else { resp.encode_bulk_slice(mut out, items[0].view_of()) }
+            } else {
+                resp.encode_array_header(mut out, items.len())
+                for it in items { resp.encode_bulk_slice(mut out, it.view_of()) }
+            }
+        }
+    }
+}
+
+priv fn handle_srandmember(mut st: store.Store, sess: Session, args: [std.bytes.Bytes], now_ms: i64, mut out: std.bytes.Bytes) {
+    if args.len() < 2u64 || args.len() > 3u64 { err_arity(mut out, "srandmember"); return }
+    let has_count = args.len() == 3u64
+    let count: i64 = 1i64
+    if has_count {
+        let .Some(c) = resp.parse_i64_strict(args[2].view_of()) else { err_not_int(mut out); return }
+        count = c
+    }
+    match st.srandmember(sess.db, store.Key.from_slice(args[1].view_of()), count, now_ms) {
+        .WrongType => err_wrongtype(mut out)
+        .Ok { items } => {
+            if !has_count {
+                if items.len() == 0u64 { resp.encode_null(mut out, sess.proto) }
+                else { resp.encode_bulk_slice(mut out, items[0].view_of()) }
+            } else {
+                resp.encode_array_header(mut out, items.len())
+                for it in items { resp.encode_bulk_slice(mut out, it.view_of()) }
+            }
+        }
+    }
+}
+
+priv fn handle_set_algebra(mut st: store.Store, sess: Session, args: [std.bytes.Bytes], op: u8, store_dst: bool, now_ms: i64, mut out: std.bytes.Bytes) {
+    let min_args: u64 = if store_dst { 3u64 } else { 2u64 }
+    if args.len() < min_args { err_arity(mut out, "setop"); return }
+    let keys_start: u64 = if store_dst { 2u64 } else { 1u64 }
+    match st.set_algebra(sess.db, args[keys_start..args.len()], op, now_ms) {
+        .WrongType => err_wrongtype(mut out)
+        .Ok { items } => {
+            if store_dst {
+                let dst = store.Key.from_slice(args[1].view_of())
+                let _ = st.del_key(sess.db, dst, now_ms)
+                if items.len() == 0u64 {
+                    resp.encode_int(mut out, 0i64)
+                } else {
+                    let _ = st.sadd(sess.db, move dst, items.view_of(), now_ms)
+                    resp.encode_int(mut out, items.len().to_i64())
+                }
+            } else {
+                let vals = Vec.with_capacity<resp.Value>(items.len())
+                for it in items { vals.push(.BulkString { data: it.clone() }) }
+                resp.encode_value(mut out, .Set { items: move vals }, sess.proto)
+            }
+        }
+    }
+}
+
+priv fn handle_sintercard(mut st: store.Store, sess: Session, args: [std.bytes.Bytes], now_ms: i64, mut out: std.bytes.Bytes) {
+    // SINTERCARD numkeys key [key ...] [LIMIT limit]
+    if args.len() < 3u64 { err_arity(mut out, "sintercard"); return }
+    let .Some(nk) = resp.parse_i64_strict(args[1].view_of()) else { err_not_int(mut out); return }
+    if nk <= 0i64 { resp.encode_error(mut out, "ERR numkeys should be greater than 0"); return }
+    let end_keys = 2u64 + nk.to_u64()
+    if end_keys > args.len() { err_syntax(mut out); return }
+    let limit: u64 = 0u64
+    if end_keys < args.len() {
+        if end_keys + 2u64 != args.len() || !resp.bytes_eq_ascii_ci(args[end_keys].view_of(), "LIMIT") {
+            err_syntax(mut out)
+            return
+        }
+        let .Some(lv) = resp.parse_i64_strict(args[end_keys + 1u64].view_of()) else { err_not_int(mut out); return }
+        if lv < 0i64 { resp.encode_error(mut out, "ERR LIMIT can't be negative"); return }
+        limit = lv.to_u64()
+    }
+    match st.set_algebra(sess.db, args[2u64..end_keys], 0u8, now_ms) {
+        .WrongType => err_wrongtype(mut out)
+        .Ok { items } => {
+            let cnt = if limit > 0u64 && items.len() > limit { limit } else { items.len() }
+            resp.encode_int(mut out, cnt.to_i64())
+        }
+    }
+}
+
+priv fn handle_sscan(mut st: store.Store, sess: Session, args: [std.bytes.Bytes], now_ms: i64, mut out: std.bytes.Bytes) {
+    if args.len() < 3u64 { err_arity(mut out, "sscan"); return }
+    let .Some(cur_i) = resp.parse_i64_strict(args[2].view_of()) else {
+        resp.encode_error(mut out, "ERR invalid cursor")
+        return
+    }
+    if cur_i < 0i64 { resp.encode_error(mut out, "ERR invalid cursor"); return }
+    let match_idx: Option<u64> = .None
+    let count_hint: u64 = 10u64
+    let i: u64 = 3u64
+    while i < args.len() {
+        let opt = args[i].view_of()
+        if resp.bytes_eq_ascii_ci(opt, "MATCH") {
+            if i + 1u64 >= args.len() { err_syntax(mut out); return }
+            match_idx = .Some(i + 1u64)
+            i = i + 2u64
+        } else if resp.bytes_eq_ascii_ci(opt, "COUNT") {
+            if i + 1u64 >= args.len() { err_syntax(mut out); return }
+            let .Some(c) = resp.parse_i64_strict(args[i + 1u64].view_of()) else { err_not_int(mut out); return }
+            if c <= 0i64 { err_syntax(mut out); return }
+            count_hint = c.to_u64()
+            i = i + 2u64
+        } else {
+            err_syntax(mut out)
+            return
+        }
+    }
+    let pat: Option<[u8]> = match match_idx {
+        .Some(mi) => .Some(args[mi].view_of())
+        .None => .None
+    }
+    match st.sscan(sess.db, store.Key.from_slice(args[1].view_of()), cur_i.to_u64(), pat, count_hint, now_ms) {
+        .WrongType => err_wrongtype(mut out)
+        .Ok { next_cursor, items } => {
+            resp.encode_array_header(mut out, 2u64)
+            resp.encode_bulk_str(mut out, "${next_cursor}")
+            resp.encode_array_header(mut out, items.len())
+            for it in items { resp.encode_bulk_slice(mut out, it.view_of()) }
+        }
+    }
+}
