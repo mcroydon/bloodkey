@@ -1,0 +1,1258 @@
+/// Valkey-compatible Streams & Consumer Groups (`Value.Stream`).
+/// Supports monotonic `ms-seq` IDs, auto-generation (`*` / `<ms>-*`), `MAXLEN`/`MINID` trimming,
+/// `XREAD`, `XGROUP`, `XREADGROUP` (PEL tracking & `NOACK`), `XACK`, `XPENDING`, `XCLAIM`, `XAUTOCLAIM`, `XINFO`.
+namespace store
+
+@derive(Eq, Copy)
+pub struct StreamId {
+    pub ms: u64
+    pub seq: u64
+}
+
+pub fn stream_id_zero() -> StreamId {
+    StreamId { ms: 0u64, seq: 0u64 }
+}
+
+pub fn stream_id_max() -> StreamId {
+    StreamId { ms: 18_446_744_073_709_551_615u64, seq: 18_446_744_073_709_551_615u64 }
+}
+
+pub fn stream_id_cmp(a: StreamId, b: StreamId) -> i8 {
+    if a.ms < b.ms { return -1i8 }
+    if a.ms > b.ms { return 1i8 }
+    if a.seq < b.seq { return -1i8 }
+    if a.seq > b.seq { return 1i8 }
+    0i8
+}
+
+pub fn stream_id_format(id: StreamId) -> str {
+    "${id.ms}-${id.seq}"
+}
+
+priv fn parse_u64_ascii(raw: [u8]) -> Option<u64> {
+    if raw.len() == 0u64 { return .None }
+    let acc: u64 = 0u64
+    for i in 0u64..raw.len() {
+        let c = raw[i]
+        if c < 48u8 || c > 57u8 { return .None }
+        let d = (c - 48u8).to_u64()
+        if acc > (18_446_744_073_709_551_615u64 - d) / 10u64 { return .None }
+        acc = acc * 10u64 + d
+    }
+    .Some(acc)
+}
+
+/// Parse an exact stream ID (`ms-seq` or `ms` defaulting seq=0).
+pub fn parse_stream_id_exact(raw: [u8]) -> Option<StreamId> {
+    if raw.len() == 0u64 { return .None }
+    let dash: Option<u64> = .None
+    for i in 0u64..raw.len() {
+        if raw[i] == 45u8 { dash = .Some(i); break }
+    }
+    match dash {
+        .None => {
+            let .Some(ms) = parse_u64_ascii(raw) else { return .None }
+            .Some(StreamId { ms: ms, seq: 0u64 })
+        }
+        .Some(pos) => {
+            let .Some(ms) = parse_u64_ascii(raw[0u64..pos]) else { return .None }
+            let .Some(seq) = parse_u64_ascii(raw[pos + 1u64..raw.len()]) else { return .None }
+            .Some(StreamId { ms: ms, seq: seq })
+        }
+    }
+}
+
+/// Parse a range bound (`-`, `+`, `id`, `(id`, or `ms` without `-seq`).
+@derive(Copy)
+pub struct StreamBound {
+    pub id: StreamId
+    pub exclusive: bool
+}
+
+pub fn parse_stream_bound(raw: [u8], is_end: bool) -> Option<StreamBound> {
+    if raw.len() == 0u64 { return .None }
+    if raw.len() == 1u64 && raw[0] == 45u8 {
+        return .Some(StreamBound { id: stream_id_zero(), exclusive: false })
+    }
+    if raw.len() == 1u64 && raw[0] == 43u8 {
+        return .Some(StreamBound { id: stream_id_max(), exclusive: false })
+    }
+    let excl = raw[0] == 40u8
+    let body = if excl { raw[1u64..raw.len()] } else { raw }
+    if body.len() == 0u64 { return .None }
+    let dash: Option<u64> = .None
+    for i in 0u64..body.len() {
+        if body[i] == 45u8 { dash = .Some(i); break }
+    }
+    match dash {
+        .None => {
+            let .Some(ms) = parse_u64_ascii(body) else { return .None }
+            let seq: u64 = if is_end { 18_446_744_073_709_551_615u64 } else { 0u64 }
+            .Some(StreamBound { id: StreamId { ms: ms, seq: seq }, exclusive: excl })
+        }
+        .Some(pos) => {
+            let .Some(ms) = parse_u64_ascii(body[0u64..pos]) else { return .None }
+            let .Some(seq) = parse_u64_ascii(body[pos + 1u64..body.len()]) else { return .None }
+            .Some(StreamBound { id: StreamId { ms: ms, seq: seq }, exclusive: excl })
+        }
+    }
+}
+
+@derive(Copy)
+pub enum StreamIdSpec {
+    Auto
+    AutoSeq { ms: u64 }
+    Exact { id: StreamId }
+}
+
+pub fn parse_xadd_id_spec(raw: [u8]) -> Option<StreamIdSpec> {
+    if raw.len() == 1u64 && raw[0] == 42u8 { return .Some(.Auto) }
+    let dash: Option<u64> = .None
+    for i in 0u64..raw.len() {
+        if raw[i] == 45u8 { dash = .Some(i); break }
+    }
+    if dash is .Some(pos) {
+        let .Some(ms) = parse_u64_ascii(raw[0u64..pos]) else { return .None }
+        let rhs = raw[pos + 1u64..raw.len()]
+        if rhs.len() == 1u64 && rhs[0] == 42u8 {
+            return .Some(.AutoSeq { ms: ms })
+        }
+        let .Some(seq) = parse_u64_ascii(rhs) else { return .None }
+        return .Some(.Exact { id: StreamId { ms: ms, seq: seq } })
+    }
+    let .Some(ms) = parse_u64_ascii(raw) else { return .None }
+    .Some(.Exact { id: StreamId { ms: ms, seq: 0u64 } })
+}
+
+pub struct StreamEntry {
+    pub id: StreamId
+    pub fields: Vec<(std.bytes.Bytes, std.bytes.Bytes)>
+}
+
+pub struct PelEntry {
+    pub id: StreamId
+    pub consumer: std.bytes.Bytes
+    pub delivery_ms: i64
+    pub delivery_count: u64
+}
+
+pub struct StreamGroup {
+    pub name: std.bytes.Bytes
+    pub last_delivered: StreamId
+    pub entries_read: u64
+    pub consumers: Vec<std.bytes.Bytes>
+    pub pel: Vec<PelEntry>
+}
+
+pub struct StreamObj {
+    pub entries: Vec<StreamEntry>
+    pub last_id: StreamId
+    pub entries_added: u64
+    pub max_deleted_id: StreamId
+    pub groups: Vec<StreamGroup>
+}
+
+pub fn StreamObj.new() -> StreamObj {
+    StreamObj {
+        entries: []
+        last_id: stream_id_zero()
+        entries_added: 0u64
+        max_deleted_id: stream_id_zero()
+        groups: []
+    }
+}
+
+priv fn bytes_eq_slice(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn clone_stream_entry(e: StreamEntry) -> StreamEntry {
+    let fs: Vec<(std.bytes.Bytes, std.bytes.Bytes)> = Vec.with_capacity(e.fields.len())
+    for pair in e.fields {
+        fs.push((pair.0.clone(), pair.1.clone()))
+    }
+    StreamEntry { id: e.id, fields: move fs }
+}
+
+priv fn stream_ensure_consumer(mut g: StreamGroup, consumer: [u8]) -> bool {
+    for c in g.consumers {
+        if bytes_eq_slice(c.view_of(), consumer) { return false }
+    }
+    let b = std.bytes.Bytes.with_capacity(consumer.len())
+    b.push_bytes(consumer)
+    g.consumers.push(move b)
+    true
+}
+
+priv fn stream_find_group(obj: StreamObj, name: [u8]) -> Option<u64> {
+    for i in 0u64..obj.groups.len() {
+        if bytes_eq_slice(obj.groups[i].name.view_of(), name) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn stream_find_entry(obj: StreamObj, id: StreamId) -> Option<u64> {
+    // Binary search on monotonically sorted entries
+    let lo: u64 = 0u64
+    let hi: u64 = obj.entries.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let c = stream_id_cmp(obj.entries[mid].id, id)
+        if c == 0i8 { return .Some(mid) }
+        if c < 0i8 { lo = mid + 1u64 } else { hi = mid }
+    }
+    .None
+}
+
+priv fn stream_trim_in_place(mut obj: StreamObj, maxlen: Option<u64>, minid: Option<StreamId>) -> u64 {
+    let removed: u64 = 0u64
+    let drop_n: u64 = 0u64
+    if maxlen is .Some(ml) {
+        if obj.entries.len() > ml {
+            drop_n = obj.entries.len() - ml
+        }
+    }
+    if minid is .Some(mid) {
+        let idx: u64 = 0u64
+        while idx < obj.entries.len() && stream_id_cmp(obj.entries[idx].id, mid) < 0i8 {
+            idx = idx + 1u64
+        }
+        if idx > drop_n { drop_n = idx }
+    }
+    if drop_n > 0u64 {
+        let kept: Vec<StreamEntry> = Vec.with_capacity(obj.entries.len() - drop_n)
+        for i in drop_n..obj.entries.len() {
+            kept.push(clone_stream_entry(obj.entries[i]))
+        }
+        removed = drop_n
+        obj.entries = move kept
+    }
+    removed
+}
+
+// --- Outcomes ---
+
+@derive(Copy)
+pub enum XAddOutcome {
+    Ok { id: StreamId }
+    NoMkStream
+    WrongType
+    ZeroId
+    NotGreater
+    Overflow
+}
+
+@derive(Copy)
+pub enum StreamIntOutcome {
+    Ok { value: i64 }
+    WrongType
+    NoKey
+    NoGroup
+}
+
+@derive(Copy)
+pub enum StreamUnitOutcome {
+    Ok
+    WrongType
+    NoKey
+    NoGroup
+    BusyGroup
+    InvalidId
+}
+
+pub enum StreamRangeOutcome {
+    Ok { entries: Vec<StreamEntry> }
+    WrongType
+}
+
+pub enum XReadOutcome {
+    Ok { streams: Vec<(std.bytes.Bytes, Vec<StreamEntry>)> }
+    WrongType
+    NoGroup
+}
+
+pub struct XPendingSummary {
+    pub count: u64
+    pub min_id: Option<StreamId>
+    pub max_id: Option<StreamId>
+    pub consumers: Vec<(std.bytes.Bytes, u64)>
+}
+
+pub enum XPendingSummaryOutcome {
+    Ok { summary: XPendingSummary }
+    WrongType
+    NoGroup
+}
+
+pub enum XPendingRangeOutcome {
+    Ok { items: Vec<PelEntry> }
+    WrongType
+    NoGroup
+}
+
+@derive(Copy)
+pub struct XGroupCreateOptions {
+    pub use_dollar: bool
+    pub exact_id: StreamId
+    pub mkstream: bool
+    pub entries_read: Option<u64>
+}
+
+@derive(Copy)
+pub struct XClaimOptions {
+    pub min_idle_ms: i64
+    pub justid: bool
+    pub force: bool
+    pub override_delivery_ms: Option<i64>
+    pub override_retry: Option<u64>
+}
+
+pub enum XClaimOutcome {
+    OkEntries { entries: Vec<StreamEntry> }
+    OkIds { ids: Vec<StreamId> }
+    WrongType
+    NoGroup
+}
+
+pub enum XAutoClaimOutcome {
+    Ok { next_id: StreamId, entries: Vec<StreamEntry>, ids: Vec<StreamId>, deleted: Vec<StreamId> }
+    WrongType
+    NoGroup
+}
+
+pub struct XInfoStreamData {
+    pub length: u64
+    pub groups: u64
+    pub last_id: StreamId
+    pub max_deleted_id: StreamId
+    pub entries_added: u64
+    pub first_entry: Option<StreamEntry>
+    pub last_entry: Option<StreamEntry>
+}
+
+pub enum XInfoStreamOutcome {
+    Ok { data: XInfoStreamData }
+    WrongType
+    NoKey
+}
+
+pub struct XInfoGroupData {
+    pub name: std.bytes.Bytes
+    pub consumers: u64
+    pub pending: u64
+    pub last_delivered: StreamId
+    pub entries_read: u64
+    pub lag: u64
+}
+
+pub enum XInfoGroupsOutcome {
+    Ok { groups: Vec<XInfoGroupData> }
+    WrongType
+    NoKey
+}
+
+pub struct XInfoConsumerData {
+    pub name: std.bytes.Bytes
+    pub pending: u64
+    pub idle_ms: i64
+}
+
+pub enum XInfoConsumersOutcome {
+    Ok { consumers: Vec<XInfoConsumerData> }
+    WrongType
+    NoKey
+    NoGroup
+}
+
+priv fn compute_next_id(spec: StreamIdSpec, last: StreamId, now_ms: i64) -> Result<StreamId, u8> {
+    // Error codes: 1 = ZeroId, 2 = NotGreater, 3 = Overflow
+    let max_u64 = 18_446_744_073_709_551_615u64
+    match spec {
+        .Auto => {
+            let cur_ms: u64 = if now_ms > 0i64 { now_ms.to_u64() } else { 0u64 }
+            if cur_ms > last.ms {
+                .Ok(StreamId { ms: cur_ms, seq: 0u64 })
+            } else {
+                if last.seq == max_u64 { return .Err(3u8) }
+                .Ok(StreamId { ms: last.ms, seq: last.seq + 1u64 })
+            }
+        }
+        .AutoSeq { ms } => {
+            if ms < last.ms { return .Err(2u8) }
+            if ms == last.ms {
+                if last.seq == max_u64 { return .Err(3u8) }
+                .Ok(StreamId { ms: ms, seq: last.seq + 1u64 })
+            } else {
+                let seq: u64 = if ms == 0u64 { 1u64 } else { 0u64 }
+                .Ok(StreamId { ms: ms, seq: seq })
+            }
+        }
+        .Exact { id } => {
+            if id.ms == 0u64 && id.seq == 0u64 { return .Err(1u8) }
+            if stream_id_cmp(id, last) <= 0i8 { return .Err(2u8) }
+            .Ok(id)
+        }
+    }
+}
+
+/// `XADD`
+pub fn Store.xadd(
+    mut s: Store,
+    db_idx: u64,
+    move key: Key,
+    spec: StreamIdSpec,
+    move fields: Vec<(std.bytes.Bytes, std.bytes.Bytes)>,
+    nomkstream: bool,
+    maxlen: Option<u64>,
+    minid: Option<StreamId>,
+    now_ms: i64,
+) -> XAddOutcome {
+    let existing = lookup_live(mut s, db_idx, key, now_ms)
+    if existing is .Some(idx) {
+        if !(s.dbs[db_idx].slots[idx].val is .Stream { .. }) { return .WrongType }
+        let old = std.mem.replace(mut s.dbs[db_idx].slots[idx].val, .String { data: std.bytes.Bytes.new() })
+        let obj = match move old {
+            .Stream { obj } => move obj
+            _ => StreamObj.new()
+        }
+        let next_id = match compute_next_id(spec, obj.last_id, now_ms) {
+            .Ok(id) => id
+            .Err(code) => {
+                s.dbs[db_idx].slots[idx].val = .Stream { obj: move obj }
+                if code == 1u8 { return .ZeroId }
+                if code == 3u8 { return .Overflow }
+                return .NotGreater
+            }
+        }
+        obj.entries.push(StreamEntry { id: next_id, fields: move fields })
+        obj.last_id = next_id
+        obj.entries_added = obj.entries_added + 1u64
+        let _ = stream_trim_in_place(mut obj, maxlen, minid)
+        s.dbs[db_idx].slots[idx].val = .Stream { obj: move obj }
+        s.dbs[db_idx].slots[idx].version = next_version(mut s)
+        s.dbs[db_idx].slots[idx].lru_ms = now_ms
+        .Ok { id: next_id }
+    } else {
+        if nomkstream { return .NoMkStream }
+        let obj = StreamObj.new()
+        let next_id = match compute_next_id(spec, obj.last_id, now_ms) {
+            .Ok(id) => id
+            .Err(code) => {
+                if code == 1u8 { return .ZeroId }
+                if code == 3u8 { return .Overflow }
+                return .NotGreater
+            }
+        }
+        obj.entries.push(StreamEntry { id: next_id, fields: move fields })
+        obj.last_id = next_id
+        obj.entries_added = 1u64
+        let _ = stream_trim_in_place(mut obj, maxlen, minid)
+        let _ = insert_new_slot(mut s, db_idx, move key, .Stream { obj: move obj }, false, 0i64, now_ms)
+        .Ok { id: next_id }
+    }
+}
+
+/// `XLEN`
+pub fn Store.xlen(mut s: Store, db_idx: u64, key: Key, now_ms: i64) -> StreamIntOutcome {
+    let .Some(idx) = lookup_live(mut s, db_idx, key, now_ms) else { return .Ok { value: 0i64 } }
+    match s.dbs[db_idx].slots[idx].val {
+        .Stream { obj } => .Ok { value: obj.entries.len().to_i64() }
+        _ => .WrongType
+    }
+}
+
+/// `XRANGE` / `XREVRANGE`
+pub fn Store.xrange(
+    mut s: Store,
+    db_idx: u64,
+    key: Key,
+    start: StreamBound,
+    end: StreamBound,
+    count: Option<u64>,
+    rev: bool,
+    now_ms: i64,
+) -> StreamRangeOutcome {
+    let .Some(idx) = lookup_live(mut s, db_idx, key, now_ms) else {
+        return .Ok { entries: [] }
+    }
+    match s.dbs[db_idx].slots[idx].val {
+        .Stream { obj } => {
+            let out: Vec<StreamEntry> = []
+            let n = obj.entries.len()
+            let limit = count ?? n
+            if rev {
+                let i = n
+                while i > 0u64 && out.len() < limit {
+                    i = i - 1u64
+                    let id = obj.entries[i].id
+                    let c_lo = stream_id_cmp(id, start.id)
+                    let c_hi = stream_id_cmp(id, end.id)
+                    let ok_lo = if start.exclusive { c_lo > 0i8 } else { c_lo >= 0i8 }
+                    let ok_hi = if end.exclusive { c_hi < 0i8 } else { c_hi <= 0i8 }
+                    if ok_lo && ok_hi {
+                        out.push(clone_stream_entry(obj.entries[i]))
+                    }
+                }
+            } else {
+                for i in 0u64..n {
+                    if out.len() >= limit { break }
+                    let id = obj.entries[i].id
+                    let c_lo = stream_id_cmp(id, start.id)
+                    let c_hi = stream_id_cmp(id, end.id)
+                    let ok_lo = if start.exclusive { c_lo > 0i8 } else { c_lo >= 0i8 }
+                    let ok_hi = if end.exclusive { c_hi < 0i8 } else { c_hi <= 0i8 }
+                    if ok_lo && ok_hi {
+                        out.push(clone_stream_entry(obj.entries[i]))
+                    }
+                }
+            }
+            .Ok { entries: move out }
+        }
+        _ => .WrongType
+    }
+}
+
+/// `XDEL`
+pub fn Store.xdel(mut s: Store, db_idx: u64, key: Key, ids: [StreamId], now_ms: i64) -> StreamIntOutcome {
+    let .Some(idx) = lookup_live(mut s, db_idx, key, now_ms) else { return .Ok { value: 0i64 } }
+    if !(s.dbs[db_idx].slots[idx].val is .Stream { .. }) { return .WrongType }
+    let old = std.mem.replace(mut s.dbs[db_idx].slots[idx].val, .String { data: std.bytes.Bytes.new() })
+    let obj = match move old {
+        .Stream { obj } => move obj
+        _ => StreamObj.new()
+    }
+    let removed: i64 = 0i64
+    let kept: Vec<StreamEntry> = Vec.with_capacity(obj.entries.len())
+    for e in obj.entries {
+        let hit = for target in ids {
+            if e.id == target { break true }
+        } else {
+            false
+        }
+        if hit {
+            removed = removed + 1i64
+            if stream_id_cmp(e.id, obj.max_deleted_id) > 0i8 {
+                obj.max_deleted_id = e.id
+            }
+        } else {
+            kept.push(clone_stream_entry(e))
+        }
+    }
+    obj.entries = move kept
+    s.dbs[db_idx].slots[idx].val = .Stream { obj: move obj }
+    if removed > 0i64 {
+        s.dbs[db_idx].slots[idx].version = next_version(mut s)
+        s.dbs[db_idx].slots[idx].lru_ms = now_ms
+    }
+    .Ok { value: removed }
+}
+
+/// `XTRIM`
+pub fn Store.xtrim(
+    mut s: Store,
+    db_idx: u64,
+    key: Key,
+    maxlen: Option<u64>,
+    minid: Option<StreamId>,
+    now_ms: i64,
+) -> StreamIntOutcome {
+    let .Some(idx) = lookup_live(mut s, db_idx, key, now_ms) else { return .Ok { value: 0i64 } }
+    if !(s.dbs[db_idx].slots[idx].val is .Stream { .. }) { return .WrongType }
+    let old = std.mem.replace(mut s.dbs[db_idx].slots[idx].val, .String { data: std.bytes.Bytes.new() })
+    let obj = match move old {
+        .Stream { obj } => move obj
+        _ => StreamObj.new()
+    }
+    let removed = stream_trim_in_place(mut obj, maxlen, minid)
+    s.dbs[db_idx].slots[idx].val = .Stream { obj: move obj }
+    if removed > 0u64 {
+        s.dbs[db_idx].slots[idx].version = next_version(mut s)
+        s.dbs[db_idx].slots[idx].lru_ms = now_ms
+    }
+    .Ok { value: removed.to_i64() }
+}
+
+/// `XSETID`
+pub fn Store.xsetid(
+    mut s: Store,
+    db_idx: u64,
+    key: Key,
+    last_id: StreamId,
+    entries_added: Option<u64>,
+    max_deleted: Option<StreamId>,
+    now_ms: i64,
+) -> StreamUnitOutcome {
+    let .Some(idx) = lookup_live(mut s, db_idx, key, now_ms) else { return .NoKey }
+    if !(s.dbs[db_idx].slots[idx].val is .Stream { .. }) { return .WrongType }
+    let old = std.mem.replace(mut s.dbs[db_idx].slots[idx].val, .String { data: std.bytes.Bytes.new() })
+    let obj = match move old {
+        .Stream { obj } => move obj
+        _ => StreamObj.new()
+    }
+    if stream_id_cmp(last_id, obj.last_id) < 0i8 {
+        s.dbs[db_idx].slots[idx].val = .Stream { obj: move obj }
+        return .InvalidId
+    }
+    obj.last_id = last_id
+    if entries_added is .Some(ea) { obj.entries_added = ea }
+    if max_deleted is .Some(md) { obj.max_deleted_id = md }
+    s.dbs[db_idx].slots[idx].val = .Stream { obj: move obj }
+    s.dbs[db_idx].slots[idx].version = next_version(mut s)
+    .Ok
+}
+
+/// Resolve `$` to a stream's current `last_id` (used for both non-blocking and blocking `XREAD`).
+pub fn Store.stream_last_id(mut s: Store, db_idx: u64, key: Key, now_ms: i64) -> Option<StreamId> {
+    let .Some(idx) = lookup_live(mut s, db_idx, key, now_ms) else { return .Some(stream_id_zero()) }
+    match s.dbs[db_idx].slots[idx].val {
+        .Stream { obj } => .Some(obj.last_id)
+        _ => .None
+    }
+}
+
+/// `XREAD` across one or more `(key, after_id)` pairs (already resolved from `$`).
+pub fn Store.xread(
+    mut s: Store,
+    db_idx: u64,
+    keys: [std.bytes.Bytes],
+    after_ids: [StreamId],
+    count: Option<u64>,
+    now_ms: i64,
+) -> XReadOutcome {
+    let result: Vec<(std.bytes.Bytes, Vec<StreamEntry>)> = []
+    for ki in 0u64..keys.len() {
+        let k = Key.from_slice(keys[ki].view_of())
+        let .Some(idx) = lookup_live(mut s, db_idx, k, now_ms) else { continue }
+        match s.dbs[db_idx].slots[idx].val {
+            .Stream { obj } => {
+                let after = after_ids[ki]
+                let limit = count ?? obj.entries.len()
+                let items: Vec<StreamEntry> = []
+                for e in obj.entries {
+                    if items.len() >= limit { break }
+                    if stream_id_cmp(e.id, after) > 0i8 {
+                        items.push(clone_stream_entry(e))
+                    }
+                }
+                if items.len() > 0u64 {
+                    result.push((keys[ki].clone(), move items))
+                }
+            }
+            _ => return .WrongType
+        }
+    }
+    .Ok { streams: move result }
+}
+
+/// `XGROUP CREATE key group <id|$> [MKSTREAM] [ENTRIESREAD n]`
+pub fn Store.xgroup_create(
+    mut s: Store,
+    db_idx: u64,
+    move key: Key,
+    group_name: [u8],
+    options: XGroupCreateOptions,
+    now_ms: i64,
+) -> StreamUnitOutcome {
+    let existing = lookup_live(mut s, db_idx, key, now_ms)
+    if existing is .None {
+        if !options.mkstream { return .NoKey }
+        let obj = StreamObj.new()
+        let gname = std.bytes.Bytes.with_capacity(group_name.len())
+        gname.push_bytes(group_name)
+        let last_d = if options.use_dollar { stream_id_zero() } else { options.exact_id }
+        obj.groups.push(StreamGroup {
+            name: move gname
+            last_delivered: last_d
+            entries_read: options.entries_read ?? 0u64
+            consumers: []
+            pel: []
+        })
+        let _ = insert_new_slot(mut s, db_idx, move key, .Stream { obj: move obj }, false, 0i64, now_ms)
+        return .Ok
+    }
+    let idx = existing ?? 0u64
+    if !(s.dbs[db_idx].slots[idx].val is .Stream { .. }) { return .WrongType }
+    let old = std.mem.replace(mut s.dbs[db_idx].slots[idx].val, .String { data: std.bytes.Bytes.new() })
+    let obj = match move old {
+        .Stream { obj } => move obj
+        _ => StreamObj.new()
+    }
+    if stream_find_group(obj, group_name) is .Some(_) {
+        s.dbs[db_idx].slots[idx].val = .Stream { obj: move obj }
+        return .BusyGroup
+    }
+    let last_d = if options.use_dollar { obj.last_id } else { options.exact_id }
+    let er = match options.entries_read {
+        .Some(v) => v
+        .None => if options.use_dollar { obj.entries_added } else { 0u64 }
+    }
+    let gname = std.bytes.Bytes.with_capacity(group_name.len())
+    gname.push_bytes(group_name)
+    obj.groups.push(StreamGroup {
+        name: move gname
+        last_delivered: last_d
+        entries_read: er
+        consumers: []
+        pel: []
+    })
+    s.dbs[db_idx].slots[idx].val = .Stream { obj: move obj }
+    s.dbs[db_idx].slots[idx].version = next_version(mut s)
+    .Ok
+}
+
+/// `XGROUP DESTROY key group`
+pub fn Store.xgroup_destroy(mut s: Store, db_idx: u64, key: Key, group_name: [u8], now_ms: i64) -> StreamIntOutcome {
+    let .Some(idx) = lookup_live(mut s, db_idx, key, now_ms) else { return .Ok { value: 0i64 } }
+    if !(s.dbs[db_idx].slots[idx].val is .Stream { .. }) { return .WrongType }
+    let old = std.mem.replace(mut s.dbs[db_idx].slots[idx].val, .String { data: std.bytes.Bytes.new() })
+    let obj = match move old {
+        .Stream { obj } => move obj
+        _ => StreamObj.new()
+    }
+    let found = stream_find_group(obj, group_name)
+    if found is .Some(gi) {
+        let next_groups: Vec<StreamGroup> = []
+        for i in 0u64..obj.groups.len() {
+            if i != gi {
+                let g = std.mem.replace(mut obj.groups[i], StreamGroup {
+                    name: std.bytes.Bytes.new(), last_delivered: stream_id_zero(), entries_read: 0u64, consumers: [], pel: []
+                })
+                next_groups.push(move g)
+            }
+        }
+        obj.groups = move next_groups
+        s.dbs[db_idx].slots[idx].val = .Stream { obj: move obj }
+        s.dbs[db_idx].slots[idx].version = next_version(mut s)
+        .Ok { value: 1i64 }
+    } else {
+        s.dbs[db_idx].slots[idx].val = .Stream { obj: move obj }
+        .Ok { value: 0i64 }
+    }
+}
+
+/// `XGROUP SETID key group <id|$>`
+pub fn Store.xgroup_setid(
+    mut s: Store,
+    db_idx: u64,
+    key: Key,
+    group_name: [u8],
+    use_dollar: bool,
+    exact_id: StreamId,
+    entries_read: Option<u64>,
+    now_ms: i64,
+) -> StreamUnitOutcome {
+    let .Some(idx) = lookup_live(mut s, db_idx, key, now_ms) else { return .NoKey }
+    if !(s.dbs[db_idx].slots[idx].val is .Stream { .. }) { return .WrongType }
+    let old = std.mem.replace(mut s.dbs[db_idx].slots[idx].val, .String { data: std.bytes.Bytes.new() })
+    let obj = match move old {
+        .Stream { obj } => move obj
+        _ => StreamObj.new()
+    }
+    let .Some(gi) = stream_find_group(obj, group_name) else {
+        s.dbs[db_idx].slots[idx].val = .Stream { obj: move obj }
+        return .NoGroup
+    }
+    obj.groups[gi].last_delivered = if use_dollar { obj.last_id } else { exact_id }
+    if entries_read is .Some(er) { obj.groups[gi].entries_read = er }
+    s.dbs[db_idx].slots[idx].val = .Stream { obj: move obj }
+    s.dbs[db_idx].slots[idx].version = next_version(mut s)
+    .Ok
+}
+
+/// `XGROUP CREATECONSUMER key group consumer`
+pub fn Store.xgroup_createconsumer(
+    mut s: Store,
+    db_idx: u64,
+    key: Key,
+    group_name: [u8],
+    consumer: [u8],
+    now_ms: i64,
+) -> StreamIntOutcome {
+    let .Some(idx) = lookup_live(mut s, db_idx, key, now_ms) else { return .NoKey }
+    if !(s.dbs[db_idx].slots[idx].val is .Stream { .. }) { return .WrongType }
+    let old = std.mem.replace(mut s.dbs[db_idx].slots[idx].val, .String { data: std.bytes.Bytes.new() })
+    let obj = match move old {
+        .Stream { obj } => move obj
+        _ => StreamObj.new()
+    }
+    let .Some(gi) = stream_find_group(obj, group_name) else {
+        s.dbs[db_idx].slots[idx].val = .Stream { obj: move obj }
+        return .NoGroup
+    }
+    let created = stream_ensure_consumer(mut obj.groups[gi], consumer)
+    s.dbs[db_idx].slots[idx].val = .Stream { obj: move obj }
+    .Ok { value: if created { 1i64 } else { 0i64 } }
+}
+
+/// `XGROUP DELCONSUMER key group consumer` -> returns number of pending entries deleted
+pub fn Store.xgroup_delconsumer(
+    mut s: Store,
+    db_idx: u64,
+    key: Key,
+    group_name: [u8],
+    consumer: [u8],
+    now_ms: i64,
+) -> StreamIntOutcome {
+    let .Some(idx) = lookup_live(mut s, db_idx, key, now_ms) else { return .NoKey }
+    if !(s.dbs[db_idx].slots[idx].val is .Stream { .. }) { return .WrongType }
+    let old = std.mem.replace(mut s.dbs[db_idx].slots[idx].val, .String { data: std.bytes.Bytes.new() })
+    let obj = match move old {
+        .Stream { obj } => move obj
+        _ => StreamObj.new()
+    }
+    let .Some(gi) = stream_find_group(obj, group_name) else {
+        s.dbs[db_idx].slots[idx].val = .Stream { obj: move obj }
+        return .NoGroup
+    }
+    let kept_c: Vec<std.bytes.Bytes> = []
+    for c in obj.groups[gi].consumers {
+        if !bytes_eq_slice(c.view_of(), consumer) { kept_c.push(c.clone()) }
+    }
+    obj.groups[gi].consumers = move kept_c
+    let kept_pel: Vec<PelEntry> = []
+    let removed_pel: i64 = 0i64
+    for pe in obj.groups[gi].pel {
+        if bytes_eq_slice(pe.consumer.view_of(), consumer) {
+            removed_pel = removed_pel + 1i64
+        } else {
+            kept_pel.push(PelEntry {
+                id: pe.id, consumer: pe.consumer.clone(), delivery_ms: pe.delivery_ms, delivery_count: pe.delivery_count
+            })
+        }
+    }
+    obj.groups[gi].pel = move kept_pel
+    s.dbs[db_idx].slots[idx].val = .Stream { obj: move obj }
+    .Ok { value: removed_pel }
+}
+
+/// `XREADGROUP GROUP group consumer [COUNT n] [NOACK] STREAMS key... id...`
+/// `id_modes[i]`: `true` means `>` (undelivered new messages), `false` means PEL history `> after_ids[i]`.
+pub fn Store.xreadgroup(
+    mut s: Store,
+    db_idx: u64,
+    group_name: [u8],
+    consumer: [u8],
+    keys: [std.bytes.Bytes],
+    id_is_new: [bool],
+    after_ids: [StreamId],
+    count: Option<u64>,
+    noack: bool,
+    now_ms: i64,
+) -> XReadOutcome {
+    // First validate all keys & groups exist
+    for ki in 0u64..keys.len() {
+        let k = Key.from_slice(keys[ki].view_of())
+        let .Some(idx) = lookup_live(mut s, db_idx, k, now_ms) else { return .NoGroup }
+        match s.dbs[db_idx].slots[idx].val {
+            .Stream { obj } => {
+                if stream_find_group(obj, group_name) is .None { return .NoGroup }
+            }
+            _ => return .WrongType
+        }
+    }
+
+    let result: Vec<(std.bytes.Bytes, Vec<StreamEntry>)> = []
+    for ki in 0u64..keys.len() {
+        let k = Key.from_slice(keys[ki].view_of())
+        let idx = lookup_live(mut s, db_idx, k, now_ms) ?? 0u64
+        let old = std.mem.replace(mut s.dbs[db_idx].slots[idx].val, .String { data: std.bytes.Bytes.new() })
+        let obj = match move old {
+            .Stream { obj } => move obj
+            _ => StreamObj.new()
+        }
+        let gi = stream_find_group(obj, group_name) ?? 0u64
+        let _ = stream_ensure_consumer(mut obj.groups[gi], consumer)
+        let items: Vec<StreamEntry> = []
+        let limit = count ?? (obj.entries.len() + obj.groups[gi].pel.len())
+
+        if id_is_new[ki] {
+            let last_d = obj.groups[gi].last_delivered
+            for e in obj.entries {
+                if items.len() >= limit { break }
+                if stream_id_cmp(e.id, last_d) > 0i8 {
+                    items.push(clone_stream_entry(e))
+                    obj.groups[gi].last_delivered = e.id
+                    obj.groups[gi].entries_read = obj.groups[gi].entries_read + 1u64
+                    if !noack {
+                        let cb = std.bytes.Bytes.with_capacity(consumer.len())
+                        cb.push_bytes(consumer)
+                        obj.groups[gi].pel.push(PelEntry {
+                            id: e.id
+                            consumer: move cb
+                            delivery_ms: now_ms
+                            delivery_count: 1u64
+                        })
+                    }
+                }
+            }
+            if items.len() > 0u64 {
+                result.push((keys[ki].clone(), move items))
+            }
+        } else {
+            // Return pending entries owned by this consumer with id > after_ids[ki]
+            let after = after_ids[ki]
+            for pi in 0u64..obj.groups[gi].pel.len() {
+                if items.len() >= limit { break }
+                if bytes_eq_slice(obj.groups[gi].pel[pi].consumer.view_of(), consumer)
+                    && stream_id_cmp(obj.groups[gi].pel[pi].id, after) > 0i8
+                {
+                    let pid = obj.groups[gi].pel[pi].id
+                    obj.groups[gi].pel[pi].delivery_ms = now_ms
+                    obj.groups[gi].pel[pi].delivery_count = obj.groups[gi].pel[pi].delivery_count + 1u64
+                    if stream_find_entry(obj, pid) is .Some(ei) {
+                        items.push(clone_stream_entry(obj.entries[ei]))
+                    }
+                }
+            }
+            // In Valkey, reading PEL history (id != '>') always includes the stream key even if empty
+            result.push((keys[ki].clone(), move items))
+        }
+        s.dbs[db_idx].slots[idx].val = .Stream { obj: move obj }
+    }
+    .Ok { streams: move result }
+}
+
+/// `XACK key group id [id ...]`
+pub fn Store.xack(mut s: Store, db_idx: u64, key: Key, group_name: [u8], ids: [StreamId], now_ms: i64) -> StreamIntOutcome {
+    let .Some(idx) = lookup_live(mut s, db_idx, key, now_ms) else { return .Ok { value: 0i64 } }
+    if !(s.dbs[db_idx].slots[idx].val is .Stream { .. }) { return .WrongType }
+    let old = std.mem.replace(mut s.dbs[db_idx].slots[idx].val, .String { data: std.bytes.Bytes.new() })
+    let obj = match move old {
+        .Stream { obj } => move obj
+        _ => StreamObj.new()
+    }
+    let .Some(gi) = stream_find_group(obj, group_name) else {
+        s.dbs[db_idx].slots[idx].val = .Stream { obj: move obj }
+        return .Ok { value: 0i64 }
+    }
+    let acked: i64 = 0i64
+    let kept: Vec<PelEntry> = Vec.with_capacity(obj.groups[gi].pel.len())
+    for pe in obj.groups[gi].pel {
+        let hit = for target in ids {
+            if pe.id == target { break true }
+        } else {
+            false
+        }
+        if hit {
+            acked = acked + 1i64
+        } else {
+            kept.push(PelEntry {
+                id: pe.id, consumer: pe.consumer.clone(), delivery_ms: pe.delivery_ms, delivery_count: pe.delivery_count
+            })
+        }
+    }
+    obj.groups[gi].pel = move kept
+    s.dbs[db_idx].slots[idx].val = .Stream { obj: move obj }
+    .Ok { value: acked }
+}
+
+/// `XPENDING key group` (summary)
+pub fn Store.xpending_summary(mut s: Store, db_idx: u64, key: Key, group_name: [u8], now_ms: i64) -> XPendingSummaryOutcome {
+    let .Some(idx) = lookup_live(mut s, db_idx, key, now_ms) else { return .NoGroup }
+    match s.dbs[db_idx].slots[idx].val {
+        .Stream { obj } => {
+            let .Some(gi) = stream_find_group(obj, group_name) else { return .NoGroup }
+            let pel = obj.groups[gi].pel.view_of()
+            if pel.len() == 0u64 {
+                return .Ok { summary: XPendingSummary { count: 0u64, min_id: .None, max_id: .None, consumers: [] } }
+            }
+            let min_id = pel[0].id
+            let max_id = pel[0].id
+            let ccounts: Vec<(std.bytes.Bytes, u64)> = []
+            for pe in pel {
+                if stream_id_cmp(pe.id, min_id) < 0i8 { min_id = pe.id }
+                if stream_id_cmp(pe.id, max_id) > 0i8 { max_id = pe.id }
+                let found = for ci in 0u64..ccounts.len() {
+                    if bytes_eq_slice(ccounts[ci].0.view_of(), pe.consumer.view_of()) {
+                        ccounts[ci].1 = ccounts[ci].1 + 1u64
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !found {
+                    ccounts.push((pe.consumer.clone(), 1u64))
+                }
+            }
+            .Ok {
+                summary: XPendingSummary {
+                    count: pel.len()
+                    min_id: .Some(min_id)
+                    max_id: .Some(max_id)
+                    consumers: move ccounts
+                }
+            }
+        }
+        _ => .WrongType
+    }
+}
+
+/// `XPENDING key group [[IDLE min-idle-time] start end count [consumer]]`
+pub fn Store.xpending_range(
+    mut s: Store,
+    db_idx: u64,
+    key: Key,
+    group_name: [u8],
+    start: StreamBound,
+    end: StreamBound,
+    count: u64,
+    min_idle_ms: i64,
+    consumer_filter: Option<std.bytes.Bytes>,
+    now_ms: i64,
+) -> XPendingRangeOutcome {
+    let .Some(idx) = lookup_live(mut s, db_idx, key, now_ms) else { return .NoGroup }
+    match s.dbs[db_idx].slots[idx].val {
+        .Stream { obj } => {
+            let .Some(gi) = stream_find_group(obj, group_name) else { return .NoGroup }
+            let out: Vec<PelEntry> = []
+            for pe in obj.groups[gi].pel {
+                if out.len() >= count { break }
+                let c_lo = stream_id_cmp(pe.id, start.id)
+                let c_hi = stream_id_cmp(pe.id, end.id)
+                let ok_lo = if start.exclusive { c_lo > 0i8 } else { c_lo >= 0i8 }
+                let ok_hi = if end.exclusive { c_hi < 0i8 } else { c_hi <= 0i8 }
+                if !ok_lo || !ok_hi { continue }
+                let idle = now_ms - pe.delivery_ms
+                if idle < min_idle_ms { continue }
+                if consumer_filter is .Some(cf) {
+                    if !bytes_eq_slice(pe.consumer.view_of(), cf.view_of()) { continue }
+                }
+                out.push(PelEntry {
+                    id: pe.id, consumer: pe.consumer.clone(), delivery_ms: pe.delivery_ms, delivery_count: pe.delivery_count
+                })
+            }
+            .Ok { items: move out }
+        }
+        _ => .WrongType
+    }
+}
+
+/// `XCLAIM key group consumer min-idle-time id [id ...] [IDLE ms] [TIME ms] [RETRYCOUNT n] [FORCE] [JUSTID]`
+pub fn Store.xclaim(
+    mut s: Store,
+    db_idx: u64,
+    key: Key,
+    group_name: [u8],
+    consumer: [u8],
+    ids: [StreamId],
+    options: XClaimOptions,
+    now_ms: i64,
+) -> XClaimOutcome {
+    let .Some(idx) = lookup_live(mut s, db_idx, key, now_ms) else { return .NoGroup }
+    if !(s.dbs[db_idx].slots[idx].val is .Stream { .. }) { return .WrongType }
+    let old = std.mem.replace(mut s.dbs[db_idx].slots[idx].val, .String { data: std.bytes.Bytes.new() })
+    let obj = match move old {
+        .Stream { obj } => move obj
+        _ => StreamObj.new()
+    }
+    let .Some(gi) = stream_find_group(obj, group_name) else {
+        s.dbs[db_idx].slots[idx].val = .Stream { obj: move obj }
+        return .NoGroup
+    }
+    let _ = stream_ensure_consumer(mut obj.groups[gi], consumer)
+    let claimed_entries: Vec<StreamEntry> = []
+    let claimed_ids: Vec<StreamId> = []
+    let new_deliv = options.override_delivery_ms ?? now_ms
+
+    for target in ids {
+        let pel_idx: Option<u64> = .None
+        for pi in 0u64..obj.groups[gi].pel.len() {
+            if obj.groups[gi].pel[pi].id == target {
+                pel_idx = .Some(pi)
+                break
+            }
+        }
+        if pel_idx is .Some(pi) {
+            let idle = now_ms - obj.groups[gi].pel[pi].delivery_ms
+            if idle >= options.min_idle_ms {
+                let cb = std.bytes.Bytes.with_capacity(consumer.len())
+                cb.push_bytes(consumer)
+                obj.groups[gi].pel[pi].consumer = move cb
+                obj.groups[gi].pel[pi].delivery_ms = new_deliv
+                obj.groups[gi].pel[pi].delivery_count = options.override_retry ?? (obj.groups[gi].pel[pi].delivery_count + 1u64)
+                if options.justid {
+                    claimed_ids.push(target)
+                } else if stream_find_entry(obj, target) is .Some(ei) {
+                    claimed_entries.push(clone_stream_entry(obj.entries[ei]))
+                }
+            }
+        } else if options.force {
+            if stream_find_entry(obj, target) is .Some(ei) {
+                let cb = std.bytes.Bytes.with_capacity(consumer.len())
+                cb.push_bytes(consumer)
+                obj.groups[gi].pel.push(PelEntry {
+                    id: target
+                    consumer: move cb
+                    delivery_ms: new_deliv
+                    delivery_count: options.override_retry ?? 1u64
+                })
+                if options.justid { claimed_ids.push(target) } else { claimed_entries.push(clone_stream_entry(obj.entries[ei])) }
+            }
+        }
+    }
+    s.dbs[db_idx].slots[idx].val = .Stream { obj: move obj }
+    if options.justid { .OkIds { ids: move claimed_ids } } else { .OkEntries { entries: move claimed_entries } }
+}
+
+/// `XAUTOCLAIM key group consumer min-idle-time start [COUNT count] [JUSTID]`
+pub fn Store.xautoclaim(
+    mut s: Store,
+    db_idx: u64,
+    key: Key,
+    group_name: [u8],
+    consumer: [u8],
+    min_idle_ms: i64,
+    start: StreamId,
+    count: u64,
+    justid: bool,
+    now_ms: i64,
+) -> XAutoClaimOutcome {
+    let .Some(idx) = lookup_live(mut s, db_idx, key, now_ms) else { return .NoGroup }
+    if !(s.dbs[db_idx].slots[idx].val is .Stream { .. }) { return .WrongType }
+    let old = std.mem.replace(mut s.dbs[db_idx].slots[idx].val, .String { data: std.bytes.Bytes.new() })
+    let obj = match move old {
+        .Stream { obj } => move obj
+        _ => StreamObj.new()
+    }
+    let .Some(gi) = stream_find_group(obj, group_name) else {
+        s.dbs[db_idx].slots[idx].val = .Stream { obj: move obj }
+        return .NoGroup
+    }
+    let _ = stream_ensure_consumer(mut obj.groups[gi], consumer)
+    let entries: Vec<StreamEntry> = []
+    let ids: Vec<StreamId> = []
+    let deleted: Vec<StreamId> = []
+    let next_id = stream_id_zero()
+    let kept_pel: Vec<PelEntry> = Vec.with_capacity(obj.groups[gi].pel.len())
+    let claimed_n: u64 = 0u64
+
+    for pi in 0u64..obj.groups[gi].pel.len() {
+        let pe_id = obj.groups[gi].pel[pi].id
+        let pe_idle = now_ms - obj.groups[gi].pel[pi].delivery_ms
+        if stream_id_cmp(pe_id, start) >= 0i8 && pe_idle >= min_idle_ms {
+            if claimed_n < count {
+                if stream_find_entry(obj, pe_id) is .Some(ei) {
+                    let cb = std.bytes.Bytes.with_capacity(consumer.len())
+                    cb.push_bytes(consumer)
+                    kept_pel.push(PelEntry {
+                        id: pe_id
+                        consumer: move cb
+                        delivery_ms: now_ms
+                        delivery_count: obj.groups[gi].pel[pi].delivery_count + 1u64
+                    })
+                    if justid { ids.push(pe_id) } else { entries.push(clone_stream_entry(obj.entries[ei])) }
+                    claimed_n = claimed_n + 1u64
+                } else {
+                    deleted.push(pe_id)
+                }
+            } else {
+                if next_id == stream_id_zero() { next_id = pe_id }
+                kept_pel.push(PelEntry {
+                    id: pe_id
+                    consumer: obj.groups[gi].pel[pi].consumer.clone()
+                    delivery_ms: obj.groups[gi].pel[pi].delivery_ms
+                    delivery_count: obj.groups[gi].pel[pi].delivery_count
+                })
+            }
+        } else {
+            kept_pel.push(PelEntry {
+                id: pe_id
+                consumer: obj.groups[gi].pel[pi].consumer.clone()
+                delivery_ms: obj.groups[gi].pel[pi].delivery_ms
+                delivery_count: obj.groups[gi].pel[pi].delivery_count
+            })
+        }
+    }
+    obj.groups[gi].pel = move kept_pel
+    s.dbs[db_idx].slots[idx].val = .Stream { obj: move obj }
+    .Ok { next_id: next_id, entries: move entries, ids: move ids, deleted: move deleted }
+}
+
+/// `XINFO STREAM key`
+pub fn Store.xinfo_stream(mut s: Store, db_idx: u64, key: Key, now_ms: i64) -> XInfoStreamOutcome {
+    let .Some(idx) = lookup_live(mut s, db_idx, key, now_ms) else { return .NoKey }
+    match s.dbs[db_idx].slots[idx].val {
+        .Stream { obj } => {
+            let first: Option<StreamEntry> = if obj.entries.len() > 0u64 {
+                .Some(clone_stream_entry(obj.entries[0]))
+            } else {
+                .None
+            }
+            let last: Option<StreamEntry> = if obj.entries.len() > 0u64 {
+                .Some(clone_stream_entry(obj.entries[obj.entries.len() - 1u64]))
+            } else {
+                .None
+            }
+            .Ok {
+                data: XInfoStreamData {
+                    length: obj.entries.len()
+                    groups: obj.groups.len()
+                    last_id: obj.last_id
+                    max_deleted_id: obj.max_deleted_id
+                    entries_added: obj.entries_added
+                    first_entry: move first
+                    last_entry: move last
+                }
+            }
+        }
+        _ => .WrongType
+    }
+}
+
+/// `XINFO GROUPS key`
+pub fn Store.xinfo_groups(mut s: Store, db_idx: u64, key: Key, now_ms: i64) -> XInfoGroupsOutcome {
+    let .Some(idx) = lookup_live(mut s, db_idx, key, now_ms) else { return .NoKey }
+    match s.dbs[db_idx].slots[idx].val {
+        .Stream { obj } => {
+            let out: Vec<XInfoGroupData> = Vec.with_capacity(obj.groups.len())
+            for g in obj.groups {
+                let lag: u64 = if obj.entries_added >= g.entries_read {
+                    obj.entries_added - g.entries_read
+                } else {
+                    0u64
+                }
+                out.push(XInfoGroupData {
+                    name: g.name.clone()
+                    consumers: g.consumers.len()
+                    pending: g.pel.len()
+                    last_delivered: g.last_delivered
+                    entries_read: g.entries_read
+                    lag: lag
+                })
+            }
+            .Ok { groups: move out }
+        }
+        _ => .WrongType
+    }
+}
+
+/// `XINFO CONSUMERS key group`
+pub fn Store.xinfo_consumers(mut s: Store, db_idx: u64, key: Key, group_name: [u8], now_ms: i64) -> XInfoConsumersOutcome {
+    let .Some(idx) = lookup_live(mut s, db_idx, key, now_ms) else { return .NoKey }
+    match s.dbs[db_idx].slots[idx].val {
+        .Stream { obj } => {
+            let .Some(gi) = stream_find_group(obj, group_name) else { return .NoGroup }
+            let out: Vec<XInfoConsumerData> = Vec.with_capacity(obj.groups[gi].consumers.len())
+            for c in obj.groups[gi].consumers {
+                let pend: u64 = 0u64
+                let last_deliv: i64 = now_ms
+                for pe in obj.groups[gi].pel {
+                    if bytes_eq_slice(pe.consumer.view_of(), c.view_of()) {
+                        pend = pend + 1u64
+                        if pe.delivery_ms < last_deliv { last_deliv = pe.delivery_ms }
+                    }
+                }
+                let idle = if now_ms >= last_deliv { now_ms - last_deliv } else { 0i64 }
+                out.push(XInfoConsumerData { name: c.clone(), pending: pend, idle_ms: idle })
+            }
+            .Ok { consumers: move out }
+        }
+        _ => .WrongType
+    }
+}

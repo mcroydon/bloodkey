@@ -44,29 +44,26 @@ priv fn handle_echo(args: [std.bytes.Bytes], mut out: std.bytes.Bytes) {
     resp.encode_bulk_slice(mut out, args[1].view_of())
 }
 
-priv fn handle_auth(mut sess: Session, opts: RuntimeOptions, args: [std.bytes.Bytes], mut out: std.bytes.Bytes) {
+priv fn handle_auth(mut sess: Session, mut opts: RuntimeOptions, args: [std.bytes.Bytes], now_ms: i64, mut out: std.bytes.Bytes) {
     if args.len() != 2u64 && args.len() != 3u64 {
         err_arity(mut out, "auth")
         return
     }
-    let .Some(expected) = opts.requirepass else {
-        resp.encode_error(mut out, "ERR AUTH called without any password configured for the default user")
-        return
-    }
+    let uname = if args.len() == 3u64 { resp.bytes_to_str_lossy(args[1].view_of()) } else { "default" }
     let pass_idx: u64 = if args.len() == 3u64 { 2u64 } else { 1u64 }
-    if args.len() == 3u64 && !resp.bytes_eq_ascii_ci(args[1].view_of(), "default") {
-        resp.encode_error(mut out, "WRONGPASS invalid username-password pair or user is disabled.")
-        return
-    }
-    if constant_time_eq(args[pass_idx].view_of(), expected) {
+    let rc = acl_authenticate(mut opts, uname, args[pass_idx].view_of(), args.len() == 2u64, now_ms)
+    if rc == 0u8 {
         sess.authed = true
+        sess.username = uname
         resp.encode_ok(mut out)
+    } else if rc == 2u8 {
+        resp.encode_error(mut out, "ERR AUTH called without any password configured for the default user")
     } else {
         resp.encode_error(mut out, "WRONGPASS invalid username-password pair or user is disabled.")
     }
 }
 
-priv fn handle_hello(mut sess: Session, opts: RuntimeOptions, args: [std.bytes.Bytes], mut out: std.bytes.Bytes) {
+priv fn handle_hello(mut sess: Session, mut opts: RuntimeOptions, args: [std.bytes.Bytes], now_ms: i64, mut out: std.bytes.Bytes) {
     let target_proto = sess.proto
     let i: u64 = 1u64
     if i < args.len() {
@@ -92,15 +89,14 @@ priv fn handle_hello(mut sess: Session, opts: RuntimeOptions, args: [std.bytes.B
                 err_syntax(mut out)
                 return
             }
-            if opts.requirepass is .Some(expected) {
-                if !resp.bytes_eq_ascii_ci(args[i + 1u64].view_of(), "default")
-                    || !constant_time_eq(args[i + 2u64].view_of(), expected)
-                {
-                    resp.encode_error(mut out, "WRONGPASS invalid username-password pair or user is disabled.")
-                    return
-                }
-                sess.authed = true
+            let uname = resp.bytes_to_str_lossy(args[i + 1u64].view_of())
+            let rc = acl_authenticate(mut opts, uname, args[i + 2u64].view_of(), false, now_ms)
+            if rc == 1u8 {
+                resp.encode_error(mut out, "WRONGPASS invalid username-password pair or user is disabled.")
+                return
             }
+            sess.authed = true
+            sess.username = uname
             i = i + 3u64
         } else if resp.bytes_eq_ascii_ci(opt, "SETNAME") {
             if i + 1u64 >= args.len() {

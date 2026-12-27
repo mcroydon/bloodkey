@@ -1,0 +1,739 @@
+/// Valkey ACL v2 multi-user authentication, command/category/key permissions, and ACL security log.
+namespace dispatch
+
+pub struct AclUser {
+    pub name: str
+    pub enabled: bool
+    pub nopass: bool
+    pub password_hashes: Vec<str>
+    pub all_commands: bool
+    pub allowed_cmds: Vec<str>
+    pub denied_cmds: Vec<str>
+    pub allowed_cats: Vec<str>
+    pub denied_cats: Vec<str>
+    pub all_keys: bool
+    pub key_patterns: Vec<str>
+    pub all_channels: bool
+    pub channel_patterns: Vec<str>
+}
+
+pub struct AclLogEntry {
+    pub count: u64
+    pub reason: str
+    pub context: str
+    pub object: str
+    pub username: str
+    pub timestamp_ms: i64
+}
+
+priv fn acl_default_user(requirepass: Option<str>) -> AclUser {
+    let hashes: Vec<str> = []
+    let nopass = true
+    if requirepass is .Some(pw) {
+        if pw.len() > 0u64 {
+            nopass = false
+            let pb = std.bytes.Bytes.with_capacity(pw.len())
+            pb.push_str(pw)
+            hashes.push(sha256_hex(pb.view_of()))
+        }
+    }
+    AclUser {
+        name: "default"
+        enabled: true
+        nopass: nopass
+        password_hashes: move hashes
+        all_commands: true
+        allowed_cmds: []
+        denied_cmds: []
+        allowed_cats: []
+        denied_cats: []
+        all_keys: true
+        key_patterns: []
+        all_channels: true
+        channel_patterns: []
+    }
+}
+
+priv fn acl_new_restricted_user(name: str) -> AclUser {
+    AclUser {
+        name: name.clone()
+        enabled: false
+        nopass: false
+        password_hashes: []
+        all_commands: false
+        allowed_cmds: []
+        denied_cmds: []
+        allowed_cats: []
+        denied_cats: []
+        all_keys: false
+        key_patterns: []
+        all_channels: false
+        channel_patterns: []
+    }
+}
+
+priv fn acl_ensure_init(mut opts: RuntimeOptions) {
+    if opts.acl_users.len() == 0u64 {
+        opts.acl_users.push(acl_default_user(opts.requirepass))
+    }
+}
+
+priv fn acl_find_user_idx(opts: RuntimeOptions, username: str) -> Option<u64> {
+    for i in 0u64..opts.acl_users.len() {
+        if opts.acl_users[i].name == username { return .Some(i) }
+    }
+    .None
+}
+
+priv fn str_vec_contains(v: [str], s: str) -> bool {
+    for x in v {
+        if x == s { return true }
+    }
+    false
+}
+
+priv fn str_vec_add_unique(mut v: Vec<str>, s: str) {
+    if !str_vec_contains(v.view_of(), s) {
+        v.push(s.clone())
+    }
+}
+
+priv fn str_vec_remove(mut v: Vec<str>, s: str) {
+    let out: Vec<str> = []
+    for x in v {
+        if x != s { out.push(x.clone()) }
+    }
+    v = move out
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let c = s.byte(i)
+        if c >= 65u8 && c <= 90u8 { b.push_byte(c + 32u8) } else { b.push_byte(c) }
+    }
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn ascii_upper_str(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let c = s.byte(i)
+        if c >= 97u8 && c <= 122u8 { b.push_byte(c - 32u8) } else { b.push_byte(c) }
+    }
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+/// Authenticate `(username, password_bytes)` against ACL v2 users (constant-time SHA-256 verification).
+/// Returns: `0` = ok, `1` = wrongpass/disabled, `2` = no password configured on default user (legacy 1-arg AUTH).
+pub fn acl_authenticate(
+    mut options: RuntimeOptions,
+    username: str,
+    password: [u8],
+    legacy_one_arg: bool,
+    now_ms: i64,
+) -> u8 {
+    acl_ensure_init(mut options)
+    let .Some(ui) = acl_find_user_idx(options, username) else {
+        acl_record_log(mut options, AclLogEntry { count: 1u64, reason: "auth", context: "toplevel", object: "AUTH", username: username.clone(), timestamp_ms: now_ms })
+        return 1u8
+    }
+    if !options.acl_users[ui].enabled {
+        acl_record_log(mut options, AclLogEntry { count: 1u64, reason: "auth", context: "toplevel", object: "AUTH", username: username.clone(), timestamp_ms: now_ms })
+        return 1u8
+    }
+    if options.acl_users[ui].nopass {
+        if legacy_one_arg && username == "default" && options.acl_users[ui].password_hashes.len() == 0u64 {
+            return 2u8
+        }
+        return 0u8
+    }
+    let cand_hash = sha256_hex(password)
+    let ok = false
+    for h in options.acl_users[ui].password_hashes {
+        let cb = std.bytes.Bytes.with_capacity(cand_hash.len())
+        cb.push_str(cand_hash)
+        if constant_time_eq(cb.view_of(), h) {
+            ok = true
+        }
+    }
+    if ok {
+        0u8
+    } else {
+        acl_record_log(mut options, AclLogEntry { count: 1u64, reason: "auth", context: "toplevel", object: "AUTH", username: username.clone(), timestamp_ms: now_ms })
+        1u8
+    }
+}
+
+priv fn acl_record_log(mut opts: RuntimeOptions, move entry: AclLogEntry) {
+    if opts.acl_log.len() >= 128u64 {
+        let trimmed: Vec<AclLogEntry> = Vec.with_capacity(128u64)
+        for i in 1u64..opts.acl_log.len() {
+            trimmed.push(AclLogEntry {
+                count: opts.acl_log[i].count
+                reason: opts.acl_log[i].reason.clone()
+                context: opts.acl_log[i].context.clone()
+                object: opts.acl_log[i].object.clone()
+                username: opts.acl_log[i].username.clone()
+                timestamp_ms: opts.acl_log[i].timestamp_ms
+            })
+        }
+        opts.acl_log = move trimmed
+    }
+    opts.acl_log.push(move entry)
+}
+
+/// Map an uppercase Valkey command name to its ACL categories.
+priv fn acl_cmd_in_category(cmd: str, cat: str) -> bool {
+    if cat == "all" { return true }
+    if cat == "read" {
+        return cmd == "GET" || cmd == "MGET" || cmd == "STRLEN" || cmd == "GETRANGE" || cmd == "EXISTS"
+            || cmd == "TTL" || cmd == "PTTL" || cmd == "TYPE" || cmd == "KEYS" || cmd == "SCAN" || cmd == "DBSIZE"
+            || cmd == "HGET" || cmd == "HMGET" || cmd == "HGETALL" || cmd == "HKEYS" || cmd == "HVALS" || cmd == "HLEN" || cmd == "HEXISTS" || cmd == "HSCAN" || cmd == "HTTL" || cmd == "HPTTL"
+            || cmd == "LLEN" || cmd == "LRANGE" || cmd == "LINDEX" || cmd == "LPOS"
+            || cmd == "SMEMBERS" || cmd == "SISMEMBER" || cmd == "SMISMEMBER" || cmd == "SCARD" || cmd == "SINTER" || cmd == "SUNION" || cmd == "SDIFF" || cmd == "SSCAN"
+            || cmd == "ZSCORE" || cmd == "ZMSCORE" || cmd == "ZCARD" || cmd == "ZCOUNT" || cmd == "ZRANK" || cmd == "ZREVRANK" || cmd == "ZRANGE" || cmd == "ZREVRANGE" || cmd == "ZSCAN"
+            || cmd == "GETBIT" || cmd == "BITCOUNT" || cmd == "BITPOS" || cmd == "BITFIELD_RO" || cmd == "SORT_RO" || cmd == "LCS"
+            || cmd == "PFCOUNT" || cmd == "GEOPOS" || cmd == "GEODIST" || cmd == "GEOHASH" || cmd == "GEOSEARCH" || cmd == "GEORADIUS_RO" || cmd == "GEORADIUSBYMEMBER_RO"
+            || cmd == "XLEN" || cmd == "XRANGE" || cmd == "XREVRANGE" || cmd == "XREAD" || cmd == "XPENDING" || cmd == "XINFO"
+            || cmd == "EVAL_RO" || cmd == "EVALSHA_RO"
+    }
+    if cat == "write" {
+        return cmd == "SET" || cmd == "SETNX" || cmd == "SETEX" || cmd == "PSETEX" || cmd == "MSET" || cmd == "MSETNX"
+            || cmd == "APPEND" || cmd == "SETRANGE" || cmd == "INCR" || cmd == "DECR" || cmd == "INCRBY" || cmd == "DECRBY" || cmd == "INCRBYFLOAT"
+            || cmd == "DEL" || cmd == "UNLINK" || cmd == "EXPIRE" || cmd == "PEXPIRE" || cmd == "EXPIREAT" || cmd == "PEXPIREAT" || cmd == "PERSIST" || cmd == "RENAME" || cmd == "RENAMENX" || cmd == "COPY" || cmd == "RESTORE"
+            || cmd == "HSET" || cmd == "HMSET" || cmd == "HSETNX" || cmd == "HDEL" || cmd == "HINCRBY" || cmd == "HINCRBYFLOAT" || cmd == "HEXPIRE" || cmd == "HPEXPIRE" || cmd == "HPERSIST"
+            || cmd == "LPUSH" || cmd == "RPUSH" || cmd == "LPOP" || cmd == "RPOP" || cmd == "LSET" || cmd == "LTRIM" || cmd == "LREM" || cmd == "LINSERT" || cmd == "LMOVE"
+            || cmd == "SADD" || cmd == "SREM" || cmd == "SPOP" || cmd == "SMOVE" || cmd == "SINTERSTORE" || cmd == "SUNIONSTORE" || cmd == "SDIFFSTORE"
+            || cmd == "ZADD" || cmd == "ZREM" || cmd == "ZINCRBY" || cmd == "ZPOPMIN" || cmd == "ZPOPMAX" || cmd == "ZREMRANGEBYRANK" || cmd == "ZREMRANGEBYSCORE" || cmd == "ZREMRANGEBYLEX" || cmd == "ZUNIONSTORE" || cmd == "ZINTERSTORE" || cmd == "ZDIFFSTORE" || cmd == "ZRANGESTORE"
+            || cmd == "SETBIT" || cmd == "BITOP" || cmd == "BITFIELD" || cmd == "SORT"
+            || cmd == "PFADD" || cmd == "PFMERGE" || cmd == "GEOADD" || cmd == "GEOSEARCHSTORE" || cmd == "GEORADIUS" || cmd == "GEORADIUSBYMEMBER"
+            || cmd == "XADD" || cmd == "XDEL" || cmd == "XTRIM" || cmd == "XSETID" || cmd == "XGROUP" || cmd == "XREADGROUP" || cmd == "XACK" || cmd == "XCLAIM" || cmd == "XAUTOCLAIM"
+            || cmd == "FLUSHDB" || cmd == "FLUSHALL" || cmd == "EVAL" || cmd == "EVALSHA"
+    }
+    if cat == "admin" || cat == "dangerous" {
+        return cmd == "ACL" || cmd == "CONFIG" || cmd == "FLUSHDB" || cmd == "FLUSHALL" || cmd == "SAVE" || cmd == "BGSAVE"
+            || cmd == "BGREWRITEAOF" || cmd == "MONITOR" || cmd == "KEYS" || cmd == "SLOWLOG" || cmd == "SCRIPT" || cmd == "RESTORE" || cmd == "INFO"
+    }
+    if cat == "connection" {
+        return cmd == "PING" || cmd == "ECHO" || cmd == "AUTH" || cmd == "HELLO" || cmd == "SELECT" || cmd == "QUIT" || cmd == "RESET" || cmd == "CLIENT"
+    }
+    if cat == "string" {
+        return cmd == "GET" || cmd == "SET" || cmd == "SETNX" || cmd == "SETEX" || cmd == "PSETEX" || cmd == "MGET" || cmd == "MSET" || cmd == "MSETNX"
+            || cmd == "APPEND" || cmd == "STRLEN" || cmd == "GETRANGE" || cmd == "SETRANGE" || cmd == "INCR" || cmd == "DECR" || cmd == "INCRBY" || cmd == "DECRBY" || cmd == "INCRBYFLOAT" || cmd == "GETEX" || cmd == "GETDEL" || cmd == "GETSET" || cmd == "LCS"
+    }
+    if cat == "hash" { return cmd.len() >= 2u64 && cmd.byte(0u64) == 72u8 && cmd != "HELLO" }
+    if cat == "list" { return (cmd.len() >= 2u64 && cmd.byte(0u64) == 76u8 && cmd != "LASTSAVE" && cmd != "LCS") || cmd == "RPUSH" || cmd == "RPUSHX" || cmd == "RPOP" || cmd == "RPOPLPUSH" || cmd == "BLPOP" || cmd == "BRPOP" || cmd == "BLMOVE" || cmd == "BRPOPLPUSH" || cmd == "BLMPOP" }
+    if cat == "set" { return cmd == "SADD" || cmd == "SREM" || cmd == "SISMEMBER" || cmd == "SMISMEMBER" || cmd == "SMEMBERS" || cmd == "SCARD" || cmd == "SPOP" || cmd == "SRANDMEMBER" || cmd == "SMOVE" || cmd == "SINTER" || cmd == "SINTERCARD" || cmd == "SINTERSTORE" || cmd == "SUNION" || cmd == "SUNIONSTORE" || cmd == "SDIFF" || cmd == "SDIFFSTORE" || cmd == "SSCAN" }
+    if cat == "sortedset" { return (cmd.len() >= 2u64 && cmd.byte(0u64) == 90u8) || cmd == "BZPOPMIN" || cmd == "BZPOPMAX" || cmd == "BZMPOP" }
+    if cat == "bitmap" { return cmd == "SETBIT" || cmd == "GETBIT" || cmd == "BITCOUNT" || cmd == "BITPOS" || cmd == "BITOP" || cmd == "BITFIELD" || cmd == "BITFIELD_RO" }
+    if cat == "hyperloglog" { return cmd == "PFADD" || cmd == "PFCOUNT" || cmd == "PFMERGE" }
+    if cat == "geo" { return cmd.len() >= 3u64 && cmd.byte(0u64) == 71u8 && cmd.byte(1u64) == 69u8 && cmd.byte(2u64) == 79u8 }
+    if cat == "stream" { return cmd.len() >= 2u64 && cmd.byte(0u64) == 88u8 }
+    if cat == "pubsub" { return cmd == "PUBLISH" || cmd == "SUBSCRIBE" || cmd == "UNSUBSCRIBE" || cmd == "PSUBSCRIBE" || cmd == "PUNSUBSCRIBE" || cmd == "PUBSUB" || cmd == "SSUBSCRIBE" || cmd == "SUNSUBSCRIBE" || cmd == "SPUBLISH" }
+    if cat == "transaction" { return cmd == "MULTI" || cmd == "EXEC" || cmd == "DISCARD" || cmd == "WATCH" || cmd == "UNWATCH" }
+    if cat == "scripting" { return cmd == "EVAL" || cmd == "EVAL_RO" || cmd == "EVALSHA" || cmd == "EVALSHA_RO" || cmd == "SCRIPT" }
+    if cat == "keyspace" { return cmd == "DEL" || cmd == "UNLINK" || cmd == "EXISTS" || cmd == "EXPIRE" || cmd == "PEXPIRE" || cmd == "EXPIREAT" || cmd == "PEXPIREAT" || cmd == "TTL" || cmd == "PTTL" || cmd == "PERSIST" || cmd == "TYPE" || cmd == "KEYS" || cmd == "SCAN" || cmd == "RENAME" || cmd == "RENAMENX" || cmd == "COPY" || cmd == "RANDOMKEY" || cmd == "TOUCH" || cmd == "DUMP" || cmd == "RESTORE" || cmd == "OBJECT" || cmd == "MEMORY" || cmd == "SORT" || cmd == "SORT_RO" }
+    if cat == "server" { return cmd == "INFO" || cmd == "CONFIG" || cmd == "DBSIZE" || cmd == "FLUSHDB" || cmd == "FLUSHALL" || cmd == "SAVE" || cmd == "BGSAVE" || cmd == "LASTSAVE" || cmd == "BGREWRITEAOF" || cmd == "SLOWLOG" || cmd == "MONITOR" || cmd == "TIME" || cmd == "COMMAND" || cmd == "ACL" }
+    false
+}
+
+priv fn acl_user_allows_cmd(u: AclUser, cmd: str) -> bool {
+    if str_vec_contains(u.denied_cmds.view_of(), cmd) { return false }
+    if str_vec_contains(u.allowed_cmds.view_of(), cmd) { return true }
+    let allowed = u.all_commands
+    for c in u.allowed_cats {
+        if acl_cmd_in_category(cmd, c) { allowed = true }
+    }
+    for c in u.denied_cats {
+        if acl_cmd_in_category(cmd, c) { allowed = false }
+    }
+    allowed
+}
+
+priv fn acl_user_allows_key(u: AclUser, key_bytes: [u8]) -> bool {
+    if u.all_keys { return true }
+    for pat in u.key_patterns {
+        let pb = std.bytes.Bytes.with_capacity(pat.len())
+        pb.push_str(pat)
+        if store.glob_match(pb.view_of(), key_bytes) { return true }
+    }
+    false
+}
+
+priv fn acl_command_has_key_arg1(cmd: str) -> bool {
+    cmd != "PING" && cmd != "ECHO" && cmd != "AUTH" && cmd != "HELLO" && cmd != "SELECT"
+        && cmd != "QUIT" && cmd != "RESET" && cmd != "CLIENT" && cmd != "INFO" && cmd != "CONFIG"
+        && cmd != "DBSIZE" && cmd != "FLUSHDB" && cmd != "FLUSHALL" && cmd != "SAVE" && cmd != "BGSAVE"
+        && cmd != "LASTSAVE" && cmd != "BGREWRITEAOF" && cmd != "SLOWLOG" && cmd != "MONITOR"
+        && cmd != "TIME" && cmd != "COMMAND" && cmd != "ACL" && cmd != "KEYS" && cmd != "SCAN"
+        && cmd != "RANDOMKEY" && cmd != "MULTI" && cmd != "EXEC" && cmd != "DISCARD" && cmd != "UNWATCH"
+        && cmd != "PUBLISH" && cmd != "SUBSCRIBE" && cmd != "UNSUBSCRIBE" && cmd != "PSUBSCRIBE"
+        && cmd != "PUNSUBSCRIBE" && cmd != "PUBSUB" && cmd != "SCRIPT" && cmd != "EVAL" && cmd != "EVAL_RO"
+        && cmd != "EVALSHA" && cmd != "EVALSHA_RO" && cmd != "XREAD" && cmd != "XREADGROUP"
+}
+
+/// Check if `username` is permitted to execute `(cmd, args)`.
+/// Returns `.None` if allowed, or `.Some(noperm_error_msg)` if denied.
+pub fn acl_check_permission(
+    mut options: RuntimeOptions,
+    username: str,
+    cmd: str,
+    args: [std.bytes.Bytes],
+    now_ms: i64,
+    record_log: bool,
+) -> Option<str> {
+    // Zero-overhead fast path when ACL has not been customized
+    if options.acl_users.len() == 0u64 && username == "default" {
+        return .None
+    }
+    acl_ensure_init(mut options)
+    let .Some(ui) = acl_find_user_idx(options, username) else {
+        let lcmd = ascii_lower_str(cmd)
+        let msg = "NOPERM this user has no permissions to run the '${lcmd}' command"
+        if record_log {
+            acl_record_log(mut options, AclLogEntry { count: 1u64, reason: "command", context: "toplevel", object: lcmd, username: username.clone(), timestamp_ms: now_ms })
+        }
+        return .Some(msg)
+    }
+    let sub_cmd_key: Option<str> = if args.len() >= 2u64
+        && (cmd == "ACL" || cmd == "CONFIG" || cmd == "CLIENT" || cmd == "XGROUP" || cmd == "XINFO" || cmd == "SCRIPT" || cmd == "SLOWLOG" || cmd == "PUBSUB" || cmd == "OBJECT" || cmd == "MEMORY")
+    {
+        let sub = resp.bytes_to_ascii_upper(args[1].view_of())
+        .Some("${cmd}|${sub}")
+    } else {
+        .None
+    }
+    let cmd_allowed = if sub_cmd_key is .Some(sk) {
+        if str_vec_contains(options.acl_users[ui].denied_cmds.view_of(), sk) {
+            false
+        } else if str_vec_contains(options.acl_users[ui].allowed_cmds.view_of(), sk) {
+            true
+        } else {
+            acl_user_allows_cmd(options.acl_users[ui], cmd)
+        }
+    } else {
+        acl_user_allows_cmd(options.acl_users[ui], cmd)
+    }
+    if !cmd_allowed {
+        let lcmd = ascii_lower_str(cmd)
+        if record_log {
+            acl_record_log(mut options, AclLogEntry { count: 1u64, reason: "command", context: "toplevel", object: lcmd.clone(), username: username.clone(), timestamp_ms: now_ms })
+        }
+        return .Some("NOPERM this user has no permissions to run the '${lcmd}' command")
+    }
+    if !options.acl_users[ui].all_keys && args.len() >= 2u64 && acl_command_has_key_arg1(cmd) {
+        let key_idx: u64 = if cmd == "XINFO" || cmd == "XGROUP" {
+            if args.len() >= 3u64 { 2u64 } else { 1u64 }
+        } else {
+            1u64
+        }
+        if !acl_user_allows_key(options.acl_users[ui], args[key_idx].view_of()) {
+            let kstr = resp.bytes_to_str_lossy(args[key_idx].view_of())
+            if record_log {
+                acl_record_log(mut options, AclLogEntry { count: 1u64, reason: "key", context: "toplevel", object: kstr, username: username.clone(), timestamp_ms: now_ms })
+            }
+            return .Some("NOPERM this user has no permissions to access one of the keys used as arguments")
+        }
+    }
+    .None
+}
+
+priv fn acl_format_user_line(u: AclUser) -> str {
+    let b = std.bytes.Bytes.with_capacity(128u64)
+    b.push_str("user ")
+    b.push_str(u.name)
+    b.push_str(if u.enabled { " on" } else { " off" })
+    if u.nopass { b.push_str(" nopass") }
+    for h in u.password_hashes {
+        b.push_str(" #")
+        b.push_str(h)
+    }
+    if u.all_keys {
+        b.push_str(" ~*")
+    } else {
+        for kp in u.key_patterns {
+            b.push_str(" ~")
+            b.push_str(kp)
+        }
+    }
+    if u.all_channels {
+        b.push_str(" &*")
+    } else {
+        for cp in u.channel_patterns {
+            b.push_str(" &")
+            b.push_str(cp)
+        }
+    }
+    if u.all_commands { b.push_str(" +@all") } else { b.push_str(" -@all") }
+    for c in u.allowed_cats { b.push_str(" +@"); b.push_str(c) }
+    for c in u.denied_cats { b.push_str(" -@"); b.push_str(c) }
+    for c in u.allowed_cmds { b.push_str(" +"); b.push_str(ascii_lower_str(c)) }
+    for c in u.denied_cmds { b.push_str(" -"); b.push_str(ascii_lower_str(c)) }
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn acl_apply_rule(mut u: AclUser, raw: str) -> Result<(), str> {
+    if raw == "on" { u.enabled = true; return .Ok(()) }
+    if raw == "off" { u.enabled = false; return .Ok(()) }
+    if raw == "nopass" { u.nopass = true; u.password_hashes = []; return .Ok(()) }
+    if raw == "resetpass" { u.nopass = false; u.password_hashes = []; return .Ok(()) }
+    if raw == "allcommands" || raw == "+@all" {
+        u.all_commands = true
+        u.allowed_cats = []
+        u.denied_cats = []
+        u.allowed_cmds = []
+        u.denied_cmds = []
+        return .Ok(())
+    }
+    if raw == "nocommands" || raw == "-@all" {
+        u.all_commands = false
+        u.allowed_cats = []
+        u.denied_cats = []
+        u.allowed_cmds = []
+        u.denied_cmds = []
+        return .Ok(())
+    }
+    if raw == "allkeys" || raw == "~*" { u.all_keys = true; u.key_patterns = []; return .Ok(()) }
+    if raw == "resetkeys" { u.all_keys = false; u.key_patterns = []; return .Ok(()) }
+    if raw == "allchannels" || raw == "&*" { u.all_channels = true; u.channel_patterns = []; return .Ok(()) }
+    if raw == "resetchannels" { u.all_channels = false; u.channel_patterns = []; return .Ok(()) }
+    if raw == "reset" {
+        u.enabled = false
+        u.nopass = false
+        u.password_hashes = []
+        u.all_commands = false
+        u.allowed_cmds = []
+        u.denied_cmds = []
+        u.allowed_cats = []
+        u.denied_cats = []
+        u.all_keys = false
+        u.key_patterns = []
+        u.all_channels = false
+        u.channel_patterns = []
+        return .Ok(())
+    }
+    if raw.len() >= 2u64 {
+        let first = raw.byte(0u64)
+        let rest = raw[1u64..raw.len()].clone()
+        if first == 62u8 { // '>' add password
+            let pb = std.bytes.Bytes.with_capacity(rest.len())
+            pb.push_str(rest)
+            let h = sha256_hex(pb.view_of())
+            u.nopass = false
+            str_vec_add_unique(mut u.password_hashes, h)
+            return .Ok(())
+        }
+        if first == 60u8 { // '<' remove password
+            let pb = std.bytes.Bytes.with_capacity(rest.len())
+            pb.push_str(rest)
+            let h = sha256_hex(pb.view_of())
+            str_vec_remove(mut u.password_hashes, h)
+            return .Ok(())
+        }
+        if first == 35u8 { // '#' add sha256 hash
+            if rest.len() != 64u64 { return .Err("ERR Error in ACL SETUSER modifier '${raw}': invalid sha256 hash") }
+            u.nopass = false
+            str_vec_add_unique(mut u.password_hashes, ascii_lower_str(rest))
+            return .Ok(())
+        }
+        if first == 33u8 { // '!' remove sha256 hash
+            str_vec_remove(mut u.password_hashes, ascii_lower_str(rest))
+            return .Ok(())
+        }
+        if first == 126u8 { // '~' key pattern
+            if rest == "*" { u.all_keys = true } else { str_vec_add_unique(mut u.key_patterns, rest) }
+            return .Ok(())
+        }
+        if first == 38u8 { // '&' channel pattern
+            if rest == "*" { u.all_channels = true } else { str_vec_add_unique(mut u.channel_patterns, rest) }
+            return .Ok(())
+        }
+        if raw.len() >= 4u64 && first == 37u8 { // '%R~pat' / '%W~pat' / '%RW~pat'
+            let tilde: Option<u64> = .None
+            for ti in 1u64..raw.len() {
+                if raw.byte(ti) == 126u8 { tilde = .Some(ti); break }
+            }
+            if tilde is .Some(tp) {
+                let pat = raw[tp + 1u64..raw.len()].clone()
+                if pat == "*" { u.all_keys = true } else { str_vec_add_unique(mut u.key_patterns, pat) }
+                return .Ok(())
+            }
+        }
+        if first == 43u8 { // '+' allow category or command
+            if rest.len() >= 2u64 && rest.byte(0u64) == 64u8 {
+                let cat = ascii_lower_str(rest[1u64..rest.len()].clone())
+                str_vec_remove(mut u.denied_cats, cat.clone())
+                str_vec_add_unique(mut u.allowed_cats, cat)
+            } else {
+                let up = ascii_upper_str(rest)
+                str_vec_remove(mut u.denied_cmds, up.clone())
+                str_vec_add_unique(mut u.allowed_cmds, up)
+            }
+            return .Ok(())
+        }
+        if first == 45u8 { // '-' deny category or command
+            if rest.len() >= 2u64 && rest.byte(0u64) == 64u8 {
+                let cat = ascii_lower_str(rest[1u64..rest.len()].clone())
+                str_vec_remove(mut u.allowed_cats, cat.clone())
+                str_vec_add_unique(mut u.denied_cats, cat)
+            } else {
+                let up = ascii_upper_str(rest)
+                str_vec_remove(mut u.allowed_cmds, up.clone())
+                str_vec_add_unique(mut u.denied_cmds, up)
+            }
+            return .Ok(())
+        }
+    }
+    .Err("ERR Error in ACL SETUSER modifier '${raw}': Syntax error")
+}
+
+priv fn handle_acl(
+    mut opts: RuntimeOptions,
+    sess: Session,
+    args: [std.bytes.Bytes],
+    now_ms: i64,
+    mut out: std.bytes.Bytes,
+) {
+    if args.len() < 2u64 { err_arity(mut out, "acl"); return }
+    acl_ensure_init(mut opts)
+    let sub = resp.bytes_to_ascii_upper(args[1].view_of())
+
+    if sub == "WHOAMI" {
+        if args.len() != 2u64 { err_arity(mut out, "acl|whoami"); return }
+        resp.encode_bulk_str(mut out, sess.username)
+    } else if sub == "USERS" {
+        resp.encode_array_header(mut out, opts.acl_users.len())
+        for u in opts.acl_users { resp.encode_bulk_str(mut out, u.name) }
+    } else if sub == "LIST" {
+        resp.encode_array_header(mut out, opts.acl_users.len())
+        for u in opts.acl_users { resp.encode_bulk_str(mut out, acl_format_user_line(u)) }
+    } else if sub == "GETUSER" {
+        if args.len() != 3u64 { err_arity(mut out, "acl|getuser"); return }
+        let uname = resp.bytes_to_str_lossy(args[2].view_of())
+        let .Some(ui) = acl_find_user_idx(opts, uname) else {
+            resp.encode_null_array(mut out, sess.proto)
+            return
+        }
+        let u = opts.acl_users[ui]
+        if sess.proto == .Resp3 { resp.encode_map_header(mut out, 5u64) } else { resp.encode_array_header(mut out, 10u64) }
+        resp.encode_bulk_str(mut out, "flags")
+        let flags: Vec<str> = [if u.enabled { "on" } else { "off" }]
+        if u.nopass { flags.push("nopass") }
+        if u.all_commands { flags.push("allcommands") }
+        if u.all_keys { flags.push("allkeys") }
+        if u.all_channels { flags.push("allchannels") }
+        resp.encode_array_header(mut out, flags.len())
+        for fl in flags { resp.encode_bulk_str(mut out, fl) }
+
+        resp.encode_bulk_str(mut out, "passwords")
+        resp.encode_array_header(mut out, u.password_hashes.len())
+        for h in u.password_hashes { resp.encode_bulk_str(mut out, h) }
+
+        resp.encode_bulk_str(mut out, "commands")
+        let cb = std.bytes.Bytes.new()
+        cb.push_str(if u.all_commands { "+@all" } else { "-@all" })
+        for c in u.allowed_cats { cb.push_str(" +@"); cb.push_str(c) }
+        for c in u.denied_cats { cb.push_str(" -@"); cb.push_str(c) }
+        for c in u.allowed_cmds { cb.push_str(" +"); cb.push_str(ascii_lower_str(c)) }
+        for c in u.denied_cmds { cb.push_str(" -"); cb.push_str(ascii_lower_str(c)) }
+        resp.encode_bulk_slice(mut out, cb.view_of())
+
+        resp.encode_bulk_str(mut out, "keys")
+        if u.all_keys {
+            resp.encode_bulk_str(mut out, "~*")
+        } else {
+            let kb = std.bytes.Bytes.new()
+            for idx in 0u64..u.key_patterns.len() {
+                if idx > 0u64 { kb.push_byte(32u8) }
+                kb.push_str("~")
+                kb.push_str(u.key_patterns[idx])
+            }
+            resp.encode_bulk_slice(mut out, kb.view_of())
+        }
+
+        resp.encode_bulk_str(mut out, "channels")
+        if u.all_channels {
+            resp.encode_bulk_str(mut out, "&*")
+        } else {
+            let chb = std.bytes.Bytes.new()
+            for idx in 0u64..u.channel_patterns.len() {
+                if idx > 0u64 { chb.push_byte(32u8) }
+                chb.push_str("&")
+                chb.push_str(u.channel_patterns[idx])
+            }
+            resp.encode_bulk_slice(mut out, chb.view_of())
+        }
+    } else if sub == "SETUSER" {
+        if args.len() < 3u64 { err_arity(mut out, "acl|setuser"); return }
+        let uname = resp.bytes_to_str_lossy(args[2].view_of())
+        if uname.len() == 0u64 || !is_valid_client_name(args[2].view_of()) {
+            resp.encode_error(mut out, "ERR Usernames can't contain spaces or null characters")
+            return
+        }
+        let existing = acl_find_user_idx(opts, uname)
+        let working = match existing {
+            .Some(ui) => {
+                let u = opts.acl_users[ui]
+                AclUser {
+                    name: u.name.clone()
+                    enabled: u.enabled
+                    nopass: u.nopass
+                    password_hashes: u.password_hashes.clone()
+                    all_commands: u.all_commands
+                    allowed_cmds: u.allowed_cmds.clone()
+                    denied_cmds: u.denied_cmds.clone()
+                    allowed_cats: u.allowed_cats.clone()
+                    denied_cats: u.denied_cats.clone()
+                    all_keys: u.all_keys
+                    key_patterns: u.key_patterns.clone()
+                    all_channels: u.all_channels
+                    channel_patterns: u.channel_patterns.clone()
+                }
+            }
+            .None => acl_new_restricted_user(uname)
+        }
+        for i in 3u64..args.len() {
+            let rule = resp.bytes_to_str_lossy(args[i].view_of())
+            match acl_apply_rule(mut working, rule) {
+                .Ok(()) => {}
+                .Err(msg) => { resp.encode_error(mut out, msg); return }
+            }
+        }
+        match existing {
+            .Some(ui) => { opts.acl_users[ui] = move working }
+            .None => { opts.acl_users.push(move working) }
+        }
+        resp.encode_ok(mut out)
+    } else if sub == "DELUSER" {
+        if args.len() < 3u64 { err_arity(mut out, "acl|deluser"); return }
+        for i in 2u64..args.len() {
+            if resp.bytes_to_str_lossy(args[i].view_of()) == "default" {
+                resp.encode_error(mut out, "ERR The 'default' user cannot be removed")
+                return
+            }
+        }
+        let removed: i64 = 0i64
+        for i in 2u64..args.len() {
+            let target = resp.bytes_to_str_lossy(args[i].view_of())
+            if acl_find_user_idx(opts, target) is .Some(ui) {
+                let next: Vec<AclUser> = []
+                for j in 0u64..opts.acl_users.len() {
+                    if j != ui {
+                        let u = std.mem.replace(mut opts.acl_users[j], acl_new_restricted_user(""))
+                        next.push(move u)
+                    }
+                }
+                opts.acl_users = move next
+                removed = removed + 1i64
+            }
+        }
+        resp.encode_int(mut out, removed)
+    } else if sub == "CAT" {
+        let cats: [str; 17] = [
+            "keyspace", "read", "write", "set", "sortedset", "list", "hash", "string",
+            "bitmap", "hyperloglog", "geo", "stream", "pubsub", "admin", "dangerous",
+            "connection", "transaction",
+        ]
+        if args.len() == 2u64 {
+            resp.encode_array_header(mut out, 19u64)
+            for c in cats { resp.encode_bulk_str(mut out, c) }
+            resp.encode_bulk_str(mut out, "scripting")
+            resp.encode_bulk_str(mut out, "server")
+        } else if args.len() == 3u64 {
+            let cat = ascii_lower_str(resp.bytes_to_str_lossy(args[2].view_of()))
+            let sample_cmds: Vec<str> = []
+            let known: [str; 42] = [
+                "GET", "SET", "MGET", "MSET", "INCR", "DEL", "EXISTS", "EXPIRE", "TTL",
+                "HSET", "HGET", "HEXPIRE", "LPUSH", "RPUSH", "LPOP", "BLPOP",
+                "SADD", "SMEMBERS", "ZADD", "ZRANGE", "SETBIT", "BITFIELD",
+                "PFADD", "PFCOUNT", "PFMERGE", "GEOADD", "GEOPOS", "GEODIST", "GEOSEARCH",
+                "XADD", "XRANGE", "XREAD", "XGROUP", "XREADGROUP", "XACK",
+                "PUBLISH", "SUBSCRIBE", "MULTI", "EXEC", "EVAL", "ACL", "CONFIG",
+            ]
+            for c in known {
+                if acl_cmd_in_category(c, cat) { sample_cmds.push(ascii_lower_str(c)) }
+            }
+            if sample_cmds.len() == 0u64 && cat != "fast" && cat != "slow" {
+                resp.encode_error(mut out, "ERR Unknown category '${cat}'")
+                return
+            }
+            resp.encode_array_header(mut out, sample_cmds.len())
+            for sc in sample_cmds { resp.encode_bulk_str(mut out, sc) }
+        } else {
+            err_arity(mut out, "acl|cat")
+        }
+    } else if sub == "GENPASS" {
+        let bits: u64 = 256u64
+        if args.len() == 3u64 {
+            let .Some(b) = resp.parse_i64_strict(args[2].view_of()) else { err_not_int(mut out); return }
+            if b < 1i64 || b > 4096i64 {
+                resp.encode_error(mut out, "ERR ACL GENPASS argument must be the number of bits for the output password, a positive number up to 4096")
+                return
+            }
+            bits = b.to_u64()
+        } else if args.len() > 3u64 {
+            err_arity(mut out, "acl|genpass")
+            return
+        }
+        let hex_chars = (bits + 3u64) / 4u64
+        let out_b = std.bytes.Bytes.with_capacity(hex_chars)
+        let block: u64 = 0u64
+        while out_b.len() < hex_chars {
+            opts.acl_genpass_seq = opts.acl_genpass_seq + 1u64
+            let seed = std.bytes.Bytes.with_capacity(64u64)
+            seed.push_str("bloodkey-genpass:")
+            seed.push_i64(now_ms)
+            seed.push_byte(58u8)
+            seed.push_u64(opts.acl_genpass_seq)
+            seed.push_byte(58u8)
+            seed.push_u64(block)
+            let h = sha256_hex(seed.view_of())
+            for hi in 0u64..h.len() {
+                if out_b.len() >= hex_chars { break }
+                out_b.push_byte(h.byte(hi))
+            }
+            block = block + 1u64
+        }
+        resp.encode_bulk_slice(mut out, out_b.view_of())
+    } else if sub == "LOG" {
+        if args.len() == 3u64 && resp.bytes_eq_ascii_ci(args[2].view_of(), "RESET") {
+            opts.acl_log = []
+            resp.encode_ok(mut out)
+            return
+        }
+        let limit = opts.acl_log.len()
+        if args.len() == 3u64 {
+            let .Some(n) = resp.parse_i64_strict(args[2].view_of()) else { err_not_int(mut out); return }
+            if n < 0i64 { resp.encode_error(mut out, "ERR count must be >= 0"); return }
+            if n.to_u64() < limit { limit = n.to_u64() }
+        }
+        resp.encode_array_header(mut out, limit)
+        let total = opts.acl_log.len()
+        for idx in 0u64..limit {
+            let e = opts.acl_log[total - 1u64 - idx]
+            if sess.proto == .Resp3 { resp.encode_map_header(mut out, 6u64) } else { resp.encode_array_header(mut out, 12u64) }
+            resp.encode_bulk_str(mut out, "count"); resp.encode_int(mut out, e.count.to_i64())
+            resp.encode_bulk_str(mut out, "reason"); resp.encode_bulk_str(mut out, e.reason)
+            resp.encode_bulk_str(mut out, "context"); resp.encode_bulk_str(mut out, e.context)
+            resp.encode_bulk_str(mut out, "object"); resp.encode_bulk_str(mut out, e.object)
+            resp.encode_bulk_str(mut out, "username"); resp.encode_bulk_str(mut out, e.username)
+            resp.encode_bulk_str(mut out, "timestamp-created"); resp.encode_int(mut out, e.timestamp_ms)
+        }
+    } else if sub == "DRYRUN" {
+        if args.len() < 4u64 { err_arity(mut out, "acl|dryrun"); return }
+        let uname = resp.bytes_to_str_lossy(args[2].view_of())
+        if acl_find_user_idx(opts, uname) is .None {
+            resp.encode_error(mut out, "ERR User '${uname}' not found")
+            return
+        }
+        let target_cmd = resp.bytes_to_ascii_upper(args[3].view_of())
+        let sub_args = args[3u64..args.len()]
+        match acl_check_permission(mut opts, uname, target_cmd, sub_args, now_ms, false) {
+            .None => resp.encode_ok(mut out)
+            .Some(err_msg) => resp.encode_bulk_str(mut out, err_msg)
+        }
+    } else {
+        resp.encode_error(mut out, "ERR unknown subcommand '${sub}' for 'acl'")
+    }
+}

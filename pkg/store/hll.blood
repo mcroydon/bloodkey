@@ -1,0 +1,380 @@
+/// Valkey-compatible HyperLogLog (12 KB `HYLL` dense 16,384 x 6-bit register representation)
+/// stored directly as `Value.String` for seamless RDB/BKDB/AOF/GET/SET interoperability.
+namespace store
+
+priv const HLL_P: u64 = 14u64
+priv const HLL_REGISTERS: u64 = 16_384u64
+priv const HLL_HDR_SIZE: u64 = 16u64
+priv const HLL_DENSE_SIZE: u64 = 12_304u64 // 16 + (16384 * 6 / 8)
+priv const HLL_DENSE_ENC: u8 = 0u8
+priv const HLL_ALPHA_INF: f64 = 0.721347520444481703680
+
+@derive(Copy)
+pub enum HllIntOutcome {
+    Ok { value: i64 }
+    WrongType
+    InvalidHll
+}
+
+@derive(Copy)
+pub enum HllMergeOutcome {
+    Ok
+    WrongType
+    InvalidHll
+}
+
+/// MurmurHash64A matching Valkey's `MurmurHash64A(data, len, 0xadc83b19ULL)`.
+priv fn murmurhash64a(data: [u8]) -> u64 {
+    let m: u64 = 0xc6a4_a793_5bd1_e995u64
+    let seed: u64 = 0xadc8_3b19u64
+    let len = data.len()
+    let h: u64 = seed ^ len.wrapping_mul(m)
+    let nblocks = len / 8u64
+
+    for i in 0u64..nblocks {
+        let base = i * 8u64
+        let k: u64 = data[base].to_u64()
+            | (data[base + 1u64].to_u64() << 8u64)
+            | (data[base + 2u64].to_u64() << 16u64)
+            | (data[base + 3u64].to_u64() << 24u64)
+            | (data[base + 4u64].to_u64() << 32u64)
+            | (data[base + 5u64].to_u64() << 40u64)
+            | (data[base + 6u64].to_u64() << 48u64)
+            | (data[base + 7u64].to_u64() << 56u64)
+        k = k.wrapping_mul(m)
+        k = k ^ (k >> 47u64)
+        k = k.wrapping_mul(m)
+        h = h ^ k
+        h = h.wrapping_mul(m)
+    }
+
+    let tail = nblocks * 8u64
+    let rem = len & 7u64
+    if rem >= 7u64 { h = h ^ (data[tail + 6u64].to_u64() << 48u64) }
+    if rem >= 6u64 { h = h ^ (data[tail + 5u64].to_u64() << 40u64) }
+    if rem >= 5u64 { h = h ^ (data[tail + 4u64].to_u64() << 32u64) }
+    if rem >= 4u64 { h = h ^ (data[tail + 3u64].to_u64() << 24u64) }
+    if rem >= 3u64 { h = h ^ (data[tail + 2u64].to_u64() << 16u64) }
+    if rem >= 2u64 { h = h ^ (data[tail + 1u64].to_u64() << 8u64) }
+    if rem >= 1u64 {
+        h = h ^ data[tail].to_u64()
+        h = h.wrapping_mul(m)
+    }
+
+    h = h ^ (h >> 47u64)
+    h = h.wrapping_mul(m)
+    h = h ^ (h >> 47u64)
+    h
+}
+
+priv fn hll_is_valid_dense(b: [u8]) -> bool {
+    b.len() == HLL_DENSE_SIZE
+        && b[0] == 72u8 && b[1] == 89u8 && b[2] == 76u8 && b[3] == 76u8 // "HYLL"
+        && b[4] == HLL_DENSE_ENC
+}
+
+priv fn hll_new_dense() -> std.bytes.Bytes {
+    let buf = std.bytes.Bytes.with_capacity(HLL_DENSE_SIZE)
+    buf.push_str("HYLL")
+    buf.push_byte(HLL_DENSE_ENC)
+    // 3 reserved bytes + 8 cached-cardinality bytes (0 = exact empty cache)
+    for _ in 0u64..11u64 { buf.push_byte(0u8) }
+    // 12,288 zeroed register bytes
+    let zeros: [u8; 64] = [0u8; 64]
+    for _ in 0u64..192u64 { buf.push_bytes(zeros) }
+    buf
+}
+
+priv fn hll_get_reg(b: [u8], idx: u64) -> u8 {
+    let bit_pos = idx * 6u64
+    let byte_idx = HLL_HDR_SIZE + (bit_pos >> 3u64)
+    let fb = bit_pos & 7u64
+    let b0 = b[byte_idx].to_u64()
+    if fb <= 2u64 {
+        ((b0 >> fb) & 63u64).to_u8()
+    } else {
+        let b1 = b[byte_idx + 1u64].to_u64()
+        (((b0 >> fb) | (b1 << (8u64 - fb))) & 63u64).to_u8()
+    }
+}
+
+priv fn hll_set_reg(mut regs: [u8], idx: u64, val: u8) {
+    let bit_pos = idx * 6u64
+    let byte_idx = HLL_HDR_SIZE + (bit_pos >> 3u64)
+    let fb = bit_pos & 7u64
+    let v = (val & 63u8).to_u64()
+    let b0 = regs[byte_idx].to_u64()
+    if fb <= 2u64 {
+        let mask = 63u64 << fb
+        regs[byte_idx] = ((b0 & (255u64 ^ mask)) | (v << fb)).to_u8()
+    } else {
+        let low_bits = 8u64 - fb
+        let low_mask = ((1u64 << low_bits) - 1u64) << fb
+        regs[byte_idx] = ((b0 & (255u64 ^ low_mask)) | ((v << fb) & 255u64)).to_u8()
+        let hi_bits = 6u64 - low_bits
+        let hi_mask = (1u64 << hi_bits) - 1u64
+        let b1 = regs[byte_idx + 1u64].to_u64()
+        regs[byte_idx + 1u64] = ((b1 & (255u64 ^ hi_mask)) | (v >> low_bits)).to_u8()
+    }
+}
+
+priv fn hll_pat_len(elem: [u8]) -> (u64, u8) {
+    let hash = murmurhash64a(elem)
+    let idx = hash & (HLL_REGISTERS - 1u64)
+    let rest = (hash >> HLL_P) | (1u64 << (64u64 - HLL_P))
+    let count: u8 = 1u8
+    let bit: u64 = 1u64
+    while (rest & bit) == 0u64 {
+        count = count + 1u8
+        bit = bit << 1u64
+    }
+    (idx, count)
+}
+
+priv fn hll_read_cached(b: [u8]) -> Option<u64> {
+    if (b[15] & 128u8) != 0u8 { return .None }
+    let v: u64 = b[8].to_u64()
+        | (b[9].to_u64() << 8u64)
+        | (b[10].to_u64() << 16u64)
+        | (b[11].to_u64() << 24u64)
+        | (b[12].to_u64() << 32u64)
+        | (b[13].to_u64() << 40u64)
+        | (b[14].to_u64() << 48u64)
+        | (b[15].to_u64() << 56u64)
+    .Some(v)
+}
+
+priv fn hll_write_cached(mut b: [u8], card: u64) {
+    b[8] = (card & 255u64).to_u8()
+    b[9] = ((card >> 8u64) & 255u64).to_u8()
+    b[10] = ((card >> 16u64) & 255u64).to_u8()
+    b[11] = ((card >> 24u64) & 255u64).to_u8()
+    b[12] = ((card >> 32u64) & 255u64).to_u8()
+    b[13] = ((card >> 40u64) & 255u64).to_u8()
+    b[14] = ((card >> 48u64) & 255u64).to_u8()
+    b[15] = ((card >> 56u64) & 127u64).to_u8()
+}
+
+priv fn hll_invalidate_cache(mut b: [u8]) {
+    b[15] = b[15] | 128u8
+}
+
+/// Compute HyperLogLog cardinality estimate from 16,384 6-bit registers using harmonic mean
+/// with small-range linear counting (matches Valkey accuracy within ~0.81% std error).
+priv fn hll_estimate_dense(b: [u8]) -> u64 {
+    let reghisto: [u64; 64] = [0u64; 64]
+    for i in 0u64..HLL_REGISTERS {
+        let r = hll_get_reg(b, i).to_u64()
+        reghisto[r] = reghisto[r] + 1u64
+    }
+
+    let m = HLL_REGISTERS.to_f64()
+    let z = 0.0
+    // Precompute powers of 2^-k cleanly via iterative halving
+    let inv_pow = 1.0
+    for r in 0u64..64u64 {
+        let c = reghisto[r]
+        if c > 0u64 {
+            z = z + c.to_f64() * inv_pow
+        }
+        inv_pow = inv_pow * 0.5
+    }
+
+    let raw = HLL_ALPHA_INF * m * m / z
+    let ez = reghisto[0]
+    let est = if raw <= 2.5 * m && ez > 0u64 {
+        m * std.f64.ln(m / ez.to_f64())
+    } else {
+        raw
+    }
+    if est < 0.0 { 0u64 } else { (est + 0.5).to_u64() }
+}
+
+/// `PFADD key [element ...]`
+pub fn Store.pfadd(
+    mut s: Store,
+    db_idx: u64,
+    move key: Key,
+    elements: [std.bytes.Bytes],
+    now_ms: i64,
+) -> HllIntOutcome {
+    let existing = lookup_live(mut s, db_idx, key, now_ms)
+    if existing is .Some(idx) {
+        if !(s.dbs[db_idx].slots[idx].val is .String { .. }) {
+            return .WrongType
+        }
+        let valid = match s.dbs[db_idx].slots[idx].val {
+            .String { data } => hll_is_valid_dense(data.view_of())
+            _ => false
+        }
+        if !valid { return .InvalidHll }
+
+        if elements.len() == 0u64 {
+            return .Ok { value: 0i64 }
+        }
+
+        let old = std.mem.replace(mut s.dbs[db_idx].slots[idx].val, .String { data: std.bytes.Bytes.new() })
+        let buf = match move old {
+            .String { data } => move data
+            _ => hll_new_dense()
+        }
+        let changed = false
+        let sl = buf.slice_mut(0u64, HLL_DENSE_SIZE)
+        for el in elements {
+            let (reg_i, rho) = hll_pat_len(el.view_of())
+            let old_r = hll_get_reg(sl, reg_i)
+            if rho > old_r {
+                hll_set_reg(mut sl, reg_i, rho)
+                changed = true
+            }
+        }
+        if changed {
+            hll_invalidate_cache(mut sl)
+        }
+        s.dbs[db_idx].slots[idx].val = .String { data: move buf }
+        if changed {
+            s.dbs[db_idx].slots[idx].version = next_version(mut s)
+            s.dbs[db_idx].slots[idx].lru_ms = now_ms
+            .Ok { value: 1i64 }
+        } else {
+            .Ok { value: 0i64 }
+        }
+    } else {
+        let buf = hll_new_dense()
+        let sl = buf.slice_mut(0u64, HLL_DENSE_SIZE)
+        let any_added = false
+        for el in elements {
+            let (reg_i, rho) = hll_pat_len(el.view_of())
+            let old_r = hll_get_reg(sl, reg_i)
+            if rho > old_r {
+                hll_set_reg(mut sl, reg_i, rho)
+                any_added = true
+            }
+        }
+        if any_added { hll_invalidate_cache(mut sl) }
+        let _ = insert_new_slot(mut s, db_idx, move key, .String { data: move buf }, false, 0i64, now_ms)
+        .Ok { value: 1i64 }
+    }
+}
+
+/// `PFCOUNT key [key ...]`
+pub fn Store.pfcount(
+    mut s: Store,
+    db_idx: u64,
+    keys: [std.bytes.Bytes],
+    now_ms: i64,
+) -> HllIntOutcome {
+    if keys.len() == 0u64 { return .Ok { value: 0i64 } }
+
+    // Fast path: single key with cached cardinality
+    if keys.len() == 1u64 {
+        let k = Key.from_slice(keys[0].view_of())
+        let .Some(idx) = lookup_live(mut s, db_idx, k, now_ms) else {
+            return .Ok { value: 0i64 }
+        }
+        if !(s.dbs[db_idx].slots[idx].val is .String { .. }) {
+            return .WrongType
+        }
+        let cached: Option<u64> = match s.dbs[db_idx].slots[idx].val {
+            .String { data } => {
+                if !hll_is_valid_dense(data.view_of()) { return .InvalidHll }
+                hll_read_cached(data.view_of())
+            }
+            _ => return .WrongType
+        }
+        if cached is .Some(c) {
+            return .Ok { value: c.to_i64() }
+        }
+        let old = std.mem.replace(mut s.dbs[db_idx].slots[idx].val, .String { data: std.bytes.Bytes.new() })
+        let buf = match move old {
+            .String { data } => move data
+            _ => hll_new_dense()
+        }
+        let est = hll_estimate_dense(buf.view_of())
+        let sl = buf.slice_mut(0u64, HLL_DENSE_SIZE)
+        hll_write_cached(mut sl, est)
+        s.dbs[db_idx].slots[idx].val = .String { data: move buf }
+        return .Ok { value: est.to_i64() }
+    }
+
+    // Multi-key union into temporary dense register buffer
+    let merged = hll_new_dense()
+    let msl = merged.slice_mut(0u64, HLL_DENSE_SIZE)
+    let any_seen = false
+    for kb in keys {
+        let k = Key.from_slice(kb.view_of())
+        let .Some(idx) = lookup_live(mut s, db_idx, k, now_ms) else { continue }
+        match s.dbs[db_idx].slots[idx].val {
+            .String { data } => {
+                let dv = data.view_of()
+                if !hll_is_valid_dense(dv) { return .InvalidHll }
+                any_seen = true
+                for r in 0u64..HLL_REGISTERS {
+                    let v = hll_get_reg(dv, r)
+                    if v > hll_get_reg(msl, r) {
+                        hll_set_reg(mut msl, r, v)
+                    }
+                }
+            }
+            _ => return .WrongType
+        }
+    }
+    if !any_seen { return .Ok { value: 0i64 } }
+    .Ok { value: hll_estimate_dense(merged.view_of()).to_i64() }
+}
+
+/// `PFMERGE destkey [sourcekey ...]`
+pub fn Store.pfmerge(
+    mut s: Store,
+    db_idx: u64,
+    move dest: Key,
+    sources: [std.bytes.Bytes],
+    now_ms: i64,
+) -> HllMergeOutcome {
+    let merged = hll_new_dense()
+    let msl = merged.slice_mut(0u64, HLL_DENSE_SIZE)
+
+    // Merge existing dest first if present
+    let dest_existing = lookup_live(mut s, db_idx, dest, now_ms)
+    if dest_existing is .Some(didx) {
+        match s.dbs[db_idx].slots[didx].val {
+            .String { data } => {
+                let dv = data.view_of()
+                if !hll_is_valid_dense(dv) { return .InvalidHll }
+                for r in 0u64..HLL_REGISTERS {
+                    let v = hll_get_reg(dv, r)
+                    if v > 0u8 { hll_set_reg(mut msl, r, v) }
+                }
+            }
+            _ => return .WrongType
+        }
+    }
+
+    for sb in sources {
+        let sk = Key.from_slice(sb.view_of())
+        let .Some(sidx) = lookup_live(mut s, db_idx, sk, now_ms) else { continue }
+        match s.dbs[db_idx].slots[sidx].val {
+            .String { data } => {
+                let dv = data.view_of()
+                if !hll_is_valid_dense(dv) { return .InvalidHll }
+                for r in 0u64..HLL_REGISTERS {
+                    let v = hll_get_reg(dv, r)
+                    if v > hll_get_reg(msl, r) {
+                        hll_set_reg(mut msl, r, v)
+                    }
+                }
+            }
+            _ => return .WrongType
+        }
+    }
+
+    hll_invalidate_cache(mut msl)
+    if dest_existing is .Some(didx) {
+        s.dbs[db_idx].slots[didx].val = .String { data: move merged }
+        s.dbs[db_idx].slots[didx].version = next_version(mut s)
+        s.dbs[db_idx].slots[didx].lru_ms = now_ms
+    } else {
+        let _ = insert_new_slot(mut s, db_idx, move dest, .String { data: move merged }, false, 0i64, now_ms)
+    }
+    .Ok
+}

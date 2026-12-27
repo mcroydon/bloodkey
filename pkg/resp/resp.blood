@@ -654,6 +654,12 @@ pub fn encode_array_header(mut out: std.bytes.Bytes, len: u64) {
     out.push_str("\r\n")
 }
 
+pub fn encode_map_header(mut out: std.bytes.Bytes, pairs: u64) {
+    out.push_byte(37u8)
+    out.push_u64(pairs)
+    out.push_str("\r\n")
+}
+
 pub fn encode_command_args(mut out: std.bytes.Bytes, args: [str]) {
     encode_array_header(mut out, args.len())
     for a in args {

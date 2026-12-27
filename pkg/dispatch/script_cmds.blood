@@ -1,0 +1,446 @@
+/// Sandboxed Valkey/Redis Lua 5.1 scripting (`EVAL`, `EVAL_RO`, `EVALSHA`, `EVALSHA_RO`, `SCRIPT`)
+/// powered by Blood's first-party zero-FFI `lua` package.
+namespace dispatch
+
+priv struct LuaExecCtx {
+    st: store.Store
+    sess: Session
+    options: RuntimeOptions
+    now_ms: i64
+    read_only: bool
+}
+
+priv fn lua_val_to_bytes(v: lua.Value) -> Option<std.bytes.Bytes> {
+    match v {
+        .Str(vec) => {
+            let b = std.bytes.Bytes.with_capacity(vec.len())
+            b.push_bytes(vec.view_of())
+            .Some(move b)
+        }
+        .Num(f) => {
+            let i = f.to_i64()
+            let b = std.bytes.Bytes.with_capacity(32u64)
+            if i.to_f64() == f {
+                b.push_i64(i)
+            } else {
+                b.push_str(resp.format_f64_resp(f))
+            }
+            .Some(move b)
+        }
+        .Bool(bv) => {
+            let b = std.bytes.Bytes.with_capacity(1u64)
+            b.push_str(if bv { "1" } else { "0" })
+            .Some(move b)
+        }
+        _ => .None
+    }
+}
+
+priv fn bytes_to_lua_str(raw: [u8]) -> lua.Value {
+    let v = Vec.with_capacity<u8>(raw.len())
+    for b in raw { v.push(b) }
+    .Str(move v)
+}
+
+priv fn str_to_lua_str(s: str) -> lua.Value {
+    let v = Vec.with_capacity<u8>(s.len())
+    for i in 0u64..s.len() { v.push(s.byte(i)) }
+    .Str(move v)
+}
+
+priv fn lua_table_single(key: str, val: lua.Value) -> lua.Value {
+    let entries: Vec<lua.Entry> = [lua.Entry { key: str_to_lua_str(key), value: val.clone() }]
+    .Table(move entries)
+}
+
+priv fn find_crlf(buf: [u8], pos: u64) -> Option<u64> {
+    let i = pos
+    while i + 1u64 < buf.len() {
+        if buf[i] == 13u8 && buf[i + 1u64] == 10u8 { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Decode one RESP2/RESP3 server reply from `buf[pos..]` into `(lua.Value, is_error, error_msg)`.
+priv fn resp_reply_to_lua(buf: [u8], mut pos: u64, depth: u32) -> (lua.Value, bool, str) {
+    if pos >= buf.len() || depth > 32u32 { return (.Bool(false), false, "") }
+    let tag = buf[pos]
+    pos = pos + 1u64
+    let .Some(eol) = find_crlf(buf, pos) else { return (.Bool(false), false, "") }
+    let line = buf[pos..eol]
+    pos = eol + 2u64
+
+    if tag == 43u8 { // '+' simple string -> { ok = "..." }
+        let s = resp.bytes_to_str_lossy(line)
+        return (lua_table_single("ok", str_to_lua_str(s)), false, "")
+    }
+    if tag == 45u8 { // '-' error
+        let msg = resp.bytes_to_str_lossy(line)
+        return (lua_table_single("err", str_to_lua_str(msg)), true, msg)
+    }
+    if tag == 58u8 { // ':' integer
+        let n = resp.parse_i64_strict(line) ?? 0i64
+        return (.Num(n.to_f64()), false, "")
+    }
+    if tag == 44u8 { // ',' RESP3 double
+        let d = resp.parse_f64_valkey(line) ?? 0.0
+        return (.Num(d), false, "")
+    }
+    if tag == 95u8 { // '_' RESP3 null
+        return (.Bool(false), false, "")
+    }
+    if tag == 35u8 { // '#' RESP3 bool
+        let b = line.len() > 0u64 && line[0] == 116u8
+        return (.Bool(b), false, "")
+    }
+    if tag == 36u8 { // '$' bulk string
+        let len_i = resp.parse_i64_strict(line) ?? -1i64
+        if len_i < 0i64 { return (.Bool(false), false, "") }
+        let n = len_i.to_u64()
+        if pos + n > buf.len() { return (.Bool(false), false, "") }
+        let v = bytes_to_lua_str(buf[pos..pos + n])
+        pos = pos + n + 2u64
+        return (move v, false, "")
+    }
+    if tag == 42u8 || tag == 126u8 { // '*' array or '~' set
+        let len_i = resp.parse_i64_strict(line) ?? -1i64
+        if len_i < 0i64 { return (.Bool(false), false, "") }
+        let n = len_i.to_u64()
+        let entries = Vec.with_capacity<lua.Entry>(if n < 1024u64 { n } else { 1024u64 })
+        for i in 0u64..n {
+            let (elem, _, _) = resp_reply_to_lua(buf, mut pos, depth + 1u32)
+            entries.push(lua.Entry { key: .Num((i + 1u64).to_f64()), value: move elem })
+        }
+        return (.Table(move entries), false, "")
+    }
+    if tag == 37u8 { // '%' RESP3 map -> flat alternating array for Lua 5.1 compat
+        let pairs_i = resp.parse_i64_strict(line) ?? -1i64
+        if pairs_i < 0i64 { return (.Bool(false), false, "") }
+        let n = pairs_i.to_u64() * 2u64
+        let entries = Vec.with_capacity<lua.Entry>(if n < 1024u64 { n } else { 1024u64 })
+        for i in 0u64..n {
+            let (elem, _, _) = resp_reply_to_lua(buf, mut pos, depth + 1u32)
+            entries.push(lua.Entry { key: .Num((i + 1u64).to_f64()), value: move elem })
+        }
+        return (.Table(move entries), false, "")
+    }
+    (.Bool(false), false, "")
+}
+
+/// Convert a Lua 5.1 return value into a RESP2/RESP3 reply (exact Valkey Lua-to-RESP rules).
+priv fn encode_lua_reply(mut out: std.bytes.Bytes, val: lua.Value, proto: resp.Protocol, depth: u32) {
+    if depth > 32u32 {
+        resp.encode_null(mut out, proto)
+        return
+    }
+    match val {
+        .Nil => resp.encode_null(mut out, proto)
+        .Bool(b) => {
+            if b { resp.encode_int(mut out, 1i64) } else { resp.encode_null(mut out, proto) }
+        }
+        .Num(f) => {
+            // Valkey Lua 5.1 rule: Lua numbers convert to truncated RESP integers
+            resp.encode_int(mut out, f.to_i64())
+        }
+        .Str(vec) => {
+            resp.encode_bulk_slice(mut out, vec.view_of())
+        }
+        .Function => {
+            resp.encode_null(mut out, proto)
+        }
+        .Table(entries) => {
+            // Check for `{ err = "..." }` or `{ ok = "..." }` special Valkey reply tables
+            for e in entries {
+                if e.key.to_str() is .Some(ks) {
+                    if ks == "err" {
+                        let emsg = e.value.to_str() ?? "ERR Lua script error"
+                        resp.encode_error(mut out, emsg)
+                        return
+                    }
+                    if ks == "ok" {
+                        let omsg = e.value.to_str() ?? "OK"
+                        resp.encode_simple(mut out, omsg)
+                        return
+                    }
+                }
+            }
+            // Collect sequential 1-based integer array elements `1, 2, ..., k`
+            let seq_vals: Vec<lua.Value> = []
+            let next_i: i64 = 1i64
+            loop {
+                let found_idx: Option<u64> = .None
+                for ei in 0u64..entries.len() {
+                    if entries[ei].key.as_i64() is .Some(ki) {
+                        if ki == next_i {
+                            found_idx = .Some(ei)
+                            break
+                        }
+                    }
+                }
+                let .Some(ei) = found_idx else { break }
+                if entries[ei].value.is_nil() { break }
+                seq_vals.push(entries[ei].value.clone())
+                next_i = next_i + 1i64
+            }
+            resp.encode_array_header(mut out, seq_vals.len())
+            for item in seq_vals {
+                encode_lua_reply(mut out, item, proto, depth + 1u32)
+            }
+        }
+    }
+}
+
+priv layer ValkeyLuaHost(ctx: std.sync.Mutex<LuaExecCtx>): lua.Host needs { std.sys.Clock } {
+    fn call(name: str, args: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
+        if name == "__bk_sha1hex" {
+            let raw_b = if args.len() >= 1u64 {
+                lua_val_to_bytes(args[0]) ?? std.bytes.Bytes.new()
+            } else {
+                std.bytes.Bytes.new()
+            }
+            let dig = sha1_hex(raw_b.view_of())
+            return [str_to_lua_str(dig)]
+        }
+        let is_call = name == "__bk_call"
+        let is_pcall = name == "__bk_pcall"
+        if !is_call && !is_pcall {
+            fail lua.Error.host("unknown host function '${name}'")
+        }
+        if args.len() == 0u64 {
+            let msg = "Please specify at least one argument for redis.call()"
+            if is_call { fail lua.Error.host(msg) }
+            return [lua_table_single("err", str_to_lua_str(msg))]
+        }
+        let cmd_args = Vec.with_capacity<std.bytes.Bytes>(args.len())
+        for a in args {
+            let .Some(b) = lua_val_to_bytes(a) else {
+                let msg = "Lua redis lib command arguments must be strings or integers"
+                if is_call { fail lua.Error.host(msg) }
+                return [lua_table_single("err", str_to_lua_str(msg))]
+            }
+            cmd_args.push(move b)
+        }
+        let cmd = resp.bytes_to_ascii_upper(cmd_args[0].view_of())
+        // Guard against recursive EVAL / blocking / pubsub commands inside Lua
+        if cmd == "EVAL" || cmd == "EVAL_RO" || cmd == "EVALSHA" || cmd == "EVALSHA_RO"
+            || cmd == "MULTI" || cmd == "EXEC" || cmd == "SUBSCRIBE" || cmd == "PSUBSCRIBE" || cmd == "MONITOR"
+        {
+            let msg = "ERR This Valkey command is not allowed from script"
+            if is_call { fail lua.Error.host(msg) }
+            return [lua_table_single("err", str_to_lua_str(msg))]
+        }
+
+        let reply_buf = std.bytes.Bytes.with_capacity(128u64)
+        let blocked_err: Option<str> = ctx.with { mut c =>
+            if c.read_only && acl_cmd_in_category(cmd, "write") {
+                return .Some("ERR Write commands are not allowed from read-only scripts.")
+            }
+            if c.options.acl_users.len() > 0u64 || c.sess.username != "default" {
+                if acl_check_permission(mut c.options, c.sess.username, cmd, cmd_args.view_of(), c.now_ms, true) is .Some(np) {
+                    return .Some(np)
+                }
+            }
+            let saved_proto = c.sess.proto
+            c.sess.proto = .Resp2
+            execute_direct(mut c.st, mut c.sess, mut c.options, cmd, cmd_args.view_of(), c.now_ms, mut reply_buf)
+            c.sess.proto = saved_proto
+            .None
+        }
+        if blocked_err is .Some(emsg) {
+            if is_call { fail lua.Error.host(emsg) }
+            return [lua_table_single("err", str_to_lua_str(emsg))]
+        }
+
+        let pos: u64 = 0u64
+        let (lval, is_err, err_msg) = resp_reply_to_lua(reply_buf.view_of(), mut pos, 0u32)
+        if is_err && is_call {
+            fail lua.Error.host(err_msg)
+        }
+        [move lval]
+    }
+    fn print(_line: str) {}
+}
+
+priv const LUA_VALKEY_PREAMBLE: str = "redis = { call = function(...) return __bk_call(...) end, pcall = function(...) return __bk_pcall(...) end, status_reply = function(m) return { ok = tostring(m) } end, error_reply = function(m) return { err = tostring(m) } end, sha1hex = function(s) return __bk_sha1hex(tostring(s)) end }; server = redis"
+
+priv fn eval_vm_under_host(
+    ctx: std.sync.Mutex<LuaExecCtx>,
+    mut vm: lua.Vm,
+    preamble: [u8],
+    src_bytes: [u8],
+) -> Result<lua.Value, str> needs { std.sys.Clock } {
+    provide { ValkeyLuaHost(ctx) } {
+        try {
+            let _ = vm.eval_with_host(preamble)?
+            let res = vm.eval_with_host(src_bytes)?
+            .Ok(move res)
+        } catch {
+            e => .Err("ERR Error running script: ${e}")
+        }
+    }
+}
+
+priv fn run_lua_script(
+    mut st: store.Store,
+    mut sess: Session,
+    mut opts: RuntimeOptions,
+    src_bytes: [u8],
+    keys: [std.bytes.Bytes],
+    argv: [std.bytes.Bytes],
+    read_only: bool,
+    now_ms: i64,
+    mut out: std.bytes.Bytes,
+) needs { std.sys.Clock } {
+    let lim = lua.Limits {
+        max_steps: 5_000_000u64
+        max_depth: 64u64
+        max_tables: 4096u64
+        max_mem_bytes: 16_777_216u64
+    }
+    let vm = try { lua.Vm.with_limits(lim)? } catch {
+        e => { resp.encode_error(mut out, "ERR Error initializing Lua VM: ${e}"); return }
+    }
+    let reg_ok = try {
+        vm.register_fn("__bk_call")?
+        vm.register_fn("__bk_pcall")?
+        vm.register_fn("__bk_sha1hex")?
+        true
+    } catch {
+        e => { resp.encode_error(mut out, "ERR Lua host register failed: ${e}"); false }
+    }
+    if !reg_ok { return }
+
+    // Populate 1-indexed KEYS and ARGV tables
+    let key_entries = Vec.with_capacity<lua.Entry>(keys.len())
+    for i in 0u64..keys.len() {
+        key_entries.push(lua.Entry { key: .Num((i + 1u64).to_f64()), value: bytes_to_lua_str(keys[i].view_of()) })
+    }
+    let arg_entries = Vec.with_capacity<lua.Entry>(argv.len())
+    for i in 0u64..argv.len() {
+        arg_entries.push(lua.Entry { key: .Num((i + 1u64).to_f64()), value: bytes_to_lua_str(argv[i].view_of()) })
+    }
+    let globals_ok = try {
+        vm.set_global("KEYS", .Table(move key_entries))?
+        vm.set_global("ARGV", .Table(move arg_entries))?
+        true
+    } catch {
+        e => { resp.encode_error(mut out, "ERR Lua set globals failed: ${e}"); false }
+    }
+    if !globals_ok { return }
+
+    let proto = sess.proto
+    let dummy_st = store.Store.new(1u32)
+    let dummy_sess = Session.new(0u64, false)
+    let dummy_opts = RuntimeOptions.default()
+    let moved_st = std.mem.replace(mut st, move dummy_st)
+    let moved_sess = std.mem.replace(mut sess, move dummy_sess)
+    let moved_opts = std.mem.replace(mut opts, move dummy_opts)
+
+    let ctx = std.sync.Mutex.new(LuaExecCtx {
+        st: move moved_st
+        sess: move moved_sess
+        options: move moved_opts
+        now_ms: now_ms
+        read_only: read_only
+    })
+
+    let preamble_b = std.bytes.Bytes.with_capacity(LUA_VALKEY_PREAMBLE.len())
+    preamble_b.push_str(LUA_VALKEY_PREAMBLE)
+
+    let exec_res = eval_vm_under_host(ctx, mut vm, preamble_b.view_of(), src_bytes)
+
+    let inner = std.sync.Mutex.into_inner(move ctx)
+    st = move inner.st
+    sess = move inner.sess
+    opts = move inner.options
+
+    match move exec_res {
+        .Ok(val) => encode_lua_reply(mut out, val, proto, 0u32)
+        .Err(msg) => resp.encode_error(mut out, msg)
+    }
+}
+
+priv fn handle_eval(
+    mut st: store.Store,
+    mut sess: Session,
+    mut opts: RuntimeOptions,
+    args: [std.bytes.Bytes],
+    is_sha: bool,
+    read_only: bool,
+    now_ms: i64,
+    mut out: std.bytes.Bytes,
+) needs { std.sys.Clock } {
+    if args.len() < 3u64 {
+        err_arity(mut out, if is_sha { "evalsha" } else { "eval" })
+        return
+    }
+    let .Some(nk_i) = resp.parse_i64_strict(args[2].view_of()) else { err_not_int(mut out); return }
+    if nk_i < 0i64 {
+        resp.encode_error(mut out, "ERR Number of keys can't be negative")
+        return
+    }
+    let nk = nk_i.to_u64()
+    if 3u64 + nk > args.len() {
+        resp.encode_error(mut out, "ERR Number of keys can't be greater than number of args")
+        return
+    }
+    let keys = args[3u64..3u64 + nk]
+    let argv = args[3u64 + nk..args.len()]
+
+    if is_sha {
+        let sha = ascii_lower_str(resp.bytes_to_str_lossy(args[1].view_of()))
+        let .Some(src_str) = opts.scripts.get_cloned(sha) else {
+            resp.encode_error(mut out, "NOSCRIPT No matching script. Please use EVAL.")
+            return
+        }
+        let sb = std.bytes.Bytes.with_capacity(src_str.len())
+        sb.push_str(src_str)
+        run_lua_script(mut st, mut sess, mut opts, sb.view_of(), keys, argv, read_only, now_ms, mut out)
+    } else {
+        // Cache script by SHA-1 automatically (matching Valkey EVAL behavior)
+        let sha = sha1_hex(args[1].view_of())
+        let src_str = resp.bytes_to_str_lossy(args[1].view_of())
+        let _ = opts.scripts.insert(move sha, move src_str)
+        run_lua_script(mut st, mut sess, mut opts, args[1].view_of(), keys, argv, read_only, now_ms, mut out)
+    }
+}
+
+priv fn handle_script(
+    mut opts: RuntimeOptions,
+    args: [std.bytes.Bytes],
+    mut out: std.bytes.Bytes,
+) {
+    if args.len() < 2u64 { err_arity(mut out, "script"); return }
+    let sub = resp.bytes_to_ascii_upper(args[1].view_of())
+    if sub == "LOAD" {
+        if args.len() != 3u64 { err_arity(mut out, "script|load"); return }
+        // Validate syntax by compiling with lua.compile
+        let compiled_ok = try {
+            let _ = lua.compile(args[2].view_of())?
+            true
+        } catch {
+            e => { resp.encode_error(mut out, "ERR Error compiling script: ${e}"); false }
+        }
+        if !compiled_ok { return }
+        let sha = sha1_hex(args[2].view_of())
+        let src_str = resp.bytes_to_str_lossy(args[2].view_of())
+        let _ = opts.scripts.insert(sha.clone(), move src_str)
+        resp.encode_bulk_str(mut out, sha)
+    } else if sub == "EXISTS" {
+        if args.len() < 3u64 { err_arity(mut out, "script|exists"); return }
+        resp.encode_array_header(mut out, args.len() - 2u64)
+        for i in 2u64..args.len() {
+            let sha = ascii_lower_str(resp.bytes_to_str_lossy(args[i].view_of()))
+            resp.encode_int(mut out, if opts.scripts.contains(sha) { 1i64 } else { 0i64 })
+        }
+    } else if sub == "FLUSH" {
+        opts.scripts = std.Map.new()
+        resp.encode_ok(mut out)
+    } else if sub == "DEBUG" {
+        if args.len() != 3u64 { err_arity(mut out, "script|debug"); return }
+        resp.encode_ok(mut out)
+    } else {
+        resp.encode_error(mut out, "ERR unknown subcommand '${sub}' for 'script'")
+    }
+}

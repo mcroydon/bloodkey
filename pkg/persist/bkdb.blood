@@ -9,6 +9,7 @@ priv const BKDB_TAG_LIST: u8 = 1u8
 priv const BKDB_TAG_SET: u8 = 2u8
 priv const BKDB_TAG_ZSET: u8 = 3u8
 priv const BKDB_TAG_HASH: u8 = 4u8
+priv const BKDB_TAG_STREAM: u8 = 5u8
 priv const BKDB_DB_MARKER: u8 = 1u8
 priv const BKDB_EOF: u8 = 255u8
 
@@ -84,6 +85,23 @@ pub fn encode_bkdb(mut st: store.Store, now_ms: i64) -> std.bytes.Bytes {
                         bkdb_write_bytes(mut out, he.1.view_of())
                         let fexp: i64 = match he.2 { .Some(ms) => ms, .None => -1i64 }
                         push_u64_le(mut out, fexp.to_u64())
+                    }
+                }
+                .Stream { entries: sentries, last_id } => {
+                    out.push_byte(BKDB_TAG_STREAM)
+                    push_u64_le(mut out, exp_val.to_u64())
+                    bkdb_write_bytes(mut out, e.key.view_of())
+                    push_u64_le(mut out, last_id.ms)
+                    push_u64_le(mut out, last_id.seq)
+                    push_u32_le(mut out, sentries.len().to_u32())
+                    for se in sentries {
+                        push_u64_le(mut out, se.id.ms)
+                        push_u64_le(mut out, se.id.seq)
+                        push_u32_le(mut out, se.fields.len().to_u32())
+                        for pair in se.fields {
+                            bkdb_write_bytes(mut out, pair.0.view_of())
+                            bkdb_write_bytes(mut out, pair.1.view_of())
+                        }
                     }
                 }
             }
@@ -186,6 +204,34 @@ pub fn decode_bkdb(mut st: store.Store, data: [u8], now_ms: i64) -> Result<(), s
                     hentries.push((move f, move v, fopt))
                 }
                 .Hash { entries: move hentries }
+            } else if tag == BKDB_TAG_STREAM {
+                let .Some(lms) = read_u64_le(data, pos) else { return .Err("corrupt BKDB stream last_id") }
+                pos = pos + 8u64
+                let .Some(lseq) = read_u64_le(data, pos) else { return .Err("corrupt BKDB stream last_id") }
+                pos = pos + 8u64
+                let .Some(n32) = read_u32_le(data, pos) else { return .Err("corrupt BKDB stream len") }
+                pos = pos + 4u64
+                let cnt = n32.to_u64()
+                if pos > body_len || cnt > (body_len - pos) / 20u64 { return .Err("corrupt BKDB stream len") }
+                let sentries = Vec.with_capacity<store.StreamEntry>(if cnt < 4096u64 { cnt } else { 4096u64 })
+                for _ in 0u64..cnt {
+                    let .Some(ems) = read_u64_le(data, pos) else { return .Err("corrupt BKDB stream id") }
+                    pos = pos + 8u64
+                    let .Some(eseq) = read_u64_le(data, pos) else { return .Err("corrupt BKDB stream id") }
+                    pos = pos + 8u64
+                    let .Some(fn32) = read_u32_le(data, pos) else { return .Err("corrupt BKDB stream fields") }
+                    pos = pos + 4u64
+                    let fcnt = fn32.to_u64()
+                    if pos > body_len || fcnt > (body_len - pos) / 8u64 { return .Err("corrupt BKDB stream fields") }
+                    let fs = Vec.with_capacity<(std.bytes.Bytes, std.bytes.Bytes)>(if fcnt < 4096u64 { fcnt } else { 4096u64 })
+                    for _ in 0u64..fcnt {
+                        let .Some(fk) = bkdb_read_bytes(data, mut pos) else { return .Err("corrupt BKDB stream fk") }
+                        let .Some(fv) = bkdb_read_bytes(data, mut pos) else { return .Err("corrupt BKDB stream fv") }
+                        fs.push((move fk, move fv))
+                    }
+                    sentries.push(store.StreamEntry { id: store.StreamId { ms: ems, seq: eseq }, fields: move fs })
+                }
+                .Stream { entries: move sentries, last_id: store.StreamId { ms: lms, seq: lseq } }
             } else {
                 return .Err("unknown BKDB entry tag")
             }

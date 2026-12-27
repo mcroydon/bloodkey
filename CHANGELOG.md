@@ -5,6 +5,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.5.0] — 2026-12-27
+
+Phase 5 release: Extended Valkey API Surface — **HyperLogLog**, **Geospatial (10/10, 100%)**, **Streams & Consumer Groups (15/15, 100%)**, **ACL v2**, and **Sandboxed Lua 5.1 Scripting** powered by Blood's first-party zero-FFI `lua` package, reaching **`215 / 243` (88.5%) top-level Valkey 8.1 parity** with **11 command groups at 100%**.
+
+### Added
+- **HyperLogLog (`pkg/store/hll.blood`, `pkg/dispatch/hll_cmds.blood`)**: Valkey-wire-compatible 12 KB `HYLL` dense 16,384 × 6-bit register storage (stored as `Value.String` for seamless RDB/BKDB/AOF/GET/SET interop), MurmurHash64A (seed `0xadc83b19`), cached cardinality header, and `PFADD`, `PFCOUNT`, `PFMERGE`.
+- **Geospatial (`pkg/store/geo.blood`, `pkg/dispatch/geo_cmds.blood`)**: Complete **10/10 (100%)** Geospatial surface built on 52-bit interleaved WGS84 geohashes over `ZSetObj`, Haversine distance (`m`/`km`/`ft`/`mi`), 11-char Base32 `GEOHASH`, `GEOADD` (`NX`/`XX`/`CH`), `GEOPOS`, `GEODIST`, `GEOSEARCH`, `GEOSEARCHSTORE` (`FROMMEMBER`/`FROMLONLAT`, `BYRADIUS`/`BYBOX`, `ASC`/`DESC`, `COUNT`, `WITHCOORD`/`WITHDIST`/`WITHHASH`/`STOREDIST`), and `GEORADIUS*`.
+- **Streams & Consumer Groups (`pkg/store/stream.blood`, `pkg/dispatch/stream_cmds.blood`, `pkg/server/blocking.blood`, `pkg/persist`)**: Complete **15/15 (100%)** Stream surface (`XADD` with `*`/`<ms>-*`/`NOMKSTREAM`/`MAXLEN`/`MINID`, `XLEN`, `XRANGE`, `XREVRANGE`, `XDEL`, `XTRIM`, `XSETID`, `XREAD` including blocking `XREAD BLOCK` woken by `XADD`, `XGROUP CREATE/DESTROY/SETID/CREATECONSUMER/DELCONSUMER`, `XREADGROUP` with PEL tracking & `NOACK`, `XACK`, `XPENDING` summary & extended range, `XCLAIM`, `XAUTOCLAIM`, `XINFO STREAM/GROUPS/CONSUMERS`), plus `Value.Stream` persistence across RDB, BKDB, and AOF.
+- **ACL v2 (`pkg/dispatch/acl.blood`, `pkg/dispatch/crypto_hash.blood`, `pkg/dispatch/conn_cmds.blood`)**: Pure-Blood FIPS 180-4 SHA-256 & SHA-1, multi-user `AclUser` rules (`on`/`off`, `nopass`/`resetpass`, `>pass`/`<pass`/`#hash`/`!hash`, `+@cat`/`-@cat`, `+cmd`/`-cmd`, subcommand `+cmd|subcmd`, `~keypat`/`%R~`/`%W~`, `&chanpat`), `ACL WHOAMI/USERS/LIST/GETUSER/SETUSER/DELUSER/CAT/GENPASS/LOG/DRYRUN`, multi-user `AUTH user pass` & `HELLO 3 AUTH user pass`, and `NOPERM` enforcement with audit logging.
+- **Sandboxed Lua 5.1 Scripting (`pkg/dispatch/script_cmds.blood`)**: Zero-FFI embedded Lua 5.1 via Blood's first-party `lua` package with hard step/depth/table/memory limits (`5M` steps, `16 MB` memory), `EVAL`, `EVAL_RO`, `EVALSHA`, `EVALSHA_RO`, `SCRIPT LOAD/EXISTS/FLUSH/DEBUG`, `KEYS`/`ARGV`, `redis.call`/`redis.pcall`/`redis.status_reply`/`redis.error_reply`/`redis.sha1hex` (plus Valkey 8 `server` alias), read-only write blocking, and ACL enforcement inside scripts.
+- **Verification**: Expanded Blood workspace tests to **35/35** (`pkg/dispatch/v050_tests.blood`), `valkey-py` RESP2/RESP3 conformance suite to **38/38** (`tools/conformance/valkey_py_suite.py`), `28/28` security probes, `4/4` multi-core stress tests, and `0` workspace lint findings.
+
 ## [0.4.3] — 2026-12-27
 
 Multi-core sharded reactor engine (`--shards N` / `--shards auto`), scaling multi-key workloads **2x over single-core** on Apple Silicon M2 and reaching **11.55M ops/sec** (`PING_INLINE`, **4.89x** Valkey 8.1.0 `--io-threads 4`) and **5.83M ops/sec** (`GET` on 100k random keys).

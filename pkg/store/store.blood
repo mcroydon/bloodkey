@@ -49,6 +49,7 @@ pub enum Value {
     List { obj: ListObj }
     Set { obj: SetObj }
     ZSet { obj: ZSetObj }
+    Stream { obj: StreamObj }
 }
 
 pub fn Value.type_name(v: Value) -> str {
@@ -58,6 +59,7 @@ pub fn Value.type_name(v: Value) -> str {
         .List { .. } => "list"
         .Set { .. } => "set"
         .ZSet { .. } => "zset"
+        .Stream { .. } => "stream"
     }
 }
 
@@ -730,6 +732,7 @@ pub fn Store.object_encoding(mut s: Store, db_idx: u64, key: Key, now_ms: i64) -
         .ZSet { obj } => {
             if obj.length <= 128u64 { .Some("listpack") } else { .Some("skiplist") }
         }
+        .Stream { .. } => .Some("stream")
     }
 }
 
@@ -766,6 +769,15 @@ pub fn Store.memory_usage(mut s: Store, db_idx: u64, key: Key, now_ms: i64) -> O
             total = total + 128u64
             for e in obj.dict.entries() {
                 total = total + e.0.raw.len() + 64u64
+            }
+        }
+        .Stream { obj } => {
+            total = total + 128u64
+            for e in obj.entries {
+                total = total + 32u64
+                for pair in e.fields {
+                    total = total + pair.0.len() + pair.1.len() + 16u64
+                }
             }
         }
     }

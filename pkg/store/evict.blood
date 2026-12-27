@@ -8,6 +8,7 @@ pub enum SnapshotPayload {
     Set { members: Vec<std.bytes.Bytes> }
     ZSet { items: Vec<(std.bytes.Bytes, f64)> }
     Hash { entries: Vec<(std.bytes.Bytes, std.bytes.Bytes, Option<i64>)> }
+    Stream { entries: Vec<StreamEntry>, last_id: StreamId }
 }
 
 pub struct SnapshotEntry {
@@ -73,6 +74,16 @@ priv fn slot_approx_bytes(slot: EntrySlot) -> u64 {
                 ztot = ztot + e.0.raw.len() + 64u64
             }
             ztot
+        }
+        .Stream { obj } => {
+            let xtot = total + 128u64
+            for e in obj.entries {
+                xtot = xtot + 32u64
+                for pair in e.fields {
+                    xtot = xtot + pair.0.len() + pair.1.len() + 16u64
+                }
+            }
+            xtot
         }
     }
 }
@@ -202,6 +213,11 @@ pub fn Store.export_key(mut s: Store, db_idx: u64, key: Key, now_ms: i64) -> Opt
             }
             .Hash { entries: move entries }
         }
+        .Stream { obj } => {
+            let sentries = Vec.with_capacity<StreamEntry>(obj.entries.len())
+            for e in obj.entries { sentries.push(clone_stream_entry(e)) }
+            .Stream { entries: move sentries, last_id: obj.last_id }
+        }
     }
     .Some(SnapshotEntry {
         key: s.dbs[db_idx].slots[idx].key.raw.clone()
@@ -271,6 +287,13 @@ pub fn Store.import_entry(mut s: Store, db_idx: u64, move entry: SnapshotEntry, 
                     }
                 }
             }
+        }
+        .Stream { entries, last_id } => {
+            let obj = StreamObj.new()
+            obj.last_id = last_id
+            obj.entries_added = entries.len()
+            obj.entries = move entries
+            let _ = insert_new_slot(mut s, db_idx, Key { raw: entry.key.clone() }, .Stream { obj: move obj }, false, 0i64, now_ms)
         }
     }
     if entry.expire_at_ms is .Some(at_ms) {

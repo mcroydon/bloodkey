@@ -4,7 +4,7 @@
 
 ## Highlights
 
-- **181 / 243 (74.5%) top-level Valkey 8.1 commands** (see [CONFORMANCE.md](CONFORMANCE.md)), including **100% parity** across **Connection**, **Strings** (incl. Valkey 8.1 `SET ... IFEQ` and `LCS IDX`), **Hashes** (incl. Valkey 8/9 per-field `HEXPIRE`/`HTTL`/`HPERSIST`), **Lists** (incl. `BLPOP`/`BRPOP`/`BLMOVE`/`BLMPOP`), **Sets**, **Sorted Sets** (32-level skip list + dict, incl. `BZPOPMIN`/`BZPOPMAX`/`BZMPOP`), **Bitmaps** (`BITFIELD`/`BITFIELD_RO`), **Pub/Sub** (native RESP3 push frames `>`), and **Transactions** (`MULTI`/`EXEC`/`DISCARD`/`WATCH`/`UNWATCH`).
+- **215 / 243 (88.5%) top-level Valkey 8.1 commands** (see [CONFORMANCE.md](CONFORMANCE.md)), including **100% parity across 11 command groups**: **Connection**, **Strings** (incl. Valkey 8.1 `SET ... IFEQ` and `LCS IDX`), **Hashes** (incl. Valkey 8/9 per-field `HEXPIRE`/`HTTL`/`HPERSIST`), **Lists** (incl. `BLPOP`/`BRPOP`/`BLMOVE`/`BLMPOP`), **Sets**, **Sorted Sets** (32-level skip list + dict, incl. `BZPOPMIN`/`BZPOPMAX`/`BZMPOP`), **Bitmaps** (`BITFIELD`/`BITFIELD_RO`), **Geospatial** (`GEOADD`/`GEODIST`/`GEOHASH`/`GEOSEARCH*`), **Streams & Consumer Groups** (`XADD`/`XRANGE`/`XREAD BLOCK`/`XGROUP`/`XREADGROUP`/`XACK`/`XPENDING`/`XCLAIM`/`XAUTOCLAIM`/`XINFO`), **Pub/Sub** (native RESP3 push frames `>`), and **Transactions** (`MULTI`/`EXEC`/`DISCARD`/`WATCH`/`UNWATCH`), plus **HyperLogLog** (`PFADD`/`PFCOUNT`/`PFMERGE`), **ACL v2** (`ACL SETUSER/LIST/GETUSER/DRYRUN/LOG/GENPASS`), and **Sandboxed Lua 5.1 Scripting** (`EVAL`/`EVAL_RO`/`EVALSHA`/`SCRIPT` via Blood's first-party `lua` package).
 - **RESP2 + RESP3 + Inline wire protocol** (`HELLO 2`/`3`, pipelining, binary-safe keys & values).
 - **Single-threaded & Multi-core Sharded `std.sys.Poll` (kqueue/epoll) reactors**: lock-free single-threaded Valkey-exact execution by default (`--shards 1`), plus opt-in multi-core sharded mode (`--shards N` / `--shards auto`, 64 lock-striped buckets, pipeline lock-coalescing, lock-free `PING`), graceful `SIGINT`/`SIGTERM` shutdown, and `SIGHUP` live configuration reload.
 - **Dual-mode Persistence (`pkg/persist`)**:
@@ -106,10 +106,10 @@ Head-to-head single-core comparison against **Valkey 8.1.0** (`-O3 -flto`, `mall
 
 ## Conformance & Security Testing
 
-- **Blood unit & integration suite:** `blood test` (30 workspace test suites, `0` lint findings via `blood lint`).
+- **Blood unit & integration suite:** `blood test` (35 workspace test suites, `0` lint findings via `blood lint`).
 - **Multi-core concurrency stress suite:** `tools/conformance/sharded_suite.py` (4/4 suites on `--shards 8`: 16-client cross-worker visibility, cross-bucket `MGET`/`MSET`/`DEL`/`KEYS`/`FLUSHDB`, 16-thread atomic pipelined `INCR`, and 12-thread mixed data-structure pipelines).
 - **Security & protocol probes:** `python3 tools/conformance/security_probe.py ./target/bloodkey` (28/28 probes: pipelining, 1-byte split-TCP framing, HTTP `POST`/`Host:` rejection, bulk/multibulk pre-auth DoS bounds, `NOAUTH`/`WRONGPASS`, `CONFIG SET dbfilename` traversal block, `i64::MAX` TTL & `SCAN COUNT` overflow guards, untrusted `RESTORE` OOM & huge-TTL rejection, linear glob ReDoS guard, `LCS` DP OOM guard, and `HELLO SETNAME` control-char validation).
-- **`valkey-py` RESP2 & RESP3 suite (MIT):** `tools/conformance/valkey_py_suite.py` (28/28 suites covering all data types, Valkey 8/9 `HEXPIRE`, Pub/Sub, Transactions, Blocking ops, `SLOWLOG`/`MONITOR`, `DUMP`/`RESTORE`, `maxmemory` eviction, `SIGHUP` reload, RDB v11, native BKDB0001, and AOF + `BGREWRITEAOF`).
+- **`valkey-py` RESP2 & RESP3 suite (MIT):** `tools/conformance/valkey_py_suite.py` (38/38 suites covering all core types, Valkey 8/9 `HEXPIRE`, HyperLogLog, Geospatial, Streams & Consumer Groups + `XREAD BLOCK`, ACL v2, Sandboxed Lua 5.1 Scripting, Pub/Sub, Transactions, Blocking ops, `SLOWLOG`/`MONITOR`, `DUMP`/`RESTORE`, `maxmemory` eviction, `SIGHUP` reload, RDB v11, native BKDB0001, and AOF + `BGREWRITEAOF`).
 - **Upstream Valkey 8.1.0 Tcl suites (BSD-3-Clause, fetched out-of-tree):** `bash tools/conformance/run_valkey_tcl.sh ./target/bloodkey unit/bitfield unit/type/string unit/type/zset ...` (`unit/bitfield` 18/18, `unit/type/zset` 96/97 non-blocking, `unit/type/string` 83/85).
 
 ## License

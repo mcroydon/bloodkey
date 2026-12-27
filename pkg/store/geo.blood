@@ -1,0 +1,137 @@
+/// Valkey-compatible Geospatial primitives (52-bit WGS84 geohash over `ZSetObj`,
+/// standard 11-char Base32 geohashes, and Haversine great-circle distance).
+namespace store
+
+pub const GEO_LONG_MIN: f64 = -180.0
+pub const GEO_LONG_MAX: f64 = 180.0
+pub const GEO_LAT_MIN: f64 = -85.05112878
+pub const GEO_LAT_MAX: f64 = 85.05112878
+priv const GEO_EARTH_RADIUS_M: f64 = 6372797.560856
+priv const GEO_DEG_TO_RAD: f64 = 0.017453292519943295
+priv const GEO_STEP_MAX: u64 = 26u64 // 26 bits lon + 26 bits lat = 52-bit exact IEEE-754 f64 score
+
+@derive(Eq, Show, Copy)
+pub enum GeoUnit {
+    Meters
+    Kilometers
+    Feet
+    Miles
+}
+
+pub fn geo_unit_to_meters(unit: GeoUnit) -> f64 {
+    match unit {
+        .Meters => 1.0
+        .Kilometers => 1000.0
+        .Feet => 0.3048
+        .Miles => 1609.34
+    }
+}
+
+pub fn geo_coords_valid(lon: f64, lat: f64) -> bool {
+    lon >= GEO_LONG_MIN && lon <= GEO_LONG_MAX && lat >= GEO_LAT_MIN && lat <= GEO_LAT_MAX
+}
+
+priv fn interleave64(xlo: u32, ylo: u32) -> u64 {
+    let x = xlo.to_u64()
+    let y = ylo.to_u64()
+    x = (x | (x << 16u64)) & 0x0000_ffff_0000_ffffu64
+    y = (y | (y << 16u64)) & 0x0000_ffff_0000_ffffu64
+    x = (x | (x << 8u64)) & 0x00ff_00ff_00ff_00ffu64
+    y = (y | (y << 8u64)) & 0x00ff_00ff_00ff_00ffu64
+    x = (x | (x << 4u64)) & 0x0f0f_0f0f_0f0f_0f0fu64
+    y = (y | (y << 4u64)) & 0x0f0f_0f0f_0f0f_0f0fu64
+    x = (x | (x << 2u64)) & 0x3333_3333_3333_3333u64
+    y = (y | (y << 2u64)) & 0x3333_3333_3333_3333u64
+    x = (x | (x << 1u64)) & 0x5555_5555_5555_5555u64
+    y = (y | (y << 1u64)) & 0x5555_5555_5555_5555u64
+    x | (y << 1u64)
+}
+
+priv fn deinterleave64(interleaved: u64) -> (u32, u32) {
+    let x = interleaved & 0x5555_5555_5555_5555u64
+    let y = (interleaved >> 1u64) & 0x5555_5555_5555_5555u64
+    x = (x | (x >> 1u64)) & 0x3333_3333_3333_3333u64
+    y = (y | (y >> 1u64)) & 0x3333_3333_3333_3333u64
+    x = (x | (x >> 2u64)) & 0x0f0f_0f0f_0f0f_0f0fu64
+    y = (y | (y >> 2u64)) & 0x0f0f_0f0f_0f0f_0f0fu64
+    x = (x | (x >> 4u64)) & 0x00ff_00ff_00ff_00ffu64
+    y = (y | (y >> 4u64)) & 0x00ff_00ff_00ff_00ffu64
+    x = (x | (x >> 8u64)) & 0x0000_ffff_0000_ffffu64
+    y = (y | (y >> 8u64)) & 0x0000_ffff_0000_ffffu64
+    x = (x | (x >> 16u64)) & 0x0000_0000_ffff_ffffu64
+    y = (y | (y >> 16u64)) & 0x0000_0000_ffff_ffffu64
+    (x.to_u32(), y.to_u32())
+}
+
+/// Encode `(lon, lat)` into Valkey's 52-bit geohash integer (`lon` on odd bits, `lat` on even bits).
+pub fn geo_encode_52(lon: f64, lat: f64) -> u64 {
+    let lat_offset = (lat - GEO_LAT_MIN) / (GEO_LAT_MAX - GEO_LAT_MIN)
+    let lon_offset = (lon - GEO_LONG_MIN) / (GEO_LONG_MAX - GEO_LONG_MIN)
+    let scale = (1u64 << GEO_STEP_MAX).to_f64()
+    let lat_i = (lat_offset * scale).to_u64()
+    let lon_i = (lon_offset * scale).to_u64()
+    let max_i = (1u64 << GEO_STEP_MAX) - 1u64
+    let lat_c = if lat_i > max_i { max_i } else { lat_i }
+    let lon_c = if lon_i > max_i { max_i } else { lon_i }
+    interleave64(lat_c.to_u32(), lon_c.to_u32())
+}
+
+/// Decode Valkey's 52-bit geohash integer back to `(lon, lat)` cell midpoint.
+pub fn geo_decode_52(bits: u64) -> (f64, f64) {
+    let (lat_i, lon_i) = deinterleave64(bits)
+    let scale = (1u64 << GEO_STEP_MAX).to_f64()
+    let lat_span = GEO_LAT_MAX - GEO_LAT_MIN
+    let lon_span = GEO_LONG_MAX - GEO_LONG_MIN
+    let lat_lo = GEO_LAT_MIN + (lat_i.to_f64() / scale) * lat_span
+    let lat_hi = GEO_LAT_MIN + ((lat_i.to_u64() + 1u64).to_f64() / scale) * lat_span
+    let lon_lo = GEO_LONG_MIN + (lon_i.to_f64() / scale) * lon_span
+    let lon_hi = GEO_LONG_MIN + ((lon_i.to_u64() + 1u64).to_f64() / scale) * lon_span
+    ((lon_lo + lon_hi) * 0.5, (lat_lo + lat_hi) * 0.5)
+}
+
+/// Encode `(lon, lat)` to standard 11-character Base32 geohash string (matches Valkey `GEOHASH`).
+pub fn geo_to_base32(lon: f64, lat: f64) -> str {
+    let alphabet = "0123456789bcdefghjkmnpqrstuvwxyz"
+    // Standard geohash uses [-90, 90] lat and [-180, 180] lon with 26 bits each -> 52 bits -> 11 chars (55 bits, 3 trailing 0s)
+    let lat_offset = (lat - (-90.0)) / 180.0
+    let lon_offset = (lon - (-180.0)) / 360.0
+    let scale = (1u64 << GEO_STEP_MAX).to_f64()
+    let max_i = (1u64 << GEO_STEP_MAX) - 1u64
+    let lat_i = (lat_offset * scale).to_u64()
+    let lon_i = (lon_offset * scale).to_u64()
+    let lat_c = if lat_i > max_i { max_i } else { lat_i }
+    let lon_c = if lon_i > max_i { max_i } else { lon_i }
+    let hash52 = interleave64(lat_c.to_u32(), lon_c.to_u32())
+    let out = std.bytes.Bytes.with_capacity(11u64)
+    for i in 0u64..11u64 {
+        let idx: u64 = if i == 10u64 {
+            0u64
+        } else {
+            let shift = 52u64 - (i + 1u64) * 5u64
+            (hash52 >> shift) & 31u64
+        }
+        out.push_byte(alphabet.byte(idx))
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Haversine great-circle distance in meters (exact Valkey `geohashGetDistance` formula).
+pub fn geo_distance_m(lon1: f64, lat1: f64, lon2: f64, lat2: f64) -> f64 {
+    let lat1r = lat1 * GEO_DEG_TO_RAD
+    let lon1r = lon1 * GEO_DEG_TO_RAD
+    let lat2r = lat2 * GEO_DEG_TO_RAD
+    let lon2r = lon2 * GEO_DEG_TO_RAD
+    let u = std.f64.sin((lat2r - lat1r) * 0.5)
+    let v = std.f64.sin((lon2r - lon1r) * 0.5)
+    let a = u * u + std.f64.cos(lat1r) * std.f64.cos(lat2r) * v * v
+    let clamped = if a > 1.0 { 1.0 } else if a < 0.0 { 0.0 } else { a }
+    2.0 * GEO_EARTH_RADIUS_M * std.f64.asin(std.f64.sqrt(clamped))
+}
+
+/// Check if `(lon, lat)` lies inside an axis-aligned box centered at `(clon, clat)` with `width_m` x `height_m`.
+pub fn geo_in_box_m(clon: f64, clat: f64, lon: f64, lat: f64, width_m: f64, height_m: f64) -> bool {
+    let dlat = geo_distance_m(clon, clat, clon, lat)
+    if dlat > height_m * 0.5 { return false }
+    let dlon = geo_distance_m(clon, clat, lon, clat)
+    dlon <= width_m * 0.5
+}

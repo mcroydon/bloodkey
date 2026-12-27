@@ -34,7 +34,7 @@ pub fn try_execute_spans(
     if argc == 0u64 || !sess.authed || sess.in_multi || sess.is_subscribed() {
         return 0u8
     }
-    if options.maxmemory > 0u64 || options.appendonly {
+    if options.maxmemory > 0u64 || options.appendonly || options.acl_users.len() > 0u64 || sess.username != "default" {
         return 0u8
     }
     // Preserve exact SLOWLOG logging when threshold is <= 0 (log-every-command mode)

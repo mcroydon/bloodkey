@@ -1,7 +1,7 @@
 /// Command metadata, client session state, and runtime options for bloodkey dispatch.
 namespace dispatch
 
-pub const SERVER_VERSION: str = "0.4.3"
+pub const SERVER_VERSION: str = "0.5.0"
 pub const VALKEY_COMPAT_VERSION: str = "8.1.0"
 
 /// Watched key snapshot recorded by `WATCH` for optimistic CAS on `EXEC`.
@@ -28,6 +28,7 @@ pub struct Session {
     pub db: u64
     pub proto: resp.Protocol
     pub authed: bool
+    pub username: str
     pub name: str
     pub should_close: bool
     pub in_multi: bool
@@ -45,6 +46,7 @@ pub fn Session.new(id: u64, require_auth: bool) -> Session {
         db: 0u64
         proto: .Resp2
         authed: !require_auth
+        username: "default"
         name: ""
         should_close: false
         in_multi: false
@@ -100,6 +102,11 @@ pub struct RuntimeOptions {
     pub last_save_sec: i64 = 0i64
     pub maxmemory: u64 = 0u64
     pub maxmemory_policy: str = "noeviction"
+    // Phase 5: ACL v2 & Lua 5.1 Script Cache
+    pub acl_users: Vec<AclUser> = []
+    pub acl_log: Vec<AclLogEntry> = []
+    pub acl_genpass_seq: u64 = 0u64
+    pub scripts: std.Map<str, str> = std.Map.new()
 }
 
 pub fn RuntimeOptions.record_slowlog(
@@ -414,6 +421,45 @@ pub fn all_commands() -> Vec<CommandMeta> {
     cmds.push(CommandMeta { name: "bgrewriteaof", arity: 1, first_key: 0, last_key: 0, step: 0, is_write: false, is_fast: false, is_admin: true })
     cmds.push(CommandMeta { name: "dump", arity: 2, first_key: 1, last_key: 1, step: 1, is_write: false, is_fast: false, is_admin: false })
     cmds.push(CommandMeta { name: "restore", arity: -4, first_key: 1, last_key: 1, step: 1, is_write: true, is_fast: false, is_admin: false })
+    // HyperLogLog
+    cmds.push(CommandMeta { name: "pfadd", arity: -2, first_key: 1, last_key: 1, step: 1, is_write: true, is_fast: true, is_admin: false })
+    cmds.push(CommandMeta { name: "pfcount", arity: -2, first_key: 1, last_key: -1, step: 1, is_write: false, is_fast: false, is_admin: false })
+    cmds.push(CommandMeta { name: "pfmerge", arity: -2, first_key: 1, last_key: -1, step: 1, is_write: true, is_fast: false, is_admin: false })
+    // Geospatial
+    cmds.push(CommandMeta { name: "geoadd", arity: -5, first_key: 1, last_key: 1, step: 1, is_write: true, is_fast: false, is_admin: false })
+    cmds.push(CommandMeta { name: "geopos", arity: -2, first_key: 1, last_key: 1, step: 1, is_write: false, is_fast: false, is_admin: false })
+    cmds.push(CommandMeta { name: "geodist", arity: -4, first_key: 1, last_key: 1, step: 1, is_write: false, is_fast: false, is_admin: false })
+    cmds.push(CommandMeta { name: "geohash", arity: -2, first_key: 1, last_key: 1, step: 1, is_write: false, is_fast: false, is_admin: false })
+    cmds.push(CommandMeta { name: "geosearch", arity: -7, first_key: 1, last_key: 1, step: 1, is_write: false, is_fast: false, is_admin: false })
+    cmds.push(CommandMeta { name: "geosearchstore", arity: -8, first_key: 1, last_key: 2, step: 1, is_write: true, is_fast: false, is_admin: false })
+    cmds.push(CommandMeta { name: "georadius", arity: -6, first_key: 1, last_key: 1, step: 1, is_write: true, is_fast: false, is_admin: false })
+    cmds.push(CommandMeta { name: "georadius_ro", arity: -6, first_key: 1, last_key: 1, step: 1, is_write: false, is_fast: false, is_admin: false })
+    cmds.push(CommandMeta { name: "georadiusbymember", arity: -5, first_key: 1, last_key: 1, step: 1, is_write: true, is_fast: false, is_admin: false })
+    cmds.push(CommandMeta { name: "georadiusbymember_ro", arity: -5, first_key: 1, last_key: 1, step: 1, is_write: false, is_fast: false, is_admin: false })
+    // Streams & Consumer Groups
+    cmds.push(CommandMeta { name: "xadd", arity: -5, first_key: 1, last_key: 1, step: 1, is_write: true, is_fast: true, is_admin: false })
+    cmds.push(CommandMeta { name: "xlen", arity: 2, first_key: 1, last_key: 1, step: 1, is_write: false, is_fast: true, is_admin: false })
+    cmds.push(CommandMeta { name: "xrange", arity: -4, first_key: 1, last_key: 1, step: 1, is_write: false, is_fast: false, is_admin: false })
+    cmds.push(CommandMeta { name: "xrevrange", arity: -4, first_key: 1, last_key: 1, step: 1, is_write: false, is_fast: false, is_admin: false })
+    cmds.push(CommandMeta { name: "xdel", arity: -3, first_key: 1, last_key: 1, step: 1, is_write: true, is_fast: true, is_admin: false })
+    cmds.push(CommandMeta { name: "xtrim", arity: -4, first_key: 1, last_key: 1, step: 1, is_write: true, is_fast: false, is_admin: false })
+    cmds.push(CommandMeta { name: "xsetid", arity: -3, first_key: 1, last_key: 1, step: 1, is_write: true, is_fast: true, is_admin: false })
+    cmds.push(CommandMeta { name: "xread", arity: -4, first_key: 0, last_key: 0, step: 0, is_write: false, is_fast: false, is_admin: false })
+    cmds.push(CommandMeta { name: "xgroup", arity: -2, first_key: 2, last_key: 2, step: 1, is_write: true, is_fast: false, is_admin: false })
+    cmds.push(CommandMeta { name: "xreadgroup", arity: -7, first_key: 0, last_key: 0, step: 0, is_write: true, is_fast: false, is_admin: false })
+    cmds.push(CommandMeta { name: "xack", arity: -4, first_key: 1, last_key: 1, step: 1, is_write: true, is_fast: true, is_admin: false })
+    cmds.push(CommandMeta { name: "xpending", arity: -3, first_key: 1, last_key: 1, step: 1, is_write: false, is_fast: false, is_admin: false })
+    cmds.push(CommandMeta { name: "xclaim", arity: -6, first_key: 1, last_key: 1, step: 1, is_write: true, is_fast: true, is_admin: false })
+    cmds.push(CommandMeta { name: "xautoclaim", arity: -6, first_key: 1, last_key: 1, step: 1, is_write: true, is_fast: false, is_admin: false })
+    cmds.push(CommandMeta { name: "xinfo", arity: -2, first_key: 2, last_key: 2, step: 1, is_write: false, is_fast: false, is_admin: false })
+    // ACL v2
+    cmds.push(CommandMeta { name: "acl", arity: -2, first_key: 0, last_key: 0, step: 0, is_write: false, is_fast: false, is_admin: true })
+    // Sandboxed Lua 5.1 Scripting
+    cmds.push(CommandMeta { name: "eval", arity: -3, first_key: 0, last_key: 0, step: 0, is_write: true, is_fast: false, is_admin: false })
+    cmds.push(CommandMeta { name: "eval_ro", arity: -3, first_key: 0, last_key: 0, step: 0, is_write: false, is_fast: false, is_admin: false })
+    cmds.push(CommandMeta { name: "evalsha", arity: -3, first_key: 0, last_key: 0, step: 0, is_write: true, is_fast: false, is_admin: false })
+    cmds.push(CommandMeta { name: "evalsha_ro", arity: -3, first_key: 0, last_key: 0, step: 0, is_write: false, is_fast: false, is_admin: false })
+    cmds.push(CommandMeta { name: "script", arity: -2, first_key: 0, last_key: 0, step: 0, is_write: false, is_fast: false, is_admin: true })
     cmds
 }
 

@@ -265,6 +265,102 @@ def run_suite_for_protocol(port: int, protocol: int) -> list[tuple[str, bool, st
             client.config_set("maxmemory", "0")
             client.config_set("maxmemory-policy", "noeviction")
 
+    def test_hyperloglog():
+        client.flushdb()
+        assert client.pfadd("hll:a", "u1", "u2", "u3") == 1
+        assert client.pfadd("hll:a", "u1", "u2") == 0
+        assert client.pfcount("hll:a") == 3
+        assert client.pfadd("hll:b", "u3", "u4", "u5") == 1
+        assert client.pfcount("hll:a", "hll:b") == 5
+        assert client.pfmerge("hll:m", "hll:a", "hll:b") is True
+        assert client.pfcount("hll:m") == 5
+
+    def test_geospatial():
+        client.flushdb()
+        assert client.geoadd("geo:it", (13.361389, 38.115556, "Palermo", 15.087269, 37.502669, "Catania")) == 2
+        dist = client.geodist("geo:it", "Palermo", "Catania", unit="km")
+        assert 165.0 < float(dist) < 167.5
+        pos = client.geopos("geo:it", "Palermo", "Missing")
+        assert pos[0] is not None and pos[1] is None
+        gh = client.geohash("geo:it", "Palermo", "Catania")
+        assert gh[0].startswith("sqc8b49rny") and gh[1].startswith("sqdtr74hyu")
+        res = client.geosearch("geo:it", longitude=15, latitude=37, radius=200, unit="km", sort="ASC")
+        assert res == ["Catania", "Palermo"]
+        stored = client.geosearchstore("geo:out", "geo:it", longitude=15, latitude=37, radius=200, unit="km")
+        assert stored == 2
+
+    def test_streams_and_groups():
+        client.flushdb()
+        id1 = client.xadd("s:events", {"a": "1"}, id="1000-1")
+        id2 = client.xadd("s:events", {"a": "2"}, id="1000-2")
+        assert id1 == "1000-1" and id2 == "1000-2"
+        assert client.xlen("s:events") == 2
+        rng = client.xrange("s:events", "-", "+")
+        assert len(rng) == 2 and rng[0][0] == "1000-1"
+        assert client.xgroup_create("s:events", "workers", id="0") is True
+        got = client.xreadgroup("workers", "w1", {"s:events": ">"}, count=2)
+        assert got
+        pend = client.xpending("s:events", "workers")
+        assert pend["pending"] == 2
+        assert client.xack("s:events", "workers", "1000-1") == 1
+        # Blocking XREAD woken by another connection's XADD
+        blk_res = []
+        def do_xread_block():
+            c2 = valkey.Valkey(host="127.0.0.1", port=port, protocol=protocol, decode_responses=True)
+            try:
+                blk_res.append(c2.xread({"s:blk": "$"}, block=2000))
+            finally:
+                c2.close()
+        t = threading.Thread(target=do_xread_block)
+        t.start()
+        time.sleep(0.08)
+        client.xadd("s:blk", {"msg": "wake"})
+        t.join(timeout=3.0)
+        assert blk_res and blk_res[0]
+
+    def test_acl_v2():
+        assert client.acl_whoami() == "default"
+        assert client.acl_setuser("bob", enabled=True, passwords=["+s3cr3t"], keys=["~bob:*"], commands=["+get", "+set", "+ping", "+acl|whoami"]) is True
+        bob = valkey.Valkey(host="127.0.0.1", port=port, username="bob", password="s3cr3t", protocol=protocol, decode_responses=True)
+        try:
+            assert bob.acl_whoami() == "bob"
+            assert bob.set("bob:k1", "ok") is True
+            assert bob.get("bob:k1") == "ok"
+            denied_key = False
+            try:
+                bob.set("other:k1", "nope")
+            except valkey.ResponseError as e:
+                denied_key = "NOPERM" in str(e) or "no permissions" in str(e)
+            assert denied_key
+            denied_sub = False
+            try:
+                bob.acl_users()
+            except valkey.ResponseError as e:
+                denied_sub = "NOPERM" in str(e) or "no permissions" in str(e)
+            assert denied_sub
+        finally:
+            bob.close()
+        assert client.acl_deluser("bob") == 1
+
+    def test_lua_scripting():
+        client.flushdb()
+        res = client.eval(
+            "redis.call('SET', KEYS[1], ARGV[1]); return { redis.call('GET', KEYS[1]), tonumber(ARGV[2]) * 2 }",
+            1, "lua:key", "blood", "21",
+        )
+        assert res == ["blood", 42]
+        sha = client.script_load("return redis.call('INCR', KEYS[1])")
+        assert len(sha) == 40
+        assert client.script_exists(sha, "0" * 40) == [True, False]
+        assert client.evalsha(sha, 1, "lua:cnt") == 1
+        assert client.evalsha(sha, 1, "lua:cnt") == 2
+        ro_err = False
+        try:
+            client.eval_ro("return redis.call('SET', 'ro:k', '1')", 0)
+        except valkey.ResponseError:
+            ro_err = True
+        assert ro_err
+
     check("Strings + LCS", test_strings)
     check("Hashes + Valkey 8/9 HEXPIRE", test_hashes_and_hexpire)
     check("Lists", test_lists)
@@ -277,6 +373,11 @@ def run_suite_for_protocol(port: int, protocol: int) -> list[tuple[str, bool, st
     check("Blocking Ops (BLPOP/BZPOPMIN)", test_blocking_ops)
     check("SLOWLOG & MONITOR", test_slowlog_and_monitor)
     check("DUMP/RESTORE & maxmemory eviction", test_dump_restore_and_eviction)
+    check("HyperLogLog (PFADD/PFCOUNT/PFMERGE)", test_hyperloglog)
+    check("Geospatial (GEOADD/GEODIST/GEOHASH/GEOSEARCH)", test_geospatial)
+    check("Streams & Consumer Groups (incl. XREAD BLOCK)", test_streams_and_groups)
+    check("ACL v2 (SETUSER/AUTH/NOPERM/DELUSER)", test_acl_v2)
+    check("Lua 5.1 Scripting (EVAL/EVALSHA/EVAL_RO/SCRIPT)", test_lua_scripting)
     client.close()
     return results
 

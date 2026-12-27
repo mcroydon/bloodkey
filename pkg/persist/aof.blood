@@ -65,6 +65,18 @@ pub fn encode_aof_rewrite(mut st: store.Store, now_ms: i64) -> std.bytes.Bytes {
                         }
                     }
                 }
+                .Stream { entries: sentries, .. } => {
+                    for se in sentries {
+                        resp.encode_array_header(mut out, 3u64 + se.fields.len() * 2u64)
+                        resp.encode_bulk_str(mut out, "XADD")
+                        resp.encode_bulk_slice(mut out, e.key.view_of())
+                        resp.encode_bulk_str(mut out, store.stream_id_format(se.id))
+                        for pair in se.fields {
+                            resp.encode_bulk_slice(mut out, pair.0.view_of())
+                            resp.encode_bulk_slice(mut out, pair.1.view_of())
+                        }
+                    }
+                }
             }
             if e.expire_at_ms is .Some(at_ms) {
                 resp.encode_array_header(mut out, 3u64)

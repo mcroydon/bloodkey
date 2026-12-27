@@ -30,11 +30,11 @@ pub fn execute_with_mutation(
 
     // Commands allowed before authentication
     if cmd == "AUTH" {
-        handle_auth(mut sess, options, args, mut out)
+        handle_auth(mut sess, mut options, args, now_ms, mut out)
         return false
     }
     if cmd == "HELLO" {
-        handle_hello(mut sess, options, args, mut out)
+        handle_hello(mut sess, mut options, args, now_ms, mut out)
         return false
     }
     if cmd == "QUIT" {
@@ -46,6 +46,7 @@ pub fn execute_with_mutation(
         sess.db = 0u64
         sess.proto = .Resp2
         sess.name = ""
+        sess.username = "default"
         sess.authed = options.requirepass is .None
         sess.clear_txn()
         sess.sub_channels = []
@@ -59,6 +60,14 @@ pub fn execute_with_mutation(
     if !sess.authed {
         resp.encode_error(mut out, "NOAUTH Authentication required.")
         return false
+    }
+
+    // Enforce ACL v2 command/key permissions (O(1) skip when no custom ACL rules configured)
+    if options.acl_users.len() > 0u64 || sess.username != "default" {
+        if acl_check_permission(mut options, sess.username, cmd, args, now_ms, true) is .Some(noperm) {
+            resp.encode_error(mut out, noperm)
+            return false
+        }
     }
 
     // Transaction control commands
@@ -176,6 +185,7 @@ priv fn is_memory_growing_command(cmd: str) -> bool {
         || cmd == "ZADD" || cmd == "ZINCRBY" || cmd == "ZUNIONSTORE" || cmd == "ZINTERSTORE"
         || cmd == "ZDIFFSTORE" || cmd == "ZRANGESTORE"
         || cmd == "SETBIT" || cmd == "BITOP" || cmd == "BITFIELD" || cmd == "COPY" || cmd == "RESTORE"
+        || cmd == "PFADD" || cmd == "PFMERGE" || cmd == "GEOADD" || cmd == "GEOSEARCHSTORE" || cmd == "XADD"
 }
 
 priv fn is_waking_command(cmd: str) -> bool {
@@ -183,7 +193,7 @@ priv fn is_waking_command(cmd: str) -> bool {
         || cmd == "LMOVE" || cmd == "RPOPLPUSH" || cmd == "ZADD" || cmd == "ZINCRBY"
         || cmd == "ZUNIONSTORE" || cmd == "ZINTERSTORE" || cmd == "ZDIFFSTORE"
         || cmd == "ZRANGESTORE" || cmd == "RENAME" || cmd == "RENAMENX" || cmd == "COPY"
-        || cmd == "SORT"
+        || cmd == "SORT" || cmd == "XADD"
 }
 
 priv fn execute_direct(
@@ -682,10 +692,98 @@ priv fn execute_direct(
         handle_sort(mut st, sess, args, true, now_ms, mut out)
     } else if cmd == "LCS" {
         handle_lcs(mut st, sess, args, now_ms, mut out)
-    } else if cmd == "FUNCTION" && args.len() >= 2u64 && resp.bytes_eq_ascii_ci(args[1].view_of(), "FLUSH") {
-        resp.encode_ok(mut out)
-    } else {
+    } else if !execute_extended(mut st, mut sess, mut options, cmd, args, now_ms, mut out) {
         let raw_name = resp.bytes_to_str_lossy(args[0].view_of())
         resp.encode_error(mut out, "ERR unknown command '${raw_name}'")
     }
+}
+
+priv fn execute_extended(
+    mut st: store.Store,
+    mut sess: Session,
+    mut options: RuntimeOptions,
+    cmd: str,
+    args: [std.bytes.Bytes],
+    now_ms: i64,
+    mut out: std.bytes.Bytes,
+) -> bool needs { std.sys.Clock } {
+    // HyperLogLog
+    if cmd == "PFADD" {
+        handle_pfadd(mut st, sess, args, now_ms, mut out)
+    } else if cmd == "PFCOUNT" {
+        handle_pfcount(mut st, sess, args, now_ms, mut out)
+    } else if cmd == "PFMERGE" {
+        handle_pfmerge(mut st, sess, args, now_ms, mut out)
+    // Geospatial
+    } else if cmd == "GEOADD" {
+        handle_geoadd(mut st, sess, args, now_ms, mut out)
+    } else if cmd == "GEOPOS" {
+        handle_geopos(mut st, sess, args, now_ms, mut out)
+    } else if cmd == "GEODIST" {
+        handle_geodist(mut st, sess, args, now_ms, mut out)
+    } else if cmd == "GEOHASH" {
+        handle_geohash(mut st, sess, args, now_ms, mut out)
+    } else if cmd == "GEOSEARCH" {
+        handle_geosearch(mut st, sess, args, false, now_ms, mut out)
+    } else if cmd == "GEOSEARCHSTORE" {
+        handle_geosearch(mut st, sess, args, true, now_ms, mut out)
+    } else if cmd == "GEORADIUS" {
+        handle_georadius_legacy(mut st, sess, args, false, false, now_ms, mut out)
+    } else if cmd == "GEORADIUS_RO" {
+        handle_georadius_legacy(mut st, sess, args, false, true, now_ms, mut out)
+    } else if cmd == "GEORADIUSBYMEMBER" {
+        handle_georadius_legacy(mut st, sess, args, true, false, now_ms, mut out)
+    } else if cmd == "GEORADIUSBYMEMBER_RO" {
+        handle_georadius_legacy(mut st, sess, args, true, true, now_ms, mut out)
+    // Streams & Consumer Groups
+    } else if cmd == "XADD" {
+        handle_xadd(mut st, sess, args, now_ms, mut out)
+    } else if cmd == "XLEN" {
+        handle_xlen(mut st, sess, args, now_ms, mut out)
+    } else if cmd == "XRANGE" {
+        handle_xrange(mut st, sess, args, false, now_ms, mut out)
+    } else if cmd == "XREVRANGE" {
+        handle_xrange(mut st, sess, args, true, now_ms, mut out)
+    } else if cmd == "XDEL" {
+        handle_xdel(mut st, sess, args, now_ms, mut out)
+    } else if cmd == "XTRIM" {
+        handle_xtrim(mut st, sess, args, now_ms, mut out)
+    } else if cmd == "XSETID" {
+        handle_xsetid(mut st, sess, args, now_ms, mut out)
+    } else if cmd == "XREAD" {
+        handle_xread(mut st, sess, args, now_ms, mut out)
+    } else if cmd == "XGROUP" {
+        handle_xgroup(mut st, sess, args, now_ms, mut out)
+    } else if cmd == "XREADGROUP" {
+        handle_xreadgroup(mut st, sess, args, now_ms, mut out)
+    } else if cmd == "XACK" {
+        handle_xack(mut st, sess, args, now_ms, mut out)
+    } else if cmd == "XPENDING" {
+        handle_xpending(mut st, sess, args, now_ms, mut out)
+    } else if cmd == "XCLAIM" {
+        handle_xclaim(mut st, sess, args, now_ms, mut out)
+    } else if cmd == "XAUTOCLAIM" {
+        handle_xautoclaim(mut st, sess, args, now_ms, mut out)
+    } else if cmd == "XINFO" {
+        handle_xinfo(mut st, sess, args, now_ms, mut out)
+    // ACL v2
+    } else if cmd == "ACL" {
+        handle_acl(mut options, sess, args, now_ms, mut out)
+    // Sandboxed Lua 5.1 Scripting
+    } else if cmd == "EVAL" {
+        handle_eval(mut st, mut sess, mut options, args, false, false, now_ms, mut out)
+    } else if cmd == "EVAL_RO" {
+        handle_eval(mut st, mut sess, mut options, args, false, true, now_ms, mut out)
+    } else if cmd == "EVALSHA" {
+        handle_eval(mut st, mut sess, mut options, args, true, false, now_ms, mut out)
+    } else if cmd == "EVALSHA_RO" {
+        handle_eval(mut st, mut sess, mut options, args, true, true, now_ms, mut out)
+    } else if cmd == "SCRIPT" {
+        handle_script(mut options, args, mut out)
+    } else if cmd == "FUNCTION" && args.len() >= 2u64 && resp.bytes_eq_ascii_ci(args[1].view_of(), "FLUSH") {
+        resp.encode_ok(mut out)
+    } else {
+        return false
+    }
+    true
 }

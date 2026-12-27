@@ -1,0 +1,518 @@
+/// Geospatial command handlers (`GEOADD`, `GEOPOS`, `GEODIST`, `GEOHASH`,
+/// `GEOSEARCH`, `GEOSEARCHSTORE`, `GEORADIUS`, `GEORADIUS_RO`, `GEORADIUSBYMEMBER`, `GEORADIUSBYMEMBER_RO`).
+namespace dispatch
+
+priv struct GeoMatchItem {
+    member: std.bytes.Bytes
+    dist: f64
+    hash: u64
+    lon: f64
+    lat: f64
+}
+
+priv fn parse_geo_unit(raw: [u8]) -> Option<store.GeoUnit> {
+    if resp.bytes_eq_ascii_ci(raw, "M") { return .Some(.Meters) }
+    if resp.bytes_eq_ascii_ci(raw, "KM") { return .Some(.Kilometers) }
+    if resp.bytes_eq_ascii_ci(raw, "FT") { return .Some(.Feet) }
+    if resp.bytes_eq_ascii_ci(raw, "MI") { return .Some(.Miles) }
+    .None
+}
+
+priv fn format_geo_f64(v: f64, decimals: u32) -> str {
+    let neg = v < 0.0
+    let av = if neg { -v } else { v }
+    let mult: f64 = if decimals == 4u32 { 10_000.0 } else { 1_000_000.0 }
+    let scaled = (av * mult + 0.5).to_u64()
+    let divisor: u64 = if decimals == 4u32 { 10_000u64 } else { 1_000_000u64 }
+    let whole = scaled / divisor
+    let frac = scaled % divisor
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    if neg && scaled > 0u64 { out.push_byte(45u8) }
+    out.push_u64(whole)
+    out.push_byte(46u8)
+    let pad_div = divisor / 10u64
+    while pad_div > 0u64 {
+        let dig = (frac / pad_div) % 10u64
+        out.push_byte(48u8 + dig.to_u8())
+        pad_div = pad_div / 10u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn handle_geoadd(
+    mut st: store.Store,
+    sess: Session,
+    args: [std.bytes.Bytes],
+    now_ms: i64,
+    mut out: std.bytes.Bytes,
+) {
+    if args.len() < 5u64 { err_arity(mut out, "geoadd"); return }
+    let nx = false
+    let xx = false
+    let ch = false
+    let i: u64 = 2u64
+    while i < args.len() {
+        let tok = args[i].view_of()
+        if resp.bytes_eq_ascii_ci(tok, "NX") { nx = true; i = i + 1u64 }
+        else if resp.bytes_eq_ascii_ci(tok, "XX") { xx = true; i = i + 1u64 }
+        else if resp.bytes_eq_ascii_ci(tok, "CH") { ch = true; i = i + 1u64 }
+        else { break }
+    }
+    if nx && xx {
+        resp.encode_error(mut out, "ERR XX and NX options at the same time are not compatible")
+        return
+    }
+    let rem = args.len() - i
+    if rem == 0u64 || (rem % 3u64) != 0u64 {
+        err_syntax(mut out)
+        return
+    }
+    let pairs: Vec<(f64, std.bytes.Bytes)> = Vec.with_capacity(rem / 3u64)
+    while i + 2u64 < args.len() {
+        let .Some(lon) = resp.parse_f64_valkey(args[i].view_of()) else {
+            resp.encode_error(mut out, "ERR value is not a valid float")
+            return
+        }
+        let .Some(lat) = resp.parse_f64_valkey(args[i + 1u64].view_of()) else {
+            resp.encode_error(mut out, "ERR value is not a valid float")
+            return
+        }
+        if !store.geo_coords_valid(lon, lat) {
+            resp.encode_error(mut out, "ERR invalid longitude,latitude pair ${lon},${lat}")
+            return
+        }
+        let score = store.geo_encode_52(lon, lat).to_f64()
+        pairs.push((score, args[i + 2u64].clone()))
+        i = i + 3u64
+    }
+    let opts = store.ZAddOptions { nx: nx, xx: xx, gt: false, lt: false, ch: ch, incr: false }
+    match st.zadd(sess.db, store.Key.from_slice(args[1].view_of()), pairs.view_of(), opts, now_ms) {
+        .WrongType => err_wrongtype(mut out)
+        .Count { value } => resp.encode_int(mut out, value)
+        .IncrScore { .. } => resp.encode_int(mut out, 0i64)
+        .IncrNull => resp.encode_int(mut out, 0i64)
+        .NanResult => resp.encode_error(mut out, "ERR resulting score is not a number (NaN)")
+    }
+}
+
+priv fn handle_geopos(
+    mut st: store.Store,
+    sess: Session,
+    args: [std.bytes.Bytes],
+    now_ms: i64,
+    mut out: std.bytes.Bytes,
+) {
+    if args.len() < 2u64 { err_arity(mut out, "geopos"); return }
+    let key = store.Key.from_slice(args[1].view_of())
+    let t = st.type_of(sess.db, key, now_ms)
+    if t != "none" && t != "zset" { err_wrongtype(mut out); return }
+    resp.encode_array_header(mut out, args.len() - 2u64)
+    for i in 2u64..args.len() {
+        match st.zscore(sess.db, key, args[i].view_of(), now_ms) {
+            .WrongType => { err_wrongtype(mut out); return }
+            .Miss => resp.encode_null_array(mut out, sess.proto)
+            .Hit { value: score } => {
+                let (lon, lat) = store.geo_decode_52(score.to_u64())
+                resp.encode_array_header(mut out, 2u64)
+                let slon = format_geo_f64(lon, 6u32)
+                let slat = format_geo_f64(lat, 6u32)
+                resp.encode_bulk_str(mut out, slon)
+                resp.encode_bulk_str(mut out, slat)
+            }
+        }
+    }
+}
+
+priv fn handle_geohash(
+    mut st: store.Store,
+    sess: Session,
+    args: [std.bytes.Bytes],
+    now_ms: i64,
+    mut out: std.bytes.Bytes,
+) {
+    if args.len() < 2u64 { err_arity(mut out, "geohash"); return }
+    let key = store.Key.from_slice(args[1].view_of())
+    let t = st.type_of(sess.db, key, now_ms)
+    if t != "none" && t != "zset" { err_wrongtype(mut out); return }
+    resp.encode_array_header(mut out, args.len() - 2u64)
+    for i in 2u64..args.len() {
+        match st.zscore(sess.db, key, args[i].view_of(), now_ms) {
+            .WrongType => { err_wrongtype(mut out); return }
+            .Miss => resp.encode_null(mut out, sess.proto)
+            .Hit { value: score } => {
+                let (lon, lat) = store.geo_decode_52(score.to_u64())
+                let gh = store.geo_to_base32(lon, lat)
+                resp.encode_bulk_str(mut out, gh)
+            }
+        }
+    }
+}
+
+priv fn handle_geodist(
+    mut st: store.Store,
+    sess: Session,
+    args: [std.bytes.Bytes],
+    now_ms: i64,
+    mut out: std.bytes.Bytes,
+) {
+    if args.len() < 4u64 || args.len() > 5u64 { err_arity(mut out, "geodist"); return }
+    let unit = if args.len() == 5u64 {
+        let .Some(u) = parse_geo_unit(args[4].view_of()) else {
+            resp.encode_error(mut out, "ERR unsupported unit provided. please use M, KM, FT, MI")
+            return
+        }
+        u
+    } else {
+        store.GeoUnit.Meters
+    }
+    let key = store.Key.from_slice(args[1].view_of())
+    let s1 = match st.zscore(sess.db, key, args[2].view_of(), now_ms) {
+        .WrongType => { err_wrongtype(mut out); return }
+        .Miss => { resp.encode_null(mut out, sess.proto); return }
+        .Hit { value: score } => score
+    }
+    let s2 = match st.zscore(sess.db, key, args[3].view_of(), now_ms) {
+        .WrongType => { err_wrongtype(mut out); return }
+        .Miss => { resp.encode_null(mut out, sess.proto); return }
+        .Hit { value: score } => score
+    }
+    let (lon1, lat1) = store.geo_decode_52(s1.to_u64())
+    let (lon2, lat2) = store.geo_decode_52(s2.to_u64())
+    let d = store.geo_distance_m(lon1, lat1, lon2, lat2) / store.geo_unit_to_meters(unit)
+    resp.encode_bulk_str(mut out, format_geo_f64(d, 4u32))
+}
+
+priv fn sort_geo_matches(mut items: Vec<GeoMatchItem>, desc: bool) {
+    // Insertion sort (stable, concise, fast for bounded spatial result sets)
+    let n = items.len()
+    for i in 1u64..n {
+        let j = i
+        while j > 0u64 {
+            let swap = if desc {
+                items[j].dist > items[j - 1u64].dist
+            } else {
+                items[j].dist < items[j - 1u64].dist
+            }
+            if !swap { break }
+            let tmp = std.mem.replace(mut items[j], GeoMatchItem {
+                member: std.bytes.Bytes.new(), dist: 0.0, hash: 0u64, lon: 0.0, lat: 0.0
+            })
+            let prev = std.mem.replace(mut items[j - 1u64], move tmp)
+            items[j] = move prev
+            j = j - 1u64
+        }
+    }
+}
+
+priv fn execute_geo_query(
+    mut st: store.Store,
+    sess: Session,
+    src_key: store.Key,
+    dest_key: Option<store.Key>,
+    clon: f64,
+    clat: f64,
+    is_box: bool,
+    radius_or_w_m: f64,
+    box_h_m: f64,
+    unit: store.GeoUnit,
+    sort_dir: i8, // 0 = none, 1 = ASC, -1 = DESC
+    count_limit: Option<u64>,
+    with_coord: bool,
+    with_dist: bool,
+    with_hash: bool,
+    store_dist: bool,
+    now_ms: i64,
+    mut out: std.bytes.Bytes,
+) {
+    let all = match st.zrange_by_rank(sess.db, src_key, 0i64, -1i64, false, now_ms) {
+        .WrongType => { err_wrongtype(mut out); return }
+        .Ok { items } => move items
+    }
+    let unit_div = store.geo_unit_to_meters(unit)
+    let matches: Vec<GeoMatchItem> = []
+    for it in all {
+        let h = it.1.to_u64()
+        let (lon, lat) = store.geo_decode_52(h)
+        let d_m = store.geo_distance_m(clon, clat, lon, lat)
+        let ok = if is_box {
+            store.geo_in_box_m(clon, clat, lon, lat, radius_or_w_m, box_h_m)
+        } else {
+            d_m <= radius_or_w_m
+        }
+        if ok {
+            matches.push(GeoMatchItem {
+                member: it.0.clone()
+                dist: d_m / unit_div
+                hash: h
+                lon: lon
+                lat: lat
+            })
+        }
+    }
+    if sort_dir != 0i8 {
+        sort_geo_matches(mut matches, sort_dir < 0i8)
+    }
+    let limit = match count_limit {
+        .Some(c) => if c < matches.len() { c } else { matches.len() }
+        .None => matches.len()
+    }
+
+    if dest_key is .Some(dk) {
+        let _ = st.del_key(sess.db, dk, now_ms)
+        if limit == 0u64 {
+            resp.encode_int(mut out, 0i64)
+            return
+        }
+        let pairs: Vec<(f64, std.bytes.Bytes)> = Vec.with_capacity(limit)
+        for i in 0u64..limit {
+            let sc = if store_dist { matches[i].dist } else { matches[i].hash.to_f64() }
+            pairs.push((sc, matches[i].member.clone()))
+        }
+        let opts = store.ZAddOptions { nx: false, xx: false, gt: false, lt: false, ch: false, incr: false }
+        let _ = st.zadd(sess.db, dk.clone(), pairs.view_of(), opts, now_ms)
+        resp.encode_int(mut out, limit.to_i64())
+        return
+    }
+
+    resp.encode_array_header(mut out, limit)
+    let any_extra = with_coord || with_dist || with_hash
+    for i in 0u64..limit {
+        if !any_extra {
+            resp.encode_bulk_slice(mut out, matches[i].member.view_of())
+        } else {
+            let fields: u64 = 1u64
+                + (if with_dist { 1u64 } else { 0u64 })
+                + (if with_hash { 1u64 } else { 0u64 })
+                + (if with_coord { 1u64 } else { 0u64 })
+            resp.encode_array_header(mut out, fields)
+            resp.encode_bulk_slice(mut out, matches[i].member.view_of())
+            if with_dist {
+                resp.encode_bulk_str(mut out, format_geo_f64(matches[i].dist, 4u32))
+            }
+            if with_hash {
+                resp.encode_int(mut out, matches[i].hash.to_i64())
+            }
+            if with_coord {
+                resp.encode_array_header(mut out, 2u64)
+                resp.encode_bulk_str(mut out, format_geo_f64(matches[i].lon, 6u32))
+                resp.encode_bulk_str(mut out, format_geo_f64(matches[i].lat, 6u32))
+            }
+        }
+    }
+}
+
+priv fn handle_geosearch(
+    mut st: store.Store,
+    sess: Session,
+    args: [std.bytes.Bytes],
+    is_store: bool,
+    now_ms: i64,
+    mut out: std.bytes.Bytes,
+) {
+    let min_args: u64 = if is_store { 5u64 } else { 4u64 }
+    if args.len() < min_args {
+        err_arity(mut out, if is_store { "geosearchstore" } else { "geosearch" })
+        return
+    }
+    let dest_key: Option<store.Key> = if is_store { .Some(store.Key.from_slice(args[1].view_of())) } else { .None }
+    let src_idx: u64 = if is_store { 2u64 } else { 1u64 }
+    let src_key = store.Key.from_slice(args[src_idx].view_of())
+
+    let has_center = false
+    let clon = 0.0
+    let clat = 0.0
+    let has_shape = false
+    let is_box = false
+    let radius_or_w_m = 0.0
+    let box_h_m = 0.0
+    let unit = store.GeoUnit.Meters
+    let sort_dir: i8 = 0i8
+    let count_limit: Option<u64> = .None
+    let with_coord = false
+    let with_dist = false
+    let with_hash = false
+    let store_dist = false
+
+    let i = src_idx + 1u64
+    while i < args.len() {
+        let tok = args[i].view_of()
+        if resp.bytes_eq_ascii_ci(tok, "FROMMEMBER") {
+            if i + 1u64 >= args.len() { err_syntax(mut out); return }
+            match st.zscore(sess.db, src_key, args[i + 1u64].view_of(), now_ms) {
+                .WrongType => { err_wrongtype(mut out); return }
+                .Miss => { resp.encode_error(mut out, "ERR could not decode requested zset member"); return }
+                .Hit { value: score } => {
+                    let (lo, la) = store.geo_decode_52(score.to_u64())
+                    clon = lo
+                    clat = la
+                    has_center = true
+                }
+            }
+            i = i + 2u64
+        } else if resp.bytes_eq_ascii_ci(tok, "FROMLONLAT") {
+            if i + 2u64 >= args.len() { err_syntax(mut out); return }
+            let .Some(lo) = resp.parse_f64_valkey(args[i + 1u64].view_of()) else { err_syntax(mut out); return }
+            let .Some(la) = resp.parse_f64_valkey(args[i + 2u64].view_of()) else { err_syntax(mut out); return }
+            if !store.geo_coords_valid(lo, la) {
+                resp.encode_error(mut out, "ERR invalid longitude,latitude pair ${lo},${la}")
+                return
+            }
+            clon = lo
+            clat = la
+            has_center = true
+            i = i + 3u64
+        } else if resp.bytes_eq_ascii_ci(tok, "BYRADIUS") {
+            if i + 2u64 >= args.len() { err_syntax(mut out); return }
+            let .Some(r) = resp.parse_f64_valkey(args[i + 1u64].view_of()) else { err_syntax(mut out); return }
+            let .Some(u) = parse_geo_unit(args[i + 2u64].view_of()) else {
+                resp.encode_error(mut out, "ERR unsupported unit provided. please use M, KM, FT, MI")
+                return
+            }
+            if r < 0.0 { resp.encode_error(mut out, "ERR radius cannot be negative"); return }
+            unit = u
+            is_box = false
+            radius_or_w_m = r * store.geo_unit_to_meters(u)
+            has_shape = true
+            i = i + 3u64
+        } else if resp.bytes_eq_ascii_ci(tok, "BYBOX") {
+            if i + 3u64 >= args.len() { err_syntax(mut out); return }
+            let .Some(w) = resp.parse_f64_valkey(args[i + 1u64].view_of()) else { err_syntax(mut out); return }
+            let .Some(h) = resp.parse_f64_valkey(args[i + 2u64].view_of()) else { err_syntax(mut out); return }
+            let .Some(u) = parse_geo_unit(args[i + 3u64].view_of()) else {
+                resp.encode_error(mut out, "ERR unsupported unit provided. please use M, KM, FT, MI")
+                return
+            }
+            if w < 0.0 || h < 0.0 { resp.encode_error(mut out, "ERR height or width cannot be negative"); return }
+            unit = u
+            is_box = true
+            radius_or_w_m = w * store.geo_unit_to_meters(u)
+            box_h_m = h * store.geo_unit_to_meters(u)
+            has_shape = true
+            i = i + 4u64
+        } else if resp.bytes_eq_ascii_ci(tok, "ASC") {
+            sort_dir = 1i8
+            i = i + 1u64
+        } else if resp.bytes_eq_ascii_ci(tok, "DESC") {
+            sort_dir = -1i8
+            i = i + 1u64
+        } else if resp.bytes_eq_ascii_ci(tok, "COUNT") {
+            if i + 1u64 >= args.len() { err_syntax(mut out); return }
+            let .Some(cv) = resp.parse_i64_strict(args[i + 1u64].view_of()) else { err_not_int(mut out); return }
+            if cv <= 0i64 { resp.encode_error(mut out, "ERR COUNT must be > 0"); return }
+            count_limit = .Some(cv.to_u64())
+            i = i + 2u64
+            if i < args.len() && resp.bytes_eq_ascii_ci(args[i].view_of(), "ANY") {
+                i = i + 1u64
+            }
+        } else if resp.bytes_eq_ascii_ci(tok, "WITHCOORD") && !is_store {
+            with_coord = true
+            i = i + 1u64
+        } else if resp.bytes_eq_ascii_ci(tok, "WITHDIST") && !is_store {
+            with_dist = true
+            i = i + 1u64
+        } else if resp.bytes_eq_ascii_ci(tok, "WITHHASH") && !is_store {
+            with_hash = true
+            i = i + 1u64
+        } else if resp.bytes_eq_ascii_ci(tok, "STOREDIST") && is_store {
+            store_dist = true
+            i = i + 1u64
+        } else {
+            err_syntax(mut out)
+            return
+        }
+    }
+
+    if !has_center || !has_shape {
+        resp.encode_error(mut out, "ERR exactly one of FROMMEMBER/FROMLONLAT and BYRADIUS/BYBOX must be provided")
+        return
+    }
+    execute_geo_query(
+        mut st, sess, src_key, dest_key, clon, clat, is_box, radius_or_w_m, box_h_m,
+        unit, sort_dir, count_limit, with_coord, with_dist, with_hash, store_dist, now_ms, mut out,
+    )
+}
+
+priv fn handle_georadius_legacy(
+    mut st: store.Store,
+    sess: Session,
+    args: [std.bytes.Bytes],
+    by_member: bool,
+    read_only: bool,
+    now_ms: i64,
+    mut out: std.bytes.Bytes,
+) {
+    let min_a: u64 = if by_member { 5u64 } else { 6u64 }
+    if args.len() < min_a { err_arity(mut out, "georadius"); return }
+    let src_key = store.Key.from_slice(args[1].view_of())
+    let clon = 0.0
+    let clat = 0.0
+    let idx: u64 = 2u64
+    if by_member {
+        match st.zscore(sess.db, src_key, args[2].view_of(), now_ms) {
+            .WrongType => { err_wrongtype(mut out); return }
+            .Miss => { resp.encode_error(mut out, "ERR could not decode requested zset member"); return }
+            .Hit { value: score } => {
+                let (lo, la) = store.geo_decode_52(score.to_u64())
+                clon = lo
+                clat = la
+            }
+        }
+        idx = 3u64
+    } else {
+        let .Some(lo) = resp.parse_f64_valkey(args[2].view_of()) else { err_syntax(mut out); return }
+        let .Some(la) = resp.parse_f64_valkey(args[3].view_of()) else { err_syntax(mut out); return }
+        if !store.geo_coords_valid(lo, la) {
+            resp.encode_error(mut out, "ERR invalid longitude,latitude pair ${lo},${la}")
+            return
+        }
+        clon = lo
+        clat = la
+        idx = 4u64
+    }
+    let .Some(rad) = resp.parse_f64_valkey(args[idx].view_of()) else { err_syntax(mut out); return }
+    let .Some(unit) = parse_geo_unit(args[idx + 1u64].view_of()) else {
+        resp.encode_error(mut out, "ERR unsupported unit provided. please use M, KM, FT, MI")
+        return
+    }
+    let i = idx + 2u64
+    let sort_dir: i8 = 0i8
+    let count_limit: Option<u64> = .None
+    let with_coord = false
+    let with_dist = false
+    let with_hash = false
+    let dest_key: Option<store.Key> = .None
+    let store_dist = false
+    while i < args.len() {
+        let tok = args[i].view_of()
+        if resp.bytes_eq_ascii_ci(tok, "WITHCOORD") { with_coord = true; i = i + 1u64 }
+        else if resp.bytes_eq_ascii_ci(tok, "WITHDIST") { with_dist = true; i = i + 1u64 }
+        else if resp.bytes_eq_ascii_ci(tok, "WITHHASH") { with_hash = true; i = i + 1u64 }
+        else if resp.bytes_eq_ascii_ci(tok, "ASC") { sort_dir = 1i8; i = i + 1u64 }
+        else if resp.bytes_eq_ascii_ci(tok, "DESC") { sort_dir = -1i8; i = i + 1u64 }
+        else if resp.bytes_eq_ascii_ci(tok, "COUNT") {
+            if i + 1u64 >= args.len() { err_syntax(mut out); return }
+            let .Some(cv) = resp.parse_i64_strict(args[i + 1u64].view_of()) else { err_not_int(mut out); return }
+            if cv <= 0i64 { resp.encode_error(mut out, "ERR COUNT must be > 0"); return }
+            count_limit = .Some(cv.to_u64())
+            i = i + 2u64
+            if i < args.len() && resp.bytes_eq_ascii_ci(args[i].view_of(), "ANY") { i = i + 1u64 }
+        } else if !read_only && resp.bytes_eq_ascii_ci(tok, "STORE") {
+            if i + 1u64 >= args.len() { err_syntax(mut out); return }
+            dest_key = .Some(store.Key.from_slice(args[i + 1u64].view_of()))
+            store_dist = false
+            i = i + 2u64
+        } else if !read_only && resp.bytes_eq_ascii_ci(tok, "STOREDIST") {
+            if i + 1u64 >= args.len() { err_syntax(mut out); return }
+            dest_key = .Some(store.Key.from_slice(args[i + 1u64].view_of()))
+            store_dist = true
+            i = i + 2u64
+        } else {
+            err_syntax(mut out)
+            return
+        }
+    }
+    execute_geo_query(
+        mut st, sess, src_key, dest_key, clon, clat, false, rad * store.geo_unit_to_meters(unit), 0.0,
+        unit, sort_dir, count_limit, with_coord, with_dist, with_hash, store_dist, now_ms, mut out,
+    )
+}

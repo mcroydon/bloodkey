@@ -11,6 +11,7 @@ priv enum BlockedKind {
     BZPopMin
     BZPopMax
     BZMPop
+    XRead
 }
 
 priv struct BlockedWaiter {
@@ -25,6 +26,8 @@ priv struct BlockedWaiter {
     count: u64
     has_deadline: bool
     deadline_ms: i64
+    stream_ids: Vec<store.StreamId> = []
+    stream_count: Option<u64> = .None
 }
 
 priv fn parse_block_timeout_ms(raw: [u8], now_ms: i64) -> Option<(bool, i64)> {
@@ -193,12 +196,58 @@ priv fn try_fulfill_waiter(
             }
             0i8
         }
+        .XRead => {
+            match st.xread(w.db, w.keys.view_of(), w.stream_ids.view_of(), w.stream_count, now_ms) {
+                .WrongType => {
+                    resp.encode_error(mut out, "WRONGTYPE Operation against a key holding the wrong kind of value")
+                    -1i8
+                }
+                .NoGroup => 0i8
+                .Ok { streams } => {
+                    if streams.len() == 0u64 { return 0i8 }
+                    if proto == .Resp3 {
+                        resp.encode_map_header(mut out, streams.len())
+                        for pair in streams {
+                            resp.encode_bulk_slice(mut out, pair.0.view_of())
+                            resp.encode_array_header(mut out, pair.1.len())
+                            for e in pair.1 {
+                                resp.encode_array_header(mut out, 2u64)
+                                resp.encode_bulk_str(mut out, store.stream_id_format(e.id))
+                                resp.encode_array_header(mut out, e.fields.len() * 2u64)
+                                for fv in e.fields {
+                                    resp.encode_bulk_slice(mut out, fv.0.view_of())
+                                    resp.encode_bulk_slice(mut out, fv.1.view_of())
+                                }
+                            }
+                        }
+                    } else {
+                        resp.encode_array_header(mut out, streams.len())
+                        for pair in streams {
+                            resp.encode_array_header(mut out, 2u64)
+                            resp.encode_bulk_slice(mut out, pair.0.view_of())
+                            resp.encode_array_header(mut out, pair.1.len())
+                            for e in pair.1 {
+                                resp.encode_array_header(mut out, 2u64)
+                                resp.encode_bulk_str(mut out, store.stream_id_format(e.id))
+                                resp.encode_array_header(mut out, e.fields.len() * 2u64)
+                                for fv in e.fields {
+                                    resp.encode_bulk_slice(mut out, fv.0.view_of())
+                                    resp.encode_bulk_slice(mut out, fv.1.view_of())
+                                }
+                            }
+                        }
+                    }
+                    1i8
+                }
+            }
+        }
     }
 }
 
 priv fn is_blocking_command(cmd: str) -> bool {
     cmd == "BLPOP" || cmd == "BRPOP" || cmd == "BLMOVE" || cmd == "BRPOPLPUSH"
         || cmd == "BLMPOP" || cmd == "BZPOPMIN" || cmd == "BZPOPMAX" || cmd == "BZMPOP"
+        || cmd == "XREAD"
 }
 
 /// Handle a blocking List or ZSet command. Returns `true` if handled (either answered immediately or blocked).
@@ -368,6 +417,72 @@ priv fn try_handle_blocking(
             has_deadline: has_dl
             deadline_ms: dl_ms
         })
+    } else if cmd == "XREAD" {
+        let has_block = false
+        let block_ms: i64 = 0i64
+        let count_opt: Option<u64> = .None
+        let i: u64 = 1u64
+        while i < args.len() {
+            let tok = args[i].view_of()
+            if resp.bytes_eq_ascii_ci(tok, "COUNT") {
+                if i + 1u64 >= args.len() { return false }
+                let .Some(cv) = resp.parse_i64_strict(args[i + 1u64].view_of()) else { return false }
+                if cv < 0i64 { return false }
+                count_opt = .Some(cv.to_u64())
+                i = i + 2u64
+            } else if resp.bytes_eq_ascii_ci(tok, "BLOCK") {
+                if i + 1u64 >= args.len() { return false }
+                let .Some(bv) = resp.parse_i64_strict(args[i + 1u64].view_of()) else { return false }
+                if bv < 0i64 { return false }
+                has_block = true
+                block_ms = bv
+                i = i + 2u64
+            } else if resp.bytes_eq_ascii_ci(tok, "STREAMS") {
+                i = i + 1u64
+                break
+            } else {
+                return false
+            }
+        }
+        if !has_block { return false }
+        let rem = args.len() - i
+        if rem < 2u64 || (rem % 2u64) != 0u64 { return false }
+        let half = rem / 2u64
+        let keys = Vec.with_capacity<std.bytes.Bytes>(half)
+        let sids = Vec.with_capacity<store.StreamId>(half)
+        for k in 0u64..half {
+            let kb = args[i + k]
+            let idb = args[i + half + k].view_of()
+            keys.push(kb.clone())
+            if idb.len() == 1u64 && idb[0] == 36u8 {
+                let .Some(lid) = st.stream_last_id(db, store.Key.from_slice(kb.view_of()), now_ms) else {
+                    resp.encode_error(mut slots[sidx].tx, "WRONGTYPE Operation against a key holding the wrong kind of value")
+                    return true
+                }
+                sids.push(lid)
+            } else {
+                let .Some(pid) = store.parse_stream_id_exact(idb) else { return false }
+                sids.push(pid)
+            }
+        }
+        let has_dl = block_ms > 0i64
+        let dl_ms = if has_dl { now_ms + block_ms } else { 0i64 }
+        block_seq = block_seq + 1u64
+        waiter_opt = .Some(BlockedWaiter {
+            seq: block_seq
+            kind: .XRead
+            db
+            keys: move keys
+            dst_key: std.bytes.Bytes.new()
+            src_side: .Left
+            dst_side: .Left
+            max_side: false
+            count: 1u64
+            has_deadline: has_dl
+            deadline_ms: dl_ms
+            stream_ids: move sids
+            stream_count: count_opt
+        })
     }
 
     let .Some(w) = waiter_opt else { return false }
@@ -387,14 +502,15 @@ priv fn wake_blocked_waiters(
     now_ms: i64,
 ) -> bool needs { std.sys.Net, std.sys.Poll } {
     let any_pending_rx = false
+    let min_seq: u64 = 0u64
     loop {
-        // Pick the earliest-blocked (lowest seq) waiting client whose key can now be satisfied
+        // Pick the earliest-blocked (lowest seq >= min_seq) waiting client whose key can now be satisfied
         let best_idx: Option<u64> = .None
         let best_seq: u64 = 18_446_744_073_709_551_615u64
         for i in 0u64..slots.len() {
             if !slots[i].active || slots[i].closing { continue }
             if slots[i].blocked is .Some(w) {
-                if w.seq < best_seq {
+                if w.seq >= min_seq && w.seq < best_seq {
                     // Check if any watched key exists (cheap pre-check)
                     let ready = for k in w.keys {
                         if st.exists_key(w.db, store.Key.from_slice(k.view_of()), now_ms) {
@@ -411,6 +527,7 @@ priv fn wake_blocked_waiters(
             }
         }
         let .Some(idx) = best_idx else { break }
+        min_seq = best_seq + 1u64
         let taken = std.mem.replace(mut slots[idx].blocked, .None)
         let .Some(w) = taken else { break }
         let proto = slots[idx].session.proto

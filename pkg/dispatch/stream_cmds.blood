@@ -1,0 +1,717 @@
+/// Streams & Consumer Groups command handlers (`XADD`, `XLEN`, `XRANGE`, `XREVRANGE`,
+/// `XDEL`, `XTRIM`, `XSETID`, `XREAD`, `XGROUP`, `XREADGROUP`, `XACK`, `XPENDING`, `XCLAIM`, `XAUTOCLAIM`, `XINFO`).
+namespace dispatch
+
+priv fn encode_stream_entry(mut out: std.bytes.Bytes, e: store.StreamEntry) {
+    resp.encode_array_header(mut out, 2u64)
+    resp.encode_bulk_str(mut out, store.stream_id_format(e.id))
+    resp.encode_array_header(mut out, e.fields.len() * 2u64)
+    for pair in e.fields {
+        resp.encode_bulk_slice(mut out, pair.0.view_of())
+        resp.encode_bulk_slice(mut out, pair.1.view_of())
+    }
+}
+
+priv fn encode_stream_entries(mut out: std.bytes.Bytes, entries: [store.StreamEntry]) {
+    resp.encode_array_header(mut out, entries.len())
+    for e in entries {
+        encode_stream_entry(mut out, e)
+    }
+}
+
+priv fn encode_xread_result(
+    mut out: std.bytes.Bytes,
+    streams: [(std.bytes.Bytes, Vec<store.StreamEntry>)],
+    proto: resp.Protocol,
+) {
+    if streams.len() == 0u64 {
+        resp.encode_null_array(mut out, proto)
+        return
+    }
+    if proto == .Resp3 {
+        resp.encode_map_header(mut out, streams.len())
+        for pair in streams {
+            resp.encode_bulk_slice(mut out, pair.0.view_of())
+            encode_stream_entries(mut out, pair.1.view_of())
+        }
+    } else {
+        resp.encode_array_header(mut out, streams.len())
+        for pair in streams {
+            resp.encode_array_header(mut out, 2u64)
+            resp.encode_bulk_slice(mut out, pair.0.view_of())
+            encode_stream_entries(mut out, pair.1.view_of())
+        }
+    }
+}
+
+priv fn handle_xadd(
+    mut st: store.Store,
+    sess: Session,
+    args: [std.bytes.Bytes],
+    now_ms: i64,
+    mut out: std.bytes.Bytes,
+) {
+    if args.len() < 5u64 { err_arity(mut out, "xadd"); return }
+    let nomkstream = false
+    let maxlen: Option<u64> = .None
+    let minid: Option<store.StreamId> = .None
+    let i: u64 = 2u64
+    while i < args.len() {
+        let tok = args[i].view_of()
+        if resp.bytes_eq_ascii_ci(tok, "NOMKSTREAM") {
+            nomkstream = true
+            i = i + 1u64
+        } else if resp.bytes_eq_ascii_ci(tok, "MAXLEN") {
+            i = i + 1u64
+            if i < args.len() && (resp.bytes_eq_ascii_ci(args[i].view_of(), "=") || resp.bytes_eq_ascii_ci(args[i].view_of(), "~")) {
+                i = i + 1u64
+            }
+            if i >= args.len() { err_syntax(mut out); return }
+            let .Some(ml) = resp.parse_i64_strict(args[i].view_of()) else { err_not_int(mut out); return }
+            if ml < 0i64 { resp.encode_error(mut out, "ERR The MAXLEN argument must be >= 0."); return }
+            maxlen = .Some(ml.to_u64())
+            i = i + 1u64
+            if i + 1u64 < args.len() && resp.bytes_eq_ascii_ci(args[i].view_of(), "LIMIT") {
+                i = i + 2u64
+            }
+        } else if resp.bytes_eq_ascii_ci(tok, "MINID") {
+            i = i + 1u64
+            if i < args.len() && (resp.bytes_eq_ascii_ci(args[i].view_of(), "=") || resp.bytes_eq_ascii_ci(args[i].view_of(), "~")) {
+                i = i + 1u64
+            }
+            if i >= args.len() { err_syntax(mut out); return }
+            let .Some(mid) = store.parse_stream_id_exact(args[i].view_of()) else {
+                resp.encode_error(mut out, "ERR Invalid stream ID specified as stream command argument")
+                return
+            }
+            minid = .Some(mid)
+            i = i + 1u64
+            if i + 1u64 < args.len() && resp.bytes_eq_ascii_ci(args[i].view_of(), "LIMIT") {
+                i = i + 2u64
+            }
+        } else {
+            break
+        }
+    }
+    if i >= args.len() { err_arity(mut out, "xadd"); return }
+    let .Some(spec) = store.parse_xadd_id_spec(args[i].view_of()) else {
+        resp.encode_error(mut out, "ERR Invalid stream ID specified as stream command argument")
+        return
+    }
+    i = i + 1u64
+    let rem = args.len() - i
+    if rem == 0u64 || (rem % 2u64) != 0u64 {
+        err_arity(mut out, "xadd")
+        return
+    }
+    let fields: Vec<(std.bytes.Bytes, std.bytes.Bytes)> = Vec.with_capacity(rem / 2u64)
+    while i + 1u64 < args.len() {
+        fields.push((args[i].clone(), args[i + 1u64].clone()))
+        i = i + 2u64
+    }
+    match st.xadd(sess.db, store.Key.from_slice(args[1].view_of()), spec, move fields, nomkstream, maxlen, minid, now_ms) {
+        .Ok { id } => resp.encode_bulk_str(mut out, store.stream_id_format(id))
+        .NoMkStream => resp.encode_null(mut out, sess.proto)
+        .WrongType => err_wrongtype(mut out)
+        .ZeroId => resp.encode_error(mut out, "ERR The ID specified in XADD must be greater than 0-0")
+        .NotGreater => resp.encode_error(mut out, "ERR The ID specified in XADD is equal or smaller than the target stream top item")
+        .Overflow => resp.encode_error(mut out, "ERR The stream has exhausted the last possible ID, unable to add more items")
+    }
+}
+
+priv fn handle_xlen(mut st: store.Store, sess: Session, args: [std.bytes.Bytes], now_ms: i64, mut out: std.bytes.Bytes) {
+    if args.len() != 2u64 { err_arity(mut out, "xlen"); return }
+    match st.xlen(sess.db, store.Key.from_slice(args[1].view_of()), now_ms) {
+        .Ok { value } => resp.encode_int(mut out, value)
+        .WrongType => err_wrongtype(mut out)
+        _ => resp.encode_int(mut out, 0i64)
+    }
+}
+
+priv fn handle_xrange(
+    mut st: store.Store,
+    sess: Session,
+    args: [std.bytes.Bytes],
+    rev: bool,
+    now_ms: i64,
+    mut out: std.bytes.Bytes,
+) {
+    if args.len() != 4u64 && args.len() != 6u64 {
+        err_arity(mut out, if rev { "xrevrange" } else { "xrange" })
+        return
+    }
+    let start_b = if rev {
+        store.parse_stream_bound(args[3].view_of(), false)
+    } else {
+        store.parse_stream_bound(args[2].view_of(), false)
+    }
+    let end_b = if rev {
+        store.parse_stream_bound(args[2].view_of(), true)
+    } else {
+        store.parse_stream_bound(args[3].view_of(), true)
+    }
+    let .Some(sb) = start_b else { resp.encode_error(mut out, "ERR Invalid stream ID specified as stream command argument"); return }
+    let .Some(eb) = end_b else { resp.encode_error(mut out, "ERR Invalid stream ID specified as stream command argument"); return }
+    let count: Option<u64> = if args.len() == 6u64 {
+        if !resp.bytes_eq_ascii_ci(args[4].view_of(), "COUNT") { err_syntax(mut out); return }
+        let .Some(cv) = resp.parse_i64_strict(args[5].view_of()) else { err_not_int(mut out); return }
+        if cv < 0i64 { err_syntax(mut out); return }
+        .Some(cv.to_u64())
+    } else {
+        .None
+    }
+    match st.xrange(sess.db, store.Key.from_slice(args[1].view_of()), sb, eb, count, rev, now_ms) {
+        .WrongType => err_wrongtype(mut out)
+        .Ok { entries } => encode_stream_entries(mut out, entries.view_of())
+    }
+}
+
+priv fn handle_xdel(mut st: store.Store, sess: Session, args: [std.bytes.Bytes], now_ms: i64, mut out: std.bytes.Bytes) {
+    if args.len() < 3u64 { err_arity(mut out, "xdel"); return }
+    let ids: Vec<store.StreamId> = Vec.with_capacity(args.len() - 2u64)
+    for i in 2u64..args.len() {
+        let .Some(id) = store.parse_stream_id_exact(args[i].view_of()) else {
+            resp.encode_error(mut out, "ERR Invalid stream ID specified as stream command argument")
+            return
+        }
+        ids.push(id)
+    }
+    match st.xdel(sess.db, store.Key.from_slice(args[1].view_of()), ids.view_of(), now_ms) {
+        .WrongType => err_wrongtype(mut out)
+        .Ok { value } => resp.encode_int(mut out, value)
+        _ => resp.encode_int(mut out, 0i64)
+    }
+}
+
+priv fn handle_xtrim(mut st: store.Store, sess: Session, args: [std.bytes.Bytes], now_ms: i64, mut out: std.bytes.Bytes) {
+    if args.len() < 4u64 { err_arity(mut out, "xtrim"); return }
+    let maxlen: Option<u64> = .None
+    let minid: Option<store.StreamId> = .None
+    let i: u64 = 2u64
+    let is_maxlen = resp.bytes_eq_ascii_ci(args[i].view_of(), "MAXLEN")
+    let is_minid = resp.bytes_eq_ascii_ci(args[i].view_of(), "MINID")
+    if !is_maxlen && !is_minid { err_syntax(mut out); return }
+    i = i + 1u64
+    if i < args.len() && (resp.bytes_eq_ascii_ci(args[i].view_of(), "=") || resp.bytes_eq_ascii_ci(args[i].view_of(), "~")) {
+        i = i + 1u64
+    }
+    if i >= args.len() { err_syntax(mut out); return }
+    if is_maxlen {
+        let .Some(ml) = resp.parse_i64_strict(args[i].view_of()) else { err_not_int(mut out); return }
+        if ml < 0i64 { resp.encode_error(mut out, "ERR The MAXLEN argument must be >= 0."); return }
+        maxlen = .Some(ml.to_u64())
+    } else {
+        let .Some(mid) = store.parse_stream_id_exact(args[i].view_of()) else {
+            resp.encode_error(mut out, "ERR Invalid stream ID specified as stream command argument")
+            return
+        }
+        minid = .Some(mid)
+    }
+    match st.xtrim(sess.db, store.Key.from_slice(args[1].view_of()), maxlen, minid, now_ms) {
+        .WrongType => err_wrongtype(mut out)
+        .Ok { value } => resp.encode_int(mut out, value)
+        _ => resp.encode_int(mut out, 0i64)
+    }
+}
+
+priv fn handle_xsetid(mut st: store.Store, sess: Session, args: [std.bytes.Bytes], now_ms: i64, mut out: std.bytes.Bytes) {
+    if args.len() < 3u64 { err_arity(mut out, "xsetid"); return }
+    let .Some(lid) = store.parse_stream_id_exact(args[2].view_of()) else {
+        resp.encode_error(mut out, "ERR Invalid stream ID specified as stream command argument")
+        return
+    }
+    let entries_added: Option<u64> = .None
+    let max_deleted: Option<store.StreamId> = .None
+    let i: u64 = 3u64
+    while i < args.len() {
+        if resp.bytes_eq_ascii_ci(args[i].view_of(), "ENTRIESADDED") && i + 1u64 < args.len() {
+            let .Some(v) = resp.parse_i64_strict(args[i + 1u64].view_of()) else { err_not_int(mut out); return }
+            if v < 0i64 { err_syntax(mut out); return }
+            entries_added = .Some(v.to_u64())
+            i = i + 2u64
+        } else if resp.bytes_eq_ascii_ci(args[i].view_of(), "MAXDELETEDID") && i + 1u64 < args.len() {
+            let .Some(md) = store.parse_stream_id_exact(args[i + 1u64].view_of()) else { err_syntax(mut out); return }
+            max_deleted = .Some(md)
+            i = i + 2u64
+        } else {
+            err_syntax(mut out)
+            return
+        }
+    }
+    match st.xsetid(sess.db, store.Key.from_slice(args[1].view_of()), lid, entries_added, max_deleted, now_ms) {
+        .Ok => resp.encode_ok(mut out)
+        .NoKey => resp.encode_error(mut out, "ERR no such key")
+        .WrongType => err_wrongtype(mut out)
+        .InvalidId => resp.encode_error(mut out, "ERR The ID specified in XSETID is smaller than the target stream top item")
+        _ => err_syntax(mut out)
+    }
+}
+
+priv fn handle_xread(mut st: store.Store, sess: Session, args: [std.bytes.Bytes], now_ms: i64, mut out: std.bytes.Bytes) {
+    if args.len() < 4u64 { err_arity(mut out, "xread"); return }
+    let count: Option<u64> = .None
+    let i: u64 = 1u64
+    while i < args.len() {
+        let tok = args[i].view_of()
+        if resp.bytes_eq_ascii_ci(tok, "COUNT") {
+            if i + 1u64 >= args.len() { err_syntax(mut out); return }
+            let .Some(cv) = resp.parse_i64_strict(args[i + 1u64].view_of()) else { err_not_int(mut out); return }
+            if cv < 0i64 { err_syntax(mut out); return }
+            count = .Some(cv.to_u64())
+            i = i + 2u64
+        } else if resp.bytes_eq_ascii_ci(tok, "BLOCK") {
+            if i + 1u64 >= args.len() { err_syntax(mut out); return }
+            let .Some(bv) = resp.parse_i64_strict(args[i + 1u64].view_of()) else { err_not_int(mut out); return }
+            if bv < 0i64 { resp.encode_error(mut out, "ERR timeout is negative"); return }
+            i = i + 2u64
+        } else if resp.bytes_eq_ascii_ci(tok, "STREAMS") {
+            i = i + 1u64
+            break
+        } else {
+            err_syntax(mut out)
+            return
+        }
+    }
+    let rem = args.len() - i
+    if rem < 2u64 || (rem % 2u64) != 0u64 {
+        resp.encode_error(mut out, "ERR Unbalanced 'xread' list of streams: for each stream key an ID or '$' must be specified.")
+        return
+    }
+    let half = rem / 2u64
+    let keys: Vec<std.bytes.Bytes> = Vec.with_capacity(half)
+    let after_ids: Vec<store.StreamId> = Vec.with_capacity(half)
+    for k in 0u64..half {
+        let kb = args[i + k]
+        let idb = args[i + half + k].view_of()
+        keys.push(kb.clone())
+        if idb.len() == 1u64 && idb[0] == 36u8 {
+            let .Some(lid) = st.stream_last_id(sess.db, store.Key.from_slice(kb.view_of()), now_ms) else {
+                err_wrongtype(mut out)
+                return
+            }
+            after_ids.push(lid)
+        } else {
+            let .Some(pid) = store.parse_stream_id_exact(idb) else {
+                resp.encode_error(mut out, "ERR Invalid stream ID specified as stream command argument")
+                return
+            }
+            after_ids.push(pid)
+        }
+    }
+    match st.xread(sess.db, keys.view_of(), after_ids.view_of(), count, now_ms) {
+        .WrongType => err_wrongtype(mut out)
+        .Ok { streams } => encode_xread_result(mut out, streams.view_of(), sess.proto)
+        .NoGroup => resp.encode_null_array(mut out, sess.proto)
+    }
+}
+
+priv fn handle_xgroup(mut st: store.Store, sess: Session, args: [std.bytes.Bytes], now_ms: i64, mut out: std.bytes.Bytes) {
+    if args.len() < 2u64 { err_arity(mut out, "xgroup"); return }
+    let sub = resp.bytes_to_ascii_upper(args[1].view_of())
+    if sub == "CREATE" {
+        if args.len() < 5u64 { err_arity(mut out, "xgroup|create"); return }
+        let id_raw = args[4].view_of()
+        let use_dollar = id_raw.len() == 1u64 && id_raw[0] == 36u8
+        let exact_id = if use_dollar {
+            store.stream_id_zero()
+        } else {
+            let .Some(pid) = store.parse_stream_id_exact(id_raw) else {
+                resp.encode_error(mut out, "ERR Invalid stream ID specified as stream command argument")
+                return
+            }
+            pid
+        }
+        let mkstream = false
+        let entries_read: Option<u64> = .None
+        let i: u64 = 5u64
+        while i < args.len() {
+            if resp.bytes_eq_ascii_ci(args[i].view_of(), "MKSTREAM") {
+                mkstream = true
+                i = i + 1u64
+            } else if resp.bytes_eq_ascii_ci(args[i].view_of(), "ENTRIESREAD") && i + 1u64 < args.len() {
+                let .Some(er) = resp.parse_i64_strict(args[i + 1u64].view_of()) else { err_not_int(mut out); return }
+                if er >= 0i64 { entries_read = .Some(er.to_u64()) }
+                i = i + 2u64
+            } else {
+                err_syntax(mut out)
+                return
+            }
+        }
+        match st.xgroup_create(
+            sess.db,
+            store.Key.from_slice(args[2].view_of()),
+            args[3].view_of(),
+            store.XGroupCreateOptions { use_dollar: use_dollar, exact_id: exact_id, mkstream: mkstream, entries_read: entries_read },
+            now_ms,
+        ) {
+            .Ok => resp.encode_ok(mut out)
+            .NoKey => resp.encode_error(mut out, "ERR The XGROUP subcommand requires the key to exist. Note that for CREATE you may want to use the MKSTREAM option to create an empty stream automatically.")
+            .BusyGroup => resp.encode_error(mut out, "BUSYGROUP Consumer Group name already exists")
+            .WrongType => err_wrongtype(mut out)
+            _ => err_syntax(mut out)
+        }
+    } else if sub == "DESTROY" {
+        if args.len() != 4u64 { err_arity(mut out, "xgroup|destroy"); return }
+        match st.xgroup_destroy(sess.db, store.Key.from_slice(args[2].view_of()), args[3].view_of(), now_ms) {
+            .Ok { value } => resp.encode_int(mut out, value)
+            .WrongType => err_wrongtype(mut out)
+            _ => resp.encode_int(mut out, 0i64)
+        }
+    } else if sub == "SETID" {
+        if args.len() < 5u64 { err_arity(mut out, "xgroup|setid"); return }
+        let id_raw = args[4].view_of()
+        let use_dollar = id_raw.len() == 1u64 && id_raw[0] == 36u8
+        let exact_id = if use_dollar {
+            store.stream_id_zero()
+        } else {
+            let .Some(pid) = store.parse_stream_id_exact(id_raw) else {
+                resp.encode_error(mut out, "ERR Invalid stream ID specified as stream command argument")
+                return
+            }
+            pid
+        }
+        let entries_read: Option<u64> = .None
+        if args.len() == 7u64 && resp.bytes_eq_ascii_ci(args[5].view_of(), "ENTRIESREAD") {
+            let .Some(er) = resp.parse_i64_strict(args[6].view_of()) else { err_not_int(mut out); return }
+            if er >= 0i64 { entries_read = .Some(er.to_u64()) }
+        }
+        match st.xgroup_setid(sess.db, store.Key.from_slice(args[2].view_of()), args[3].view_of(), use_dollar, exact_id, entries_read, now_ms) {
+            .Ok => resp.encode_ok(mut out)
+            .NoKey => resp.encode_error(mut out, "ERR The XGROUP subcommand requires the key to exist.")
+            .NoGroup => resp.encode_error(mut out, "NOGROUP No such consumer group")
+            .WrongType => err_wrongtype(mut out)
+            _ => err_syntax(mut out)
+        }
+    } else if sub == "CREATECONSUMER" {
+        if args.len() != 5u64 { err_arity(mut out, "xgroup|createconsumer"); return }
+        match st.xgroup_createconsumer(sess.db, store.Key.from_slice(args[2].view_of()), args[3].view_of(), args[4].view_of(), now_ms) {
+            .Ok { value } => resp.encode_int(mut out, value)
+            .NoKey => resp.encode_error(mut out, "ERR The XGROUP subcommand requires the key to exist.")
+            .NoGroup => resp.encode_error(mut out, "NOGROUP No such consumer group")
+            .WrongType => err_wrongtype(mut out)
+        }
+    } else if sub == "DELCONSUMER" {
+        if args.len() != 5u64 { err_arity(mut out, "xgroup|delconsumer"); return }
+        match st.xgroup_delconsumer(sess.db, store.Key.from_slice(args[2].view_of()), args[3].view_of(), args[4].view_of(), now_ms) {
+            .Ok { value } => resp.encode_int(mut out, value)
+            .NoKey => resp.encode_error(mut out, "ERR The XGROUP subcommand requires the key to exist.")
+            .NoGroup => resp.encode_error(mut out, "NOGROUP No such consumer group")
+            .WrongType => err_wrongtype(mut out)
+        }
+    } else {
+        resp.encode_error(mut out, "ERR unknown subcommand '${sub}' for 'xgroup'")
+    }
+}
+
+priv fn handle_xreadgroup(mut st: store.Store, sess: Session, args: [std.bytes.Bytes], now_ms: i64, mut out: std.bytes.Bytes) {
+    if args.len() < 7u64 { err_arity(mut out, "xreadgroup"); return }
+    if !resp.bytes_eq_ascii_ci(args[1].view_of(), "GROUP") { err_syntax(mut out); return }
+    let group_name = args[2].view_of()
+    let consumer = args[3].view_of()
+    let count: Option<u64> = .None
+    let noack = false
+    let i: u64 = 4u64
+    while i < args.len() {
+        let tok = args[i].view_of()
+        if resp.bytes_eq_ascii_ci(tok, "COUNT") {
+            if i + 1u64 >= args.len() { err_syntax(mut out); return }
+            let .Some(cv) = resp.parse_i64_strict(args[i + 1u64].view_of()) else { err_not_int(mut out); return }
+            if cv < 0i64 { err_syntax(mut out); return }
+            count = .Some(cv.to_u64())
+            i = i + 2u64
+        } else if resp.bytes_eq_ascii_ci(tok, "BLOCK") {
+            if i + 1u64 >= args.len() { err_syntax(mut out); return }
+            let .Some(bv) = resp.parse_i64_strict(args[i + 1u64].view_of()) else { err_not_int(mut out); return }
+            if bv < 0i64 { resp.encode_error(mut out, "ERR timeout is negative"); return }
+            i = i + 2u64
+        } else if resp.bytes_eq_ascii_ci(tok, "NOACK") {
+            noack = true
+            i = i + 1u64
+        } else if resp.bytes_eq_ascii_ci(tok, "STREAMS") {
+            i = i + 1u64
+            break
+        } else {
+            err_syntax(mut out)
+            return
+        }
+    }
+    let rem = args.len() - i
+    if rem < 2u64 || (rem % 2u64) != 0u64 {
+        resp.encode_error(mut out, "ERR Unbalanced 'xreadgroup' list of streams")
+        return
+    }
+    let half = rem / 2u64
+    let keys: Vec<std.bytes.Bytes> = Vec.with_capacity(half)
+    let id_is_new: Vec<bool> = Vec.with_capacity(half)
+    let after_ids: Vec<store.StreamId> = Vec.with_capacity(half)
+    for k in 0u64..half {
+        keys.push(args[i + k].clone())
+        let idb = args[i + half + k].view_of()
+        if idb.len() == 1u64 && idb[0] == 62u8 {
+            id_is_new.push(true)
+            after_ids.push(store.stream_id_zero())
+        } else {
+            let .Some(pid) = store.parse_stream_id_exact(idb) else {
+                resp.encode_error(mut out, "ERR Invalid stream ID specified as stream command argument")
+                return
+            }
+            id_is_new.push(false)
+            after_ids.push(pid)
+        }
+    }
+    match st.xreadgroup(sess.db, group_name, consumer, keys.view_of(), id_is_new.view_of(), after_ids.view_of(), count, noack, now_ms) {
+        .WrongType => err_wrongtype(mut out)
+        .NoGroup => resp.encode_error(mut out, "NOGROUP No such key or consumer group")
+        .Ok { streams } => encode_xread_result(mut out, streams.view_of(), sess.proto)
+    }
+}
+
+priv fn handle_xack(mut st: store.Store, sess: Session, args: [std.bytes.Bytes], now_ms: i64, mut out: std.bytes.Bytes) {
+    if args.len() < 4u64 { err_arity(mut out, "xack"); return }
+    let ids: Vec<store.StreamId> = Vec.with_capacity(args.len() - 3u64)
+    for i in 3u64..args.len() {
+        let .Some(id) = store.parse_stream_id_exact(args[i].view_of()) else {
+            resp.encode_error(mut out, "ERR Invalid stream ID specified as stream command argument")
+            return
+        }
+        ids.push(id)
+    }
+    match st.xack(sess.db, store.Key.from_slice(args[1].view_of()), args[2].view_of(), ids.view_of(), now_ms) {
+        .WrongType => err_wrongtype(mut out)
+        .Ok { value } => resp.encode_int(mut out, value)
+        _ => resp.encode_int(mut out, 0i64)
+    }
+}
+
+priv fn handle_xpending(mut st: store.Store, sess: Session, args: [std.bytes.Bytes], now_ms: i64, mut out: std.bytes.Bytes) {
+    if args.len() < 3u64 { err_arity(mut out, "xpending"); return }
+    let key = store.Key.from_slice(args[1].view_of())
+    let group_name = args[2].view_of()
+    if args.len() == 3u64 {
+        match st.xpending_summary(sess.db, key, group_name, now_ms) {
+            .WrongType => err_wrongtype(mut out)
+            .NoGroup => resp.encode_error(mut out, "NOGROUP No such key or consumer group")
+            .Ok { summary } => {
+                resp.encode_array_header(mut out, 4u64)
+                resp.encode_int(mut out, summary.count.to_i64())
+                match summary.min_id {
+                    .Some(id) => resp.encode_bulk_str(mut out, store.stream_id_format(id))
+                    .None => resp.encode_null(mut out, sess.proto)
+                }
+                match summary.max_id {
+                    .Some(id) => resp.encode_bulk_str(mut out, store.stream_id_format(id))
+                    .None => resp.encode_null(mut out, sess.proto)
+                }
+                if summary.consumers.len() == 0u64 {
+                    resp.encode_null_array(mut out, sess.proto)
+                } else {
+                    resp.encode_array_header(mut out, summary.consumers.len())
+                    for c in summary.consumers {
+                        resp.encode_array_header(mut out, 2u64)
+                        resp.encode_bulk_slice(mut out, c.0.view_of())
+                        resp.encode_bulk_str(mut out, "${c.1}")
+                    }
+                }
+            }
+        }
+        return
+    }
+    let i: u64 = 3u64
+    let min_idle_ms: i64 = 0i64
+    if resp.bytes_eq_ascii_ci(args[i].view_of(), "IDLE") {
+        if i + 1u64 >= args.len() { err_syntax(mut out); return }
+        let .Some(im) = resp.parse_i64_strict(args[i + 1u64].view_of()) else { err_not_int(mut out); return }
+        min_idle_ms = im
+        i = i + 2u64
+    }
+    if i + 2u64 >= args.len() { err_syntax(mut out); return }
+    let .Some(sb) = store.parse_stream_bound(args[i].view_of(), false) else { err_syntax(mut out); return }
+    let .Some(eb) = store.parse_stream_bound(args[i + 1u64].view_of(), true) else { err_syntax(mut out); return }
+    let .Some(cv) = resp.parse_i64_strict(args[i + 2u64].view_of()) else { err_not_int(mut out); return }
+    let count: u64 = if cv <= 0i64 { 0u64 } else { cv.to_u64() }
+    let cfilter: Option<std.bytes.Bytes> = if i + 3u64 < args.len() { .Some(args[i + 3u64].clone()) } else { .None }
+    match st.xpending_range(sess.db, key, group_name, sb, eb, count, min_idle_ms, cfilter, now_ms) {
+        .WrongType => err_wrongtype(mut out)
+        .NoGroup => resp.encode_error(mut out, "NOGROUP No such key or consumer group")
+        .Ok { items } => {
+            resp.encode_array_header(mut out, items.len())
+            for pe in items {
+                resp.encode_array_header(mut out, 4u64)
+                resp.encode_bulk_str(mut out, store.stream_id_format(pe.id))
+                resp.encode_bulk_slice(mut out, pe.consumer.view_of())
+                let idle = if now_ms >= pe.delivery_ms { now_ms - pe.delivery_ms } else { 0i64 }
+                resp.encode_int(mut out, idle)
+                resp.encode_int(mut out, pe.delivery_count.to_i64())
+            }
+        }
+    }
+}
+
+priv fn handle_xclaim(mut st: store.Store, sess: Session, args: [std.bytes.Bytes], now_ms: i64, mut out: std.bytes.Bytes) {
+    if args.len() < 6u64 { err_arity(mut out, "xclaim"); return }
+    let .Some(min_idle) = resp.parse_i64_strict(args[4].view_of()) else { err_not_int(mut out); return }
+    let ids: Vec<store.StreamId> = []
+    let i: u64 = 5u64
+    let justid = false
+    let force = false
+    let ov_deliv: Option<i64> = .None
+    let ov_retry: Option<u64> = .None
+    while i < args.len() {
+        let tok = args[i].view_of()
+        if resp.bytes_eq_ascii_ci(tok, "JUSTID") { justid = true; i = i + 1u64 }
+        else if resp.bytes_eq_ascii_ci(tok, "FORCE") { force = true; i = i + 1u64 }
+        else if resp.bytes_eq_ascii_ci(tok, "IDLE") && i + 1u64 < args.len() {
+            let .Some(v) = resp.parse_i64_strict(args[i + 1u64].view_of()) else { err_not_int(mut out); return }
+            ov_deliv = .Some(now_ms - v)
+            i = i + 2u64
+        } else if resp.bytes_eq_ascii_ci(tok, "TIME") && i + 1u64 < args.len() {
+            let .Some(v) = resp.parse_i64_strict(args[i + 1u64].view_of()) else { err_not_int(mut out); return }
+            ov_deliv = .Some(v)
+            i = i + 2u64
+        } else if resp.bytes_eq_ascii_ci(tok, "RETRYCOUNT") && i + 1u64 < args.len() {
+            let .Some(v) = resp.parse_i64_strict(args[i + 1u64].view_of()) else { err_not_int(mut out); return }
+            if v < 0i64 { err_syntax(mut out); return }
+            ov_retry = .Some(v.to_u64())
+            i = i + 2u64
+        } else if resp.bytes_eq_ascii_ci(tok, "LASTID") && i + 1u64 < args.len() {
+            i = i + 2u64
+        } else {
+            let .Some(pid) = store.parse_stream_id_exact(tok) else { err_syntax(mut out); return }
+            ids.push(pid)
+            i = i + 1u64
+        }
+    }
+    match st.xclaim(
+        sess.db,
+        store.Key.from_slice(args[1].view_of()),
+        args[2].view_of(),
+        args[3].view_of(),
+        ids.view_of(),
+        store.XClaimOptions {
+            min_idle_ms: min_idle
+            justid: justid
+            force: force
+            override_delivery_ms: ov_deliv
+            override_retry: ov_retry
+        },
+        now_ms,
+    ) {
+        .WrongType => err_wrongtype(mut out)
+        .NoGroup => resp.encode_error(mut out, "NOGROUP No such key or consumer group")
+        .OkEntries { entries } => encode_stream_entries(mut out, entries.view_of())
+        .OkIds { ids: cids } => {
+            resp.encode_array_header(mut out, cids.len())
+            for id in cids { resp.encode_bulk_str(mut out, store.stream_id_format(id)) }
+        }
+    }
+}
+
+priv fn handle_xautoclaim(mut st: store.Store, sess: Session, args: [std.bytes.Bytes], now_ms: i64, mut out: std.bytes.Bytes) {
+    if args.len() < 6u64 { err_arity(mut out, "xautoclaim"); return }
+    let .Some(min_idle) = resp.parse_i64_strict(args[4].view_of()) else { err_not_int(mut out); return }
+    let .Some(start_id) = store.parse_stream_id_exact(args[5].view_of()) else {
+        resp.encode_error(mut out, "ERR Invalid stream ID specified as stream command argument")
+        return
+    }
+    let count: u64 = 100u64
+    let justid = false
+    let i: u64 = 6u64
+    while i < args.len() {
+        if resp.bytes_eq_ascii_ci(args[i].view_of(), "COUNT") && i + 1u64 < args.len() {
+            let .Some(cv) = resp.parse_i64_strict(args[i + 1u64].view_of()) else { err_not_int(mut out); return }
+            if cv <= 0i64 { resp.encode_error(mut out, "ERR COUNT must be > 0"); return }
+            count = cv.to_u64()
+            i = i + 2u64
+        } else if resp.bytes_eq_ascii_ci(args[i].view_of(), "JUSTID") {
+            justid = true
+            i = i + 1u64
+        } else {
+            err_syntax(mut out)
+            return
+        }
+    }
+    match st.xautoclaim(
+        sess.db, store.Key.from_slice(args[1].view_of()), args[2].view_of(), args[3].view_of(),
+        min_idle, start_id, count, justid, now_ms,
+    ) {
+        .WrongType => err_wrongtype(mut out)
+        .NoGroup => resp.encode_error(mut out, "NOGROUP No such key or consumer group")
+        .Ok { next_id, entries, ids, deleted } => {
+            resp.encode_array_header(mut out, 3u64)
+            resp.encode_bulk_str(mut out, store.stream_id_format(next_id))
+            if justid {
+                resp.encode_array_header(mut out, ids.len())
+                for id in ids { resp.encode_bulk_str(mut out, store.stream_id_format(id)) }
+            } else {
+                encode_stream_entries(mut out, entries.view_of())
+            }
+            resp.encode_array_header(mut out, deleted.len())
+            for d in deleted { resp.encode_bulk_str(mut out, store.stream_id_format(d)) }
+        }
+    }
+}
+
+priv fn handle_xinfo(mut st: store.Store, sess: Session, args: [std.bytes.Bytes], now_ms: i64, mut out: std.bytes.Bytes) {
+    if args.len() < 3u64 { err_arity(mut out, "xinfo"); return }
+    let sub = resp.bytes_to_ascii_upper(args[1].view_of())
+    let key = store.Key.from_slice(args[2].view_of())
+    if sub == "STREAM" {
+        match st.xinfo_stream(sess.db, key, now_ms) {
+            .WrongType => err_wrongtype(mut out)
+            .NoKey => resp.encode_error(mut out, "ERR no such key")
+            .Ok { data } => {
+                if sess.proto == .Resp3 { resp.encode_map_header(mut out, 7u64) } else { resp.encode_array_header(mut out, 14u64) }
+                resp.encode_bulk_str(mut out, "length"); resp.encode_int(mut out, data.length.to_i64())
+                resp.encode_bulk_str(mut out, "groups"); resp.encode_int(mut out, data.groups.to_i64())
+                resp.encode_bulk_str(mut out, "last-generated-id"); resp.encode_bulk_str(mut out, store.stream_id_format(data.last_id))
+                resp.encode_bulk_str(mut out, "max-deleted-entry-id"); resp.encode_bulk_str(mut out, store.stream_id_format(data.max_deleted_id))
+                resp.encode_bulk_str(mut out, "entries-added"); resp.encode_int(mut out, data.entries_added.to_i64())
+                resp.encode_bulk_str(mut out, "first-entry")
+                match data.first_entry {
+                    .Some(fe) => encode_stream_entry(mut out, fe)
+                    .None => resp.encode_null_array(mut out, sess.proto)
+                }
+                resp.encode_bulk_str(mut out, "last-entry")
+                match data.last_entry {
+                    .Some(le) => encode_stream_entry(mut out, le)
+                    .None => resp.encode_null_array(mut out, sess.proto)
+                }
+            }
+        }
+    } else if sub == "GROUPS" {
+        match st.xinfo_groups(sess.db, key, now_ms) {
+            .WrongType => err_wrongtype(mut out)
+            .NoKey => resp.encode_error(mut out, "ERR no such key")
+            .Ok { groups } => {
+                resp.encode_array_header(mut out, groups.len())
+                for g in groups {
+                    if sess.proto == .Resp3 { resp.encode_map_header(mut out, 6u64) } else { resp.encode_array_header(mut out, 12u64) }
+                    resp.encode_bulk_str(mut out, "name"); resp.encode_bulk_slice(mut out, g.name.view_of())
+                    resp.encode_bulk_str(mut out, "consumers"); resp.encode_int(mut out, g.consumers.to_i64())
+                    resp.encode_bulk_str(mut out, "pending"); resp.encode_int(mut out, g.pending.to_i64())
+                    resp.encode_bulk_str(mut out, "last-delivered-id"); resp.encode_bulk_str(mut out, store.stream_id_format(g.last_delivered))
+                    resp.encode_bulk_str(mut out, "entries-read"); resp.encode_int(mut out, g.entries_read.to_i64())
+                    resp.encode_bulk_str(mut out, "lag"); resp.encode_int(mut out, g.lag.to_i64())
+                }
+            }
+        }
+    } else if sub == "CONSUMERS" {
+        if args.len() != 4u64 { err_arity(mut out, "xinfo|consumers"); return }
+        match st.xinfo_consumers(sess.db, key, args[3].view_of(), now_ms) {
+            .WrongType => err_wrongtype(mut out)
+            .NoKey => resp.encode_error(mut out, "ERR no such key")
+            .NoGroup => resp.encode_error(mut out, "NOGROUP No such consumer group")
+            .Ok { consumers } => {
+                resp.encode_array_header(mut out, consumers.len())
+                for c in consumers {
+                    if sess.proto == .Resp3 { resp.encode_map_header(mut out, 3u64) } else { resp.encode_array_header(mut out, 6u64) }
+                    resp.encode_bulk_str(mut out, "name"); resp.encode_bulk_slice(mut out, c.name.view_of())
+                    resp.encode_bulk_str(mut out, "pending"); resp.encode_int(mut out, c.pending.to_i64())
+                    resp.encode_bulk_str(mut out, "idle"); resp.encode_int(mut out, c.idle_ms)
+                }
+            }
+        }
+    } else {
+        resp.encode_error(mut out, "ERR unknown subcommand '${sub}' for 'xinfo'")
+    }
+}

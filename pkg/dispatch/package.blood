@@ -6,5 +6,6 @@ Package {
     deps: [
         Dep { name: "resp" }
         Dep { name: "store", caps: [.Clock] }
+        Dep { name: "lua", source: .Blood }
     ]
 }
