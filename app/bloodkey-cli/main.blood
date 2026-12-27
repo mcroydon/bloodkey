@@ -1,2 +1,298 @@
+/// bloodkey-cli — Valkey/RESP2/RESP3 CLI client powered by Blood's first-party `redis` package.
 namespace bloodkey_cli
-pub fn main() -> u8 { 0u8 }
+
+priv fn out_str(s: str) needs { std.sys.Stdio } {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_str(s)
+    let _ = try { std.sys.Stdio.write_out(b.view_of())?; true } catch { _ => false }
+}
+
+priv fn out_ln(s: str) needs { std.sys.Stdio } {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 1u64)
+    b.push_str(s)
+    b.push_byte(10u8)
+    let _ = try { std.sys.Stdio.write_out(b.view_of())?; true } catch { _ => false }
+}
+
+priv fn print_help() needs { std.sys.Stdio } {
+    out_ln("bloodkey-cli 0.1.0 (powered by Blood pkg/redis)")
+    out_ln("")
+    out_ln("Usage: bloodkey-cli [OPTIONS] [COMMAND [ARGS...]]")
+    out_ln("")
+    out_ln("Options:")
+    out_ln("  -h, --host <HOST>    Server host (default: 127.0.0.1)")
+    out_ln("  -p, --port <PORT>    Server port (default: 6379)")
+    out_ln("  -a, --auth <PASS>    Password for AUTH / HELLO")
+    out_ln("  -n, --db <INDEX>     Database index (default: 0)")
+    out_ln("  -2, --resp2          Use RESP2 protocol")
+    out_ln("  -3, --resp3          Use RESP3 protocol (default)")
+    out_ln("      --help           Print help and exit")
+}
+
+priv fn parse_u64(s: str) -> Option<u64> {
+    if s.len() == 0u64 { return .None }
+    let acc: u64 = 0u64
+    for i in 0u64..s.len() {
+        let c = s.byte(i)
+        if c < 48u8 || c > 57u8 { return .None }
+        let d = (c - 48u8).to_u64()
+        if acc > (18_446_744_073_709_551_615u64 - d) / 10u64 { return .None }
+        acc = acc * 10u64 + d
+    }
+    .Some(acc)
+}
+
+priv fn print_value(v: redis.Value, indent: str) needs { std.sys.Stdio } {
+    match v {
+        .Null => out_ln("${indent}(nil)")
+        .SimpleString(s) => out_ln("${indent}${s}")
+        .SimpleError(e) => out_ln("${indent}(error) ${e.code()} ${e.message()}")
+        .BulkError(e) => out_ln("${indent}(error) ${e.code()} ${e.message()}")
+        .Int(n) => out_ln("${indent}(integer) ${n}")
+        .Bool(b) => out_ln("${indent}(bool) ${b}")
+        .Double(d) => out_ln("${indent}(double) ${d}")
+        .BigNumber(s) => out_ln("${indent}(bignumber) ${s}")
+        .Bulk(bytes) => {
+            let text = std.text.from_utf8_lossy(bytes.view_of())
+            out_ln("${indent}\"${text}\"")
+        }
+        .Verbatim(vs) => {
+            out_ln("${indent}${vs}")
+        }
+        .Array(items) => {
+            if items.len() == 0u64 {
+                out_ln("${indent}(empty array)")
+            } else {
+                for i in 0u64..items.len() {
+                    let idx = i + 1u64
+                    out_str("${indent}${idx}) ")
+                    print_value(items[i], "")
+                }
+            }
+        }
+        .Set(items) => {
+            if items.len() == 0u64 {
+                out_ln("${indent}(empty set)")
+            } else {
+                for i in 0u64..items.len() {
+                    let idx = i + 1u64
+                    out_str("${indent}${idx}~ ")
+                    print_value(items[i], "")
+                }
+            }
+        }
+        .Push(items) => {
+            for i in 0u64..items.len() {
+                let idx = i + 1u64
+                out_str("${indent}${idx}> ")
+                print_value(items[i], "")
+            }
+        }
+        .Map(entries) => {
+            if entries.len() == 0u64 {
+                out_ln("${indent}(empty map)")
+            } else {
+                for i in 0u64..entries.len() {
+                    let idx = i + 1u64
+                    out_str("${indent}${idx}# ")
+                    print_value(entries[i].key, "")
+                    print_value(entries[i].value, "${indent}   => ")
+                }
+            }
+        }
+        .Attributed(items) => {
+            for item in items {
+                print_value(item.value, indent)
+            }
+        }
+    }
+}
+
+priv fn split_repl_line(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    let n = line.len()
+    while i < n {
+        while i < n && (line.byte(i) == 32u8 || line.byte(i) == 9u8 || line.byte(i) == 13u8 || line.byte(i) == 10u8) {
+            i = i + 1u64
+        }
+        if i >= n { break }
+        let tok = std.bytes.Bytes.new()
+        let quote: u8 = 0u8
+        if line.byte(i) == 34u8 || line.byte(i) == 39u8 {
+            quote = line.byte(i)
+            i = i + 1u64
+        }
+        while i < n {
+            let c = line.byte(i)
+            if quote != 0u8 {
+                if c == quote {
+                    i = i + 1u64
+                    break
+                }
+                tok.push_byte(c)
+                i = i + 1u64
+            } else {
+                if c == 32u8 || c == 9u8 || c == 13u8 || c == 10u8 { break }
+                tok.push_byte(c)
+                i = i + 1u64
+            }
+        }
+        out.push(std.text.from_utf8_lossy(tok.view_of()))
+    }
+    out
+}
+
+pub fn run(args: Vec<str>) -> u8 needs {
+    std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots
+} {
+    let host = "127.0.0.1"
+    let port: u16 = 6379u16
+    let password = ""
+    let db: u32 = 0u32
+    let protocol = redis.Protocol.Resp3
+    let cmd_args: Vec<str> = []
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if cmd_args.len() == 0u64 && a == "--help" {
+            print_help()
+            return 0u8
+        } else if cmd_args.len() == 0u64 && (a == "-h" || a == "--host") {
+            if i + 1u64 >= args.len() { std.sys.Stdio.eprintln("bloodkey-cli: missing host"); return 2u8 }
+            host = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if cmd_args.len() == 0u64 && (a == "-p" || a == "--port") {
+            if i + 1u64 >= args.len() { std.sys.Stdio.eprintln("bloodkey-cli: missing port"); return 2u8 }
+            let .Some(pv) = parse_u64(args[i + 1u64]) else {
+                std.sys.Stdio.eprintln("bloodkey-cli: invalid port")
+                return 2u8
+            }
+            port = pv.to_u16()
+            i = i + 2u64
+        } else if cmd_args.len() == 0u64 && (a == "-a" || a == "--auth") {
+            if i + 1u64 >= args.len() { std.sys.Stdio.eprintln("bloodkey-cli: missing password"); return 2u8 }
+            password = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if cmd_args.len() == 0u64 && (a == "-n" || a == "--db") {
+            if i + 1u64 >= args.len() { std.sys.Stdio.eprintln("bloodkey-cli: missing db"); return 2u8 }
+            let .Some(dv) = parse_u64(args[i + 1u64]) else {
+                std.sys.Stdio.eprintln("bloodkey-cli: invalid db")
+                return 2u8
+            }
+            db = dv.to_u32()
+            i = i + 2u64
+        } else if cmd_args.len() == 0u64 && (a == "-2" || a == "--resp2") {
+            protocol = .Resp2
+            i = i + 1u64
+        } else if cmd_args.len() == 0u64 && (a == "-3" || a == "--resp3") {
+            protocol = .Resp3
+            i = i + 1u64
+        } else {
+            cmd_args.push(a.clone())
+            i = i + 1u64
+        }
+    }
+
+    let cfg = redis.Config {
+        host: host.clone()
+        port
+        password: password.clone()
+        db
+        protocol
+        client_name: "bloodkey-cli"
+        tls: .Disable
+    }
+    let client = try { redis.Client.connect(cfg)? } catch {
+        err => {
+            std.sys.Stdio.eprintln("bloodkey-cli: connect failed: ${err}")
+            return 1u8
+        }
+    }
+
+    if cmd_args.len() > 0u64 {
+        let rc = try {
+            let reply = client.cmd_strs(cmd_args.view_of())?
+            print_value(reply, "")
+            0u8
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("(error) ${err}")
+                1u8
+            }
+        }
+        client.close()
+        return rc
+    }
+
+    // Interactive REPL mode
+    let in_buf = std.bytes.Bytes.new()
+    loop {
+        out_str("${host}:${port}> ")
+        let got_line: Option<str> = loop {
+            let bv = in_buf.view_of()
+            let lf_pos: Option<u64> = .None
+            for k in 0u64..bv.len() {
+                if bv[k] == 10u8 {
+                    lf_pos = .Some(k)
+                    break
+                }
+            }
+            if lf_pos is .Some(pos) {
+                let line_str = std.text.from_utf8_lossy(bv[0u64..pos])
+                if pos + 1u64 >= in_buf.len() {
+                    in_buf.clear()
+                } else {
+                    in_buf.consume(pos + 1u64)
+                }
+                break .Some(line_str)
+            }
+            let n = try { std.sys.Stdio.read_in(mut in_buf)? } catch { _ => 0u64 }
+            if n == 0u64 {
+                if in_buf.len() > 0u64 {
+                    let rem = std.text.from_utf8_lossy(in_buf.view_of())
+                    in_buf.clear()
+                    break .Some(rem)
+                }
+                break .None
+            }
+        }
+        let .Some(line) = got_line else { break }
+        let parts = split_repl_line(line)
+        if parts.len() == 0u64 { continue }
+        let upper = resp.str_to_ascii_upper(parts[0])
+        if upper == "EXIT" || upper == "QUIT" {
+            let _ = try { let _ = client.cmd_strs(["QUIT"])?; true } catch { _ => false }
+            break
+        }
+        let _ = try {
+            let reply = client.cmd_strs(parts.view_of())?
+            print_value(reply, "")
+            true
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("(error) ${err}")
+                false
+            }
+        }
+        if client.is_closed() { break }
+    }
+    client.close()
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Dns.Live,
+        std.sys.SystemEnv,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Random.Live,
+        std.sys.SystemStdio,
+        std.sys.TlsRoots.Live,
+    } {
+        run(std.os.args())
+    }
+}

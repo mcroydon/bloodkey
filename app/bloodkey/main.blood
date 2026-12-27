@@ -1,2 +1,173 @@
+/// bloodkey — Pure-Blood Valkey-compatible in-memory data store server.
 namespace bloodkey
-pub fn main() -> u8 { 0u8 }
+
+priv fn out_ln(s: str) needs { std.sys.Stdio } {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 1u64)
+    b.push_str(s)
+    b.push_byte(10u8)
+    let _ = try { std.sys.Stdio.write_out(b.view_of())?; true } catch { _ => false }
+}
+
+priv fn print_help() needs { std.sys.Stdio } {
+    out_ln("bloodkey ${dispatch.SERVER_VERSION} (Valkey ${dispatch.VALKEY_COMPAT_VERSION} wire-compatible)")
+    out_ln("")
+    out_ln("Usage: bloodkey [OPTIONS]")
+    out_ln("")
+    out_ln("Options:")
+    out_ln("  -c, --config <PATH>       Config file (.toml, .yml, .yaml, .json, or .conf)")
+    out_ln("      --check-config        Validate configuration and exit")
+    out_ln("  -b, --bind <IP>           Bind IP address (default: 127.0.0.1)")
+    out_ln("  -p, --port <PORT>         Listen port (default: 6379)")
+    out_ln("      --databases <N>       Number of logical databases (default: 16)")
+    out_ln("      --requirepass <PASS>  Require password authentication")
+    out_ln("  -V, --version             Print version and exit")
+    out_ln("  -h, --help                Print help and exit")
+}
+
+priv fn parse_u64(s: str) -> Option<u64> {
+    if s.len() == 0u64 { return .None }
+    let acc: u64 = 0u64
+    for i in 0u64..s.len() {
+        let c = s.byte(i)
+        if c < 48u8 || c > 57u8 { return .None }
+        let d = (c - 48u8).to_u64()
+        if acc > (18_446_744_073_709_551_615u64 - d) / 10u64 { return .None }
+        acc = acc * 10u64 + d
+    }
+    .Some(acc)
+}
+
+pub fn run(args: Vec<str>) -> u8 needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio
+} {
+    let config_path: Option<str> = .None
+    let check_only = false
+    let override_bind: Option<str> = .None
+    let override_port: Option<u16> = .None
+    let override_dbs: Option<u32> = .None
+    let override_pass: Option<str> = .None
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "-h" || arg == "--help" {
+            print_help()
+            return 0u8
+        } else if arg == "-V" || arg == "--version" {
+            out_ln("bloodkey ${dispatch.SERVER_VERSION}")
+            return 0u8
+        } else if arg == "--check-config" {
+            check_only = true
+            i = i + 1u64
+        } else if arg == "-c" || arg == "--config" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("bloodkey: missing path after ${arg}")
+                return 2u8
+            }
+            config_path = .Some(args[i + 1u64].clone())
+            i = i + 2u64
+        } else if arg == "-b" || arg == "--bind" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("bloodkey: missing IP after ${arg}")
+                return 2u8
+            }
+            override_bind = .Some(args[i + 1u64].clone())
+            i = i + 2u64
+        } else if arg == "-p" || arg == "--port" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("bloodkey: missing port after ${arg}")
+                return 2u8
+            }
+            let .Some(pv) = parse_u64(args[i + 1u64]) else {
+                std.sys.Stdio.eprintln("bloodkey: invalid port '${args[i + 1u64]}'")
+                return 2u8
+            }
+            if pv < 1u64 || pv > 65535u64 {
+                std.sys.Stdio.eprintln("bloodkey: port out of range: ${pv}")
+                return 2u8
+            }
+            override_port = .Some(pv.to_u16())
+            i = i + 2u64
+        } else if arg == "--databases" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("bloodkey: missing count after --databases")
+                return 2u8
+            }
+            let .Some(dv) = parse_u64(args[i + 1u64]) else {
+                std.sys.Stdio.eprintln("bloodkey: invalid databases '${args[i + 1u64]}'")
+                return 2u8
+            }
+            override_dbs = .Some(dv.to_u32())
+            i = i + 2u64
+        } else if arg == "--requirepass" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("bloodkey: missing password after --requirepass")
+                return 2u8
+            }
+            override_pass = .Some(args[i + 1u64].clone())
+            i = i + 2u64
+        } else {
+            std.sys.Stdio.eprintln("bloodkey: unknown argument '${arg}' (try --help)")
+            return 2u8
+        }
+    }
+
+    let cfg = match config_path {
+        .Some(path) => {
+            try { config.load_file(path)? } catch {
+                e => {
+                    std.sys.Stdio.eprintln("bloodkey: ${e.detail}")
+                    return 1u8
+                }
+            }
+        }
+        .None => config.Config.default()
+    }
+    if override_bind is .Some(b) { cfg.bind = b }
+    if override_port is .Some(p) { cfg.port = p }
+    if override_dbs is .Some(d) { cfg.databases = d }
+    if override_pass is .Some(pw) {
+        if pw.len() == 0u64 { cfg.requirepass = .None } else { cfg.requirepass = .Some(pw) }
+    }
+    let valid = try { config.validate(cfg)?; true } catch {
+        e => {
+            std.sys.Stdio.eprintln("bloodkey: ${e.detail}")
+            false
+        }
+    }
+    if !valid { return 1u8 }
+
+    if check_only {
+        out_ln(
+            "ok: bloodkey ${dispatch.SERVER_VERSION} bind=${cfg.bind}:${cfg.port} databases=${cfg.databases} max_bulk=${cfg.proto_max_bulk_len}"
+        )
+        return 0u8
+    }
+
+    let bind_display = cfg.bind.clone()
+    let dbs = cfg.databases
+    try {
+        server.serve(cfg, |port: u16| {
+            std.sys.Stdio.eprintln("bloodkey ${dispatch.SERVER_VERSION} listening on ${bind_display}:${port} (databases=${dbs})")
+        })?
+        0u8
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("bloodkey error: ${e.detail}")
+            1u8
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Clock.Live,
+        std.sys.SystemEnv,
+        std.sys.SystemFs,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.SystemStdio,
+    } {
+        run(std.os.args())
+    }
+}

@@ -1,2 +1,431 @@
+/// Single-threaded `std.sys.Poll` (kqueue/epoll) non-blocking TCP event-loop server for bloodkey.
+///
+/// Features:
+/// - Zero-lock atomic command execution matching Valkey's single-threaded core model.
+/// - Flat client slot table indexed by poll token (zero HashDoS, O(1) slot lookup & reuse).
+/// - Full command pipelining with bounded per-wake command drain and `client-query-buffer-limit` guard.
+/// - Immediate fatal close on cross-protocol HTTP smuggling or RESP limit breaches.
+/// - Periodic 100ms active TTL expiration cycle and idle client timeout sweeping.
 namespace server
-pub struct Placeholder {}
+
+priv const TOKEN_LISTENER: u64 = 1u64
+priv const TOKEN_CLIENT_BASE: u64 = 16u64
+priv const IO_READ_CHUNK: u64 = 65_536u64
+priv const MAX_CMDS_PER_WAKE: u32 = 64u32
+priv const POLL_TIMEOUT_NS: u64 = 50_000_000u64 // 50 ms tick
+priv const ACTIVE_EXPIRE_INTERVAL_MS: i64 = 100i64
+
+priv const INTEREST_NONE: u8 = 0u8
+priv const INTEREST_R: u8 = 1u8
+priv const INTEREST_RW: u8 = 2u8
+
+@derive(Show)
+pub struct ServerError {
+    pub detail: str
+}
+
+priv struct ClientSlot {
+    active: bool
+    fd: i32
+    interest: u8
+    rx: std.bytes.Bytes
+    tx: std.bytes.Bytes
+    tx_off: u64
+    session: dispatch.Session
+    last_active_ms: i64
+    closing: bool
+}
+
+priv fn ClientSlot.empty() -> ClientSlot {
+    ClientSlot {
+        active: false
+        fd: -1i32
+        interest: INTEREST_NONE
+        rx: std.bytes.Bytes.new()
+        tx: std.bytes.Bytes.new()
+        tx_off: 0u64
+        session: dispatch.Session.new(0u64, false)
+        last_active_ms: 0i64
+        closing: false
+    }
+}
+
+priv fn parse_socket_addr(bind: str, port: u16) -> std.sys.SocketAddr fails { ServerError } {
+    let ip = try { std.sys.IpAddr.parse(bind)? } catch {
+        _ => fail ServerError { detail: "invalid bind IP address '${bind}'" }
+    }
+    match ip {
+        .V4(v4) => .V4 { ip: v4, port }
+        .V6(v6) => .V6 { ip: v6, port }
+    }
+}
+
+priv fn runtime_opts_from_config(cfg: config.Config) -> dispatch.RuntimeOpts {
+    dispatch.RuntimeOpts {
+        bind: cfg.bind.clone()
+        port: cfg.port
+        databases: cfg.databases
+        requirepass: cfg.requirepass.clone()
+        proto_max_bulk_len: cfg.proto_max_bulk_len
+        client_query_buffer_limit: cfg.client_query_buffer_limit
+        max_clients: cfg.max_clients
+        timeout_secs: cfg.timeout_secs
+        slowlog_log_slower_than_us: cfg.slowlog_log_slower_than_us
+        slowlog_max_len: cfg.slowlog_max_len
+        log_level: cfg.log_level.clone()
+    }
+}
+
+priv fn is_would_block(err: std.sys.IoError) -> bool {
+    err.kind is .WouldBlock
+}
+
+priv fn close_raw_fd(fd: i32) needs { std.sys.Fs } {
+    if fd < 0i32 { return }
+    let _ = try {
+        std.sys.Fs.close(std.os.from_raw(fd))?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+priv fn update_interest(mut poller: std.sys.Poller, slot_idx: u64, mut slot: ClientSlot) needs { std.sys.Poll } {
+    if !slot.active || slot.fd < 0i32 { return }
+    let want: u8 = if slot.tx_off < slot.tx.len() { INTEREST_RW } else { INTEREST_R }
+    if want == slot.interest { return }
+    let interest = if want == INTEREST_RW {
+        std.sys.Interest.of(.Readable).with(.Writable)
+    } else {
+        std.sys.Interest.of(.Readable)
+    }
+    let tok = std.sys.Token { raw: TOKEN_CLIENT_BASE + slot_idx }
+    let _ = try {
+        if slot.interest == INTEREST_NONE {
+            std.sys.Poll.register(mut poller, slot.fd, tok, interest)?
+        } else {
+            std.sys.Poll.modify(mut poller, slot.fd, tok, interest)?
+        }
+        slot.interest = want
+        true
+    } catch {
+        _ => false
+    }
+}
+
+priv fn close_slot(mut poller: std.sys.Poller, mut slot: ClientSlot, mut active_clients: u32) needs {
+    std.sys.Poll, std.sys.Fs
+} {
+    if !slot.active { return }
+    let fd = slot.fd
+    let _ = try {
+        std.sys.Poll.deregister(mut poller, fd)?
+        true
+    } catch {
+        _ => false
+    }
+    close_raw_fd(fd)
+    slot.active = false
+    slot.fd = -1i32
+    slot.interest = INTEREST_NONE
+    slot.rx.clear()
+    slot.tx.clear()
+    slot.tx_off = 0u64
+    slot.closing = false
+    if active_clients > 0u32 {
+        active_clients = active_clients - 1u32
+    }
+}
+
+priv fn flush_slot_tx(mut slot: ClientSlot) -> bool needs { std.sys.Net } {
+    // Returns false on fatal I/O error
+    if slot.tx_off >= slot.tx.len() {
+        slot.tx.clear()
+        slot.tx_off = 0u64
+        return true
+    }
+    let f = std.os.from_raw(slot.fd)
+    let ok = true
+    while slot.tx_off < slot.tx.len() {
+        let res = try {
+            let n = std.sys.Net.send_from(f, slot.tx, slot.tx_off)?
+            if n == 0u64 { 0i8 } else {
+                slot.tx_off = slot.tx_off + n
+                1i8
+            }
+        } catch {
+            err => if is_would_block(err) { 0i8 } else { -1i8 }
+        }
+        if res == 0i8 { break }
+        if res < 0i8 {
+            ok = false
+            break
+        }
+    }
+    let _ = std.os.into_raw(move f)
+    if slot.tx_off >= slot.tx.len() {
+        slot.tx.clear()
+        slot.tx_off = 0u64
+    }
+    ok
+}
+
+priv fn process_slot_rx(
+    mut st: store.Store,
+    mut opts: dispatch.RuntimeOpts,
+    limits: resp.Limits,
+    mut slot: ClientSlot,
+    now_ms: i64,
+) -> bool needs { std.sys.Clock } {
+    // Returns false if client should be immediately closed after flushing error reply
+    let processed: u32 = 0u32
+    while processed < MAX_CMDS_PER_WAKE && slot.rx.len() > 0u64 && !slot.closing {
+        let parsed = resp.parse_command(slot.rx.view_of(), limits)
+        match parsed {
+            .Incomplete => break
+            .Empty { consumed } => {
+                if consumed >= slot.rx.len() {
+                    slot.rx.clear()
+                } else {
+                    slot.rx.consume(consumed)
+                }
+            }
+            .Error { message, fatal } => {
+                resp.encode_error(mut slot.tx, message)
+                slot.rx.clear()
+                if fatal {
+                    slot.closing = true
+                    return false
+                }
+                break
+            }
+            .Command { args, consumed } => {
+                if consumed >= slot.rx.len() {
+                    slot.rx.clear()
+                } else {
+                    slot.rx.consume(consumed)
+                }
+                slot.last_active_ms = now_ms
+                dispatch.execute(mut st, mut slot.session, mut opts, args.view_of(), mut slot.tx)
+                processed = processed + 1u32
+                if slot.session.should_close {
+                    slot.closing = true
+                    break
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Bind a TCP listener for `cfg` and run the non-blocking `Poll` event loop.
+/// Pass `max_ticks > 0` for bounded test runs; `0` runs indefinitely.
+pub fn serve_bounded(cfg: config.Config, max_ticks: u64, on_bound: |u16|) needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll
+} fails { ServerError } {
+    let addr = parse_socket_addr(cfg.bind, cfg.port)?
+    let listener = try {
+        std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true })?
+    } catch {
+        err => fail ServerError { detail: "failed to listen on ${cfg.bind}:${cfg.port}: ${err.kind}" }
+    }
+    let _ = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        true
+    } catch {
+        err => {
+            let _ = try { std.sys.Fs.close(move listener)?; true } catch { _ => false }
+            fail ServerError { detail: "failed to set listener non-blocking: ${err.kind}" }
+        }
+    }
+    let bound_port = try { std.sys.Net.local_port(listener)? } catch { _ => cfg.port }
+    on_bound(bound_port)
+
+    let poller = try { std.sys.Poll.open()? } catch {
+        err => {
+            let _ = try { std.sys.Fs.close(move listener)?; true } catch { _ => false }
+            fail ServerError { detail: "failed to open Poll reactor: ${err.kind}" }
+        }
+    }
+    let listener_raw = std.os.into_raw(move listener)
+    let _ = try {
+        std.sys.Poll.register(mut poller, listener_raw, std.sys.Token { raw: TOKEN_LISTENER }, std.sys.Interest.of(.Readable))?
+        true
+    } catch {
+        err => {
+            let _ = try { std.sys.Poll.close(mut poller)?; true } catch { _ => false }
+            close_raw_fd(listener_raw)
+            fail ServerError { detail: "failed to register listener: ${err.kind}" }
+        }
+    }
+
+    let st = store.Store.new(cfg.databases)
+    let opts = runtime_opts_from_config(cfg)
+    let slots: Vec<ClientSlot> = []
+    let free_slots: Vec<u64> = []
+    let events = Vec.with_capacity<std.sys.PollEvent>(128u64)
+    let next_client_id: u64 = 1u64
+    let active_clients: u32 = 0u32
+    let last_expire_ms = store.now_wall_ms()
+    let ticks: u64 = 0u64
+
+    while max_ticks == 0u64 || ticks < max_ticks {
+        ticks = ticks + 1u64
+        let _ = try {
+            std.sys.Poll.wait(mut poller, mut events, .Some(POLL_TIMEOUT_NS))?
+        } catch {
+            _ => 0u64
+        }
+        let now_ms = store.now_wall_ms()
+        let limits = resp.Limits {
+            max_bulk_len: opts.proto_max_bulk_len
+            max_multibulk_len: 1_048_576u64
+            max_inline_len: 65_536u64
+            max_depth: cfg.max_resp_depth
+        }
+
+        for ev in events {
+            let tok = ev.token.raw
+            if tok == TOKEN_LISTENER {
+                // Drain all pending accepted connections
+                let lfd = std.os.from_raw(listener_raw)
+                loop {
+                    let accepted: Option<std.os.Fd> = try {
+                        .Some(std.sys.Net.accept_nonblocking(lfd)?)
+                    } catch {
+                        _ => .None
+                    }
+                    let .Some(cfd) = accepted else { break }
+                    if active_clients >= opts.max_clients {
+                        let msg = resp.bytes_from_str("-ERR max number of clients reached\r\n")
+                        let _ = try {
+                            std.sys.Net.send(cfd, msg.view_of())?
+                            true
+                        } catch { _ => false }
+                        let _ = try { std.sys.Fs.close(move cfd)?; true } catch { _ => false }
+                        continue
+                    }
+                    let cid = next_client_id
+                    next_client_id = next_client_id + 1u64
+                    let raw_cfd = std.os.into_raw(move cfd)
+                    let require_auth = opts.requirepass is .Some(_)
+                    let new_slot = ClientSlot {
+                        active: true
+                        fd: raw_cfd
+                        interest: INTEREST_NONE
+                        rx: std.bytes.Bytes.with_capacity(4096u64)
+                        tx: std.bytes.Bytes.with_capacity(4096u64)
+                        tx_off: 0u64
+                        session: dispatch.Session.new(cid, require_auth)
+                        last_active_ms: now_ms
+                        closing: false
+                    }
+                    let sidx: u64 = if free_slots.len() > 0u64 {
+                        let fi = free_slots.pop() ?? 0u64
+                        slots[fi] = move new_slot
+                        fi
+                    } else {
+                        let ni = slots.len()
+                        slots.push(move new_slot)
+                        ni
+                    }
+                    active_clients = active_clients + 1u32
+                    update_interest(mut poller, sidx, mut slots[sidx])
+                }
+                let _ = std.os.into_raw(move lfd)
+            } else if tok >= TOKEN_CLIENT_BASE {
+                let sidx = tok - TOKEN_CLIENT_BASE
+                if sidx >= slots.len() || !slots[sidx].active { continue }
+                let drop_conn = false
+
+                if ev.readable && !slots[sidx].closing {
+                    let f = std.os.from_raw(slots[sidx].fd)
+                    let read_ok = true
+                    let peer_eof = false
+                    for _ in 0u32..4u32 {
+                        let got: i64 = try {
+                            let n = std.sys.Net.recv_upto(f, mut slots[sidx].rx, IO_READ_CHUNK)?
+                            n.to_i64()
+                        } catch {
+                            err => if is_would_block(err) { -2i64 } else { -1i64 }
+                        }
+                        if got == 0i64 {
+                            peer_eof = true
+                            break
+                        } else if got == -2i64 {
+                            break
+                        } else if got < 0i64 {
+                            read_ok = false
+                            break
+                        }
+                        if slots[sidx].rx.len() > opts.client_query_buffer_limit {
+                            resp.encode_error(mut slots[sidx].tx, "ERR Protocol error: client query buffer limit exceeded")
+                            slots[sidx].closing = true
+                            break
+                        }
+                    }
+                    let _ = std.os.into_raw(move f)
+                    if !read_ok {
+                        drop_conn = true
+                    } else {
+                        let _ = process_slot_rx(mut st, mut opts, limits, mut slots[sidx], now_ms)
+                        if peer_eof && slots[sidx].rx.len() == 0u64 {
+                            slots[sidx].closing = true
+                        }
+                    }
+                }
+
+                if !drop_conn && (ev.writable || slots[sidx].tx_off < slots[sidx].tx.len()) {
+                    if !flush_slot_tx(mut slots[sidx]) {
+                        drop_conn = true
+                    }
+                }
+
+                if ev.error || (ev.hangup && slots[sidx].tx_off >= slots[sidx].tx.len()) {
+                    drop_conn = true
+                }
+                if slots[sidx].closing && slots[sidx].tx_off >= slots[sidx].tx.len() {
+                    drop_conn = true
+                }
+
+                if drop_conn {
+                    close_slot(mut poller, mut slots[sidx], mut active_clients)
+                    free_slots.push(sidx)
+                } else {
+                    update_interest(mut poller, sidx, mut slots[sidx])
+                }
+            }
+        }
+
+        // Periodic active TTL expiration & idle timeout sweep
+        if now_ms - last_expire_ms >= ACTIVE_EXPIRE_INTERVAL_MS {
+            last_expire_ms = now_ms
+            let _ = st.active_expire_cycle(now_ms, 20u64)
+            if opts.timeout_secs > 0u64 {
+                let timeout_ms = (opts.timeout_secs * 1000u64).to_i64()
+                for sidx in 0u64..slots.len() {
+                    if slots[sidx].active && (now_ms - slots[sidx].last_active_ms) >= timeout_ms {
+                        close_slot(mut poller, mut slots[sidx], mut active_clients)
+                        free_slots.push(sidx)
+                    }
+                }
+            }
+        }
+    }
+
+    // Clean shutdown
+    for sidx in 0u64..slots.len() {
+        if slots[sidx].active {
+            close_slot(mut poller, mut slots[sidx], mut active_clients)
+        }
+    }
+    let _ = try { std.sys.Poll.close(mut poller)?; true } catch { _ => false }
+    close_raw_fd(listener_raw)
+}
+
+/// Run the server indefinitely until terminated.
+pub fn serve(cfg: config.Config, on_bound: |u16|) needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll
+} fails { ServerError } {
+    serve_bounded(cfg, 0u64, on_bound)?
+}
