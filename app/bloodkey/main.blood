@@ -5,7 +5,7 @@ priv fn out_ln(s: str) needs { std.sys.Stdio } {
     let b = std.bytes.Bytes.with_capacity(s.len() + 1u64)
     b.push_str(s)
     b.push_byte(10u8)
-    let _ = try { std.sys.Stdio.write_out(b.view_of())?; true } catch { _ => false }
+    let _ = try { std.sys.Stdio.write_out(b.view_of())?; true } catch { std.sys.IoError { .. } => false }
 }
 
 priv fn print_help() needs { std.sys.Stdio } {

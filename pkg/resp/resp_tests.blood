@@ -96,12 +96,12 @@ test "security caps reject oversized bulk string and excessive nesting depth" {
 }
 
 test "RESP2 vs RESP3 map, boolean, null encoding roundtrip" {
-    let entries: Vec<RespPair> = []
-    entries.push(RespPair {
+    let entries: Vec<Pair> = []
+    entries.push(Pair {
         key: .BulkString { data: bs("proto") }
         val: .Integer { value: 3i64 }
     })
-    entries.push(RespPair {
+    entries.push(Pair {
         key: .BulkString { data: bs("ok") }
         val: .Boolean { value: true }
     })

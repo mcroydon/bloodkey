@@ -20,7 +20,7 @@ priv const INTEREST_R: u8 = 1u8
 priv const INTEREST_RW: u8 = 2u8
 
 @derive(Show)
-pub struct ServerError {
+pub struct Error {
     pub detail: str
 }
 
@@ -50,9 +50,9 @@ priv fn ClientSlot.empty() -> ClientSlot {
     }
 }
 
-priv fn parse_socket_addr(bind: str, port: u16) -> std.sys.SocketAddr fails { ServerError } {
+priv fn parse_socket_addr(bind: str, port: u16) -> std.sys.SocketAddr fails { Error } {
     let ip = try { std.sys.IpAddr.parse(bind)? } catch {
-        _ => fail ServerError { detail: "invalid bind IP address '${bind}'" }
+        _ => fail Error { detail: "invalid bind IP address '${bind}'" }
     }
     match ip {
         .V4(v4) => .V4 { ip: v4, port }
@@ -60,8 +60,8 @@ priv fn parse_socket_addr(bind: str, port: u16) -> std.sys.SocketAddr fails { Se
     }
 }
 
-priv fn runtime_opts_from_config(cfg: config.Config) -> dispatch.RuntimeOpts {
-    dispatch.RuntimeOpts {
+priv fn runtime_opts_from_config(cfg: config.Config) -> dispatch.RuntimeOptions {
+    dispatch.RuntimeOptions {
         bind: cfg.bind.clone()
         port: cfg.port
         databases: cfg.databases
@@ -86,7 +86,7 @@ priv fn close_raw_fd(fd: i32) needs { std.sys.Fs } {
         std.sys.Fs.close(std.os.from_raw(fd))?
         true
     } catch {
-        _ => false
+        std.sys.IoError { .. } => false
     }
 }
 
@@ -109,7 +109,7 @@ priv fn update_interest(mut poller: std.sys.Poller, slot_idx: u64, mut slot: Cli
         slot.interest = want
         true
     } catch {
-        _ => false
+        std.sys.IoError { .. } => false
     }
 }
 
@@ -122,7 +122,7 @@ priv fn close_slot(mut poller: std.sys.Poller, mut slot: ClientSlot, mut active_
         std.sys.Poll.deregister(mut poller, fd)?
         true
     } catch {
-        _ => false
+        std.sys.IoError { .. } => false
     }
     close_raw_fd(fd)
     slot.active = false
@@ -172,7 +172,7 @@ priv fn flush_slot_tx(mut slot: ClientSlot) -> bool needs { std.sys.Net } {
 
 priv fn process_slot_rx(
     mut st: store.Store,
-    mut opts: dispatch.RuntimeOpts,
+    mut opts: dispatch.RuntimeOptions,
     limits: resp.Limits,
     mut slot: ClientSlot,
     now_ms: i64,
@@ -220,31 +220,31 @@ priv fn process_slot_rx(
 
 /// Bind a TCP listener for `cfg` and run the non-blocking `Poll` event loop.
 /// Pass `max_ticks > 0` for bounded test runs; `0` runs indefinitely.
-pub fn serve_bounded(cfg: config.Config, max_ticks: u64, on_bound: |u16|) needs {
+pub fn serve_bounded(config: config.Config, max_ticks: u64, on_bound: |u16|) needs {
     std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll
-} fails { ServerError } {
-    let addr = parse_socket_addr(cfg.bind, cfg.port)?
+} fails { Error } {
+    let addr = parse_socket_addr(config.bind, config.port)?
     let listener = try {
         std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true })?
     } catch {
-        err => fail ServerError { detail: "failed to listen on ${cfg.bind}:${cfg.port}: ${err.kind}" }
+        err => fail Error { detail: "failed to listen on ${config.bind}:${config.port}: ${err.kind}" }
     }
     let _ = try {
         std.sys.Net.set_nonblocking(listener, true)?
         true
     } catch {
         err => {
-            let _ = try { std.sys.Fs.close(move listener)?; true } catch { _ => false }
-            fail ServerError { detail: "failed to set listener non-blocking: ${err.kind}" }
+            let _ = try { std.sys.Fs.close(move listener)?; true } catch { std.sys.IoError { .. } => false }
+            fail Error { detail: "failed to set listener non-blocking: ${err.kind}" }
         }
     }
-    let bound_port = try { std.sys.Net.local_port(listener)? } catch { _ => cfg.port }
+    let bound_port = try { std.sys.Net.local_port(listener)? } catch { std.sys.IoError { .. } => config.port }
     on_bound(bound_port)
 
     let poller = try { std.sys.Poll.open()? } catch {
         err => {
-            let _ = try { std.sys.Fs.close(move listener)?; true } catch { _ => false }
-            fail ServerError { detail: "failed to open Poll reactor: ${err.kind}" }
+            let _ = try { std.sys.Fs.close(move listener)?; true } catch { std.sys.IoError { .. } => false }
+            fail Error { detail: "failed to open Poll reactor: ${err.kind}" }
         }
     }
     let listener_raw = std.os.into_raw(move listener)
@@ -253,14 +253,14 @@ pub fn serve_bounded(cfg: config.Config, max_ticks: u64, on_bound: |u16|) needs 
         true
     } catch {
         err => {
-            let _ = try { std.sys.Poll.close(mut poller)?; true } catch { _ => false }
+            let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
             close_raw_fd(listener_raw)
-            fail ServerError { detail: "failed to register listener: ${err.kind}" }
+            fail Error { detail: "failed to register listener: ${err.kind}" }
         }
     }
 
-    let st = store.Store.new(cfg.databases)
-    let opts = runtime_opts_from_config(cfg)
+    let st = store.Store.new(config.databases)
+    let opts = runtime_opts_from_config(config)
     let slots: Vec<ClientSlot> = []
     let free_slots: Vec<u64> = []
     let events = Vec.with_capacity<std.sys.PollEvent>(128u64)
@@ -276,14 +276,14 @@ pub fn serve_bounded(cfg: config.Config, max_ticks: u64, on_bound: |u16|) needs 
         let _ = try {
             std.sys.Poll.wait(mut poller, mut events, .Some(wait_ns))?
         } catch {
-            _ => 0u64
+            std.sys.IoError { .. } => 0u64
         }
         let now_ms = store.now_wall_ms()
         let limits = resp.Limits {
             max_bulk_len: opts.proto_max_bulk_len
             max_multibulk_len: 1_048_576u64
             max_inline_len: 65_536u64
-            max_depth: cfg.max_resp_depth
+            max_depth: config.max_resp_depth
         }
 
         // Drain any clients that still had pipelined commands buffered from the previous tick
@@ -317,7 +317,7 @@ pub fn serve_bounded(cfg: config.Config, max_ticks: u64, on_bound: |u16|) needs 
                     let accepted: Option<std.os.Fd> = try {
                         .Some(std.sys.Net.accept_nonblocking(lfd)?)
                     } catch {
-                        _ => .None
+                        std.sys.IoError { .. } => .None
                     }
                     let .Some(cfd) = accepted else { break }
                     if active_clients >= opts.max_clients {
@@ -325,8 +325,8 @@ pub fn serve_bounded(cfg: config.Config, max_ticks: u64, on_bound: |u16|) needs 
                         let _ = try {
                             std.sys.Net.send(cfd, msg.view_of())?
                             true
-                        } catch { _ => false }
-                        let _ = try { std.sys.Fs.close(move cfd)?; true } catch { _ => false }
+                        } catch { std.sys.IoError { .. } => false }
+                        let _ = try { std.sys.Fs.close(move cfd)?; true } catch { std.sys.IoError { .. } => false }
                         continue
                     }
                     let cid = next_client_id
@@ -447,13 +447,13 @@ pub fn serve_bounded(cfg: config.Config, max_ticks: u64, on_bound: |u16|) needs 
             close_slot(mut poller, mut slots[sidx], mut active_clients)
         }
     }
-    let _ = try { std.sys.Poll.close(mut poller)?; true } catch { _ => false }
+    let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
     close_raw_fd(listener_raw)
 }
 
 /// Run the server indefinitely until terminated.
-pub fn serve(cfg: config.Config, on_bound: |u16|) needs {
+pub fn serve(config: config.Config, on_bound: |u16|) needs {
     std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll
-} fails { ServerError } {
-    serve_bounded(cfg, 0u64, on_bound)?
+} fails { Error } {
+    serve_bounded(config, 0u64, on_bound)?
 }

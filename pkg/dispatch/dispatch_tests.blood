@@ -3,7 +3,7 @@ namespace dispatch
 priv fn run_cmd(
     mut st: store.Store,
     mut sess: Session,
-    mut opts: RuntimeOpts,
+    mut opts: RuntimeOptions,
     parts: [str],
 ) -> str needs { std.sys.Clock } {
     let args: Vec<std.bytes.Bytes> = []
@@ -19,7 +19,7 @@ test "PING, ECHO, HELLO 3, and RESP2/RESP3 null replies" {
     provide { std.sys.Clock.Test } {
         let st = store.Store.new(16u32)
         let sess = Session.new(1u64, false)
-        let opts = RuntimeOpts.default()
+        let opts = RuntimeOptions.default()
 
         assert run_cmd(mut st, mut sess, mut opts, ["PING"]) == "+PONG\r\n"
         assert run_cmd(mut st, mut sess, mut opts, ["ECHO", "bloodkey"]) == "$8\r\nbloodkey\r\n"
@@ -37,7 +37,7 @@ test "PING, ECHO, HELLO 3, and RESP2/RESP3 null replies" {
 test "AUTH gating and constant-time password check" {
     provide { std.sys.Clock.Test } {
         let st = store.Store.new(16u32)
-        let opts = RuntimeOpts { requirepass: .Some("topsecret") }
+        let opts = RuntimeOptions { requirepass: .Some("topsecret") }
         let sess = Session.new(2u64, true)
 
         let denied = run_cmd(mut st, mut sess, mut opts, ["PING"])
@@ -53,7 +53,7 @@ test "strings, counters, ranges, TTL, and multi-DB SELECT" {
     provide { std.sys.Clock.Test } {
         let st = store.Store.new(16u32)
         let sess = Session.new(3u64, false)
-        let opts = RuntimeOpts.default()
+        let opts = RuntimeOptions.default()
 
         assert run_cmd(mut st, mut sess, mut opts, ["SET", "a", "hello", "EX", "10"]) == "+OK\r\n"
         assert run_cmd(mut st, mut sess, mut opts, ["APPEND", "a", " world"]) == ":11\r\n"

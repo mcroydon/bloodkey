@@ -44,7 +44,7 @@ priv fn handle_echo(args: [std.bytes.Bytes], mut out: std.bytes.Bytes) {
     resp.encode_bulk_slice(mut out, args[1].view_of())
 }
 
-priv fn handle_auth(mut sess: Session, opts: RuntimeOpts, args: [std.bytes.Bytes], mut out: std.bytes.Bytes) {
+priv fn handle_auth(mut sess: Session, opts: RuntimeOptions, args: [std.bytes.Bytes], mut out: std.bytes.Bytes) {
     if args.len() != 2u64 && args.len() != 3u64 {
         err_arity(mut out, "auth")
         return
@@ -66,7 +66,7 @@ priv fn handle_auth(mut sess: Session, opts: RuntimeOpts, args: [std.bytes.Bytes
     }
 }
 
-priv fn handle_hello(mut sess: Session, opts: RuntimeOpts, args: [std.bytes.Bytes], mut out: std.bytes.Bytes) {
+priv fn handle_hello(mut sess: Session, opts: RuntimeOptions, args: [std.bytes.Bytes], mut out: std.bytes.Bytes) {
     let target_proto = sess.proto
     let i: u64 = 1u64
     if i < args.len() {
@@ -126,14 +126,14 @@ priv fn handle_hello(mut sess: Session, opts: RuntimeOpts, args: [std.bytes.Byte
         .Resp2 => 2i64
         .Resp3 => 3i64
     }
-    let entries: Vec<resp.RespPair> = []
-    entries.push(resp.RespPair { key: .BulkString { data: resp.bytes_from_str("server") }, val: .BulkString { data: resp.bytes_from_str("valkey") } })
-    entries.push(resp.RespPair { key: .BulkString { data: resp.bytes_from_str("version") }, val: .BulkString { data: resp.bytes_from_str(VALKEY_COMPAT_VERSION) } })
-    entries.push(resp.RespPair { key: .BulkString { data: resp.bytes_from_str("proto") }, val: .Integer { value: proto_num } })
-    entries.push(resp.RespPair { key: .BulkString { data: resp.bytes_from_str("id") }, val: .Integer { value: sess.id.to_i64() } })
-    entries.push(resp.RespPair { key: .BulkString { data: resp.bytes_from_str("mode") }, val: .BulkString { data: resp.bytes_from_str("standalone") } })
-    entries.push(resp.RespPair { key: .BulkString { data: resp.bytes_from_str("role") }, val: .BulkString { data: resp.bytes_from_str("master") } })
-    entries.push(resp.RespPair { key: .BulkString { data: resp.bytes_from_str("modules") }, val: .Array { items: [] } })
+    let entries: Vec<resp.Pair> = []
+    entries.push(resp.Pair { key: .BulkString { data: resp.bytes_from_str("server") }, val: .BulkString { data: resp.bytes_from_str("valkey") } })
+    entries.push(resp.Pair { key: .BulkString { data: resp.bytes_from_str("version") }, val: .BulkString { data: resp.bytes_from_str(VALKEY_COMPAT_VERSION) } })
+    entries.push(resp.Pair { key: .BulkString { data: resp.bytes_from_str("proto") }, val: .Integer { value: proto_num } })
+    entries.push(resp.Pair { key: .BulkString { data: resp.bytes_from_str("id") }, val: .Integer { value: sess.id.to_i64() } })
+    entries.push(resp.Pair { key: .BulkString { data: resp.bytes_from_str("mode") }, val: .BulkString { data: resp.bytes_from_str("standalone") } })
+    entries.push(resp.Pair { key: .BulkString { data: resp.bytes_from_str("role") }, val: .BulkString { data: resp.bytes_from_str("master") } })
+    entries.push(resp.Pair { key: .BulkString { data: resp.bytes_from_str("modules") }, val: .Array { items: [] } })
     resp.encode_value(mut out, .Map { entries: move entries }, sess.proto)
 }
 
@@ -218,13 +218,13 @@ priv fn handle_command(sess: Session, args: [std.bytes.Bytes], mut out: std.byte
         } else {
             for i in 2u64..args.len() {
                 let target = args[i].view_of()
-                let found = false
-                for m in cmds {
+                let found = for m in cmds {
                     if resp.bytes_eq_ascii_ci(target, m.name) {
                         encode_command_meta(mut out, m, sess.proto)
-                        found = true
-                        break
+                        break true
                     }
+                } else {
+                    false
                 }
                 if !found {
                     resp.encode_null(mut out, sess.proto)
@@ -236,7 +236,7 @@ priv fn handle_command(sess: Session, args: [std.bytes.Bytes], mut out: std.byte
     }
 }
 
-priv fn handle_config(mut opts: RuntimeOpts, args: [std.bytes.Bytes], mut out: std.bytes.Bytes) {
+priv fn handle_config(mut opts: RuntimeOptions, args: [std.bytes.Bytes], mut out: std.bytes.Bytes) {
     if args.len() < 2u64 {
         err_arity(mut out, "config")
         return
@@ -310,7 +310,7 @@ priv fn handle_config(mut opts: RuntimeOpts, args: [std.bytes.Bytes], mut out: s
     }
 }
 
-priv fn handle_info(st: store.Store, opts: RuntimeOpts, mut out: std.bytes.Bytes) needs { std.sys.Clock } {
+priv fn handle_info(st: store.Store, opts: RuntimeOptions, mut out: std.bytes.Bytes) needs { std.sys.Clock } {
     let (now_sec, _) = store.now_wall_sec_usec()
     let uptime = if now_sec > st.start_wall_sec { now_sec - st.start_wall_sec } else { 0i64 }
     let body = std.bytes.Bytes.new()

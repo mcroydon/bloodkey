@@ -242,6 +242,7 @@ pub enum ExpireFlags {
     Lt
 }
 
+@derive(Copy)
 pub enum IncrOutcome {
     Ok { value: i64 }
     WrongType
@@ -249,6 +250,7 @@ pub enum IncrOutcome {
     Overflow
 }
 
+@derive(Copy)
 pub enum IncrFloatOutcome {
     Ok { value: f64 }
     WrongType
@@ -256,6 +258,7 @@ pub enum IncrFloatOutcome {
     NanOrInf
 }
 
+@derive(Copy)
 pub enum RangeWriteOutcome {
     Ok { new_len: u64 }
     WrongType
@@ -333,12 +336,12 @@ pub fn Store.set_string(
     db_idx: u64,
     move key: Key,
     move value: std.bytes.Bytes,
-    opts: SetOptions,
+    options: SetOptions,
     now_ms: i64,
 ) -> SetOutcome {
-    let existing = lookup_live(mut s, db_idx, key.clone(), now_ms)
+    let existing = lookup_live(mut s, db_idx, key, now_ms)
     let old_val: Option<std.bytes.Bytes> = .None
-    if opts.get_old || (opts.ifeq is .Some(_)) {
+    if options.get_old || (options.ifeq is .Some(_)) {
         if existing is .Some(idx) {
             match s.dbs[db_idx].slots[idx].val {
                 .String { data } => { old_val = .Some(data.clone()) }
@@ -347,13 +350,13 @@ pub fn Store.set_string(
     }
 
     // Check NX / XX / IFEQ preconditions
-    if opts.cond == .Nx && (existing is .Some(_)) {
+    if options.cond == .Nx && (existing is .Some(_)) {
         return .NotPerformed { old: move old_val }
     }
-    if opts.cond == .Xx && (existing is .None) {
+    if options.cond == .Xx && (existing is .None) {
         return .NotPerformed { old: move old_val }
     }
-    if opts.ifeq is .Some(expected) {
+    if options.ifeq is .Some(expected) {
         match old_val {
             .Some(cur) => {
                 if !bytes_equal(cur.view_of(), expected.view_of()) {
@@ -367,7 +370,7 @@ pub fn Store.set_string(
     // Resolve expiration
     let new_has_exp = false
     let new_exp_ms: i64 = 0i64
-    match opts.expire {
+    match options.expire {
         .None => {}
         .KeepTtl => {
             if existing is .Some(idx) {
@@ -439,7 +442,7 @@ pub fn Store.append_string(
     max_len: u64,
     now_ms: i64,
 ) -> RangeWriteOutcome {
-    if lookup_live(mut s, db_idx, key.clone(), now_ms) is .Some(idx) {
+    if lookup_live(mut s, db_idx, key, now_ms) is .Some(idx) {
         let cur_len = match s.dbs[db_idx].slots[idx].val {
             .String { data } => data.len()
         }
@@ -474,7 +477,7 @@ pub fn Store.setrange_string(
     max_len: u64,
     now_ms: i64,
 ) -> RangeWriteOutcome {
-    let existing = lookup_live(mut s, db_idx, key.clone(), now_ms)
+    let existing = lookup_live(mut s, db_idx, key, now_ms)
     if patch.len() == 0u64 {
         if existing is .Some(idx) {
             let len = match s.dbs[db_idx].slots[idx].val {
@@ -525,7 +528,7 @@ pub fn Store.incr_by(
     now_ms: i64,
 ) -> IncrOutcome {
     let cur_val: i64 = 0i64
-    let existing = lookup_live(mut s, db_idx, key.clone(), now_ms)
+    let existing = lookup_live(mut s, db_idx, key, now_ms)
     if existing is .Some(idx) {
         let parsed = match s.dbs[db_idx].slots[idx].val {
             .String { data } => parse_i64_strict(data.view_of())
@@ -560,7 +563,7 @@ pub fn Store.incr_by_float(
         return .NanOrInf
     }
     let cur_val: f64 = 0.0
-    let existing = lookup_live(mut s, db_idx, key.clone(), now_ms)
+    let existing = lookup_live(mut s, db_idx, key, now_ms)
     if existing is .Some(idx) {
         let ok: Option<f64> = match s.dbs[db_idx].slots[idx].val {
             .String { data } => {
@@ -579,7 +582,7 @@ pub fn Store.incr_by_float(
                             let fv = std.num.parse_f64_bytes(bv)?
                             if fv != fv { .None } else { .Some(fv) }
                         } catch {
-                            _ => .None
+                            std.Malformed { .. } => .None
                         }
                     }
                 }
@@ -734,13 +737,13 @@ pub fn Store.touch_key(mut s: Store, db_idx: u64, key: Key, now_ms: i64) -> bool
 
 pub fn Store.rename(mut s: Store, db_idx: u64, src: Key, move dst: Key, nx: bool, now_ms: i64) -> i8 {
     // Returns: -1 = no such key, 0 = NX blocked, 1 = renamed
-    let .Some(src_idx) = lookup_live(mut s, db_idx, src.clone(), now_ms) else {
+    let .Some(src_idx) = lookup_live(mut s, db_idx, src, now_ms) else {
         return -1i8
     }
     if src == dst {
         return if nx { 0i8 } else { 1i8 }
     }
-    let dst_existing = lookup_live(mut s, db_idx, dst.clone(), now_ms)
+    let dst_existing = lookup_live(mut s, db_idx, dst, now_ms)
     if nx && (dst_existing is .Some(_)) {
         return 0i8
     }
@@ -787,13 +790,13 @@ pub fn Store.copy_key(
     replace: bool,
     now_ms: i64,
 ) -> bool {
-    let .Some(src_idx) = lookup_live(mut s, src_db, src.clone(), now_ms) else {
+    let .Some(src_idx) = lookup_live(mut s, src_db, src, now_ms) else {
         return false
     }
     if src_db == dst_db && src == dst {
         return false
     }
-    let dst_existing = lookup_live(mut s, dst_db, dst.clone(), now_ms)
+    let dst_existing = lookup_live(mut s, dst_db, dst, now_ms)
     if !replace && (dst_existing is .Some(_)) {
         return false
     }

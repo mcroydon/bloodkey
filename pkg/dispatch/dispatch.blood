@@ -5,7 +5,7 @@ namespace dispatch
 pub fn execute(
     mut st: store.Store,
     mut sess: Session,
-    mut opts: RuntimeOpts,
+    mut options: RuntimeOptions,
     args: [std.bytes.Bytes],
     mut out: std.bytes.Bytes,
 ) needs { std.sys.Clock } {
@@ -15,11 +15,11 @@ pub fn execute(
 
     // Commands allowed before authentication
     if cmd == "AUTH" {
-        handle_auth(mut sess, opts, args, mut out)
+        handle_auth(mut sess, options, args, mut out)
         return
     }
     if cmd == "HELLO" {
-        handle_hello(mut sess, opts, args, mut out)
+        handle_hello(mut sess, options, args, mut out)
         return
     }
     if cmd == "QUIT" {
@@ -31,7 +31,7 @@ pub fn execute(
         sess.db = 0u64
         sess.proto = .Resp2
         sess.name = ""
-        sess.authed = opts.requirepass is .None
+        sess.authed = options.requirepass is .None
         resp.encode_simple(mut out, "RESET")
         return
     }
@@ -56,9 +56,9 @@ pub fn execute(
     } else if cmd == "COMMAND" {
         handle_command(sess, args, mut out)
     } else if cmd == "CONFIG" {
-        handle_config(mut opts, args, mut out)
+        handle_config(mut options, args, mut out)
     } else if cmd == "INFO" {
-        handle_info(st, opts, mut out)
+        handle_info(st, options, mut out)
     } else if cmd == "TIME" {
         if args.len() != 1u64 { err_arity(mut out, "time"); return }
         let (sec, usec) = store.now_wall_sec_usec()
@@ -107,13 +107,13 @@ pub fn execute(
     } else if cmd == "PSETEX" {
         handle_setex(mut st, sess, args, true, now_ms, mut out)
     } else if cmd == "APPEND" {
-        handle_append(mut st, sess, opts, args, now_ms, mut out)
+        handle_append(mut st, sess, options, args, now_ms, mut out)
     } else if cmd == "STRLEN" {
         handle_strlen(mut st, sess, args, now_ms, mut out)
     } else if cmd == "GETRANGE" || cmd == "SUBSTR" {
         handle_getrange(mut st, sess, args, now_ms, mut out)
     } else if cmd == "SETRANGE" {
-        handle_setrange(mut st, sess, opts, args, now_ms, mut out)
+        handle_setrange(mut st, sess, options, args, now_ms, mut out)
     } else if cmd == "INCR" {
         if args.len() != 2u64 { err_arity(mut out, "incr"); return }
         handle_incr_delta(mut st, sess, args[1].view_of(), 1i64, now_ms, mut out)

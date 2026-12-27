@@ -4,14 +4,14 @@ namespace bloodkey_cli
 priv fn out_str(s: str) needs { std.sys.Stdio } {
     let b = std.bytes.Bytes.with_capacity(s.len())
     b.push_str(s)
-    let _ = try { std.sys.Stdio.write_out(b.view_of())?; true } catch { _ => false }
+    let _ = try { std.sys.Stdio.write_out(b.view_of())?; true } catch { std.sys.IoError { .. } => false }
 }
 
 priv fn out_ln(s: str) needs { std.sys.Stdio } {
     let b = std.bytes.Bytes.with_capacity(s.len() + 1u64)
     b.push_str(s)
     b.push_byte(10u8)
-    let _ = try { std.sys.Stdio.write_out(b.view_of())?; true } catch { _ => false }
+    let _ = try { std.sys.Stdio.write_out(b.view_of())?; true } catch { std.sys.IoError { .. } => false }
 }
 
 priv fn print_help() needs { std.sys.Stdio } {
@@ -248,7 +248,7 @@ pub fn run(args: Vec<str>) -> u8 needs {
                 }
                 break .Some(line_str)
             }
-            let n = try { std.sys.Stdio.read_in(mut in_buf)? } catch { _ => 0u64 }
+            let n = try { std.sys.Stdio.read_in(mut in_buf)? } catch { std.sys.IoError { .. } => 0u64 }
             if n == 0u64 {
                 if in_buf.len() > 0u64 {
                     let rem = std.text.from_utf8_lossy(in_buf.view_of())
@@ -263,7 +263,12 @@ pub fn run(args: Vec<str>) -> u8 needs {
         if parts.len() == 0u64 { continue }
         let upper = resp.str_to_ascii_upper(parts[0])
         if upper == "EXIT" || upper == "QUIT" {
-            let _ = try { let _ = client.cmd_strs(["QUIT"])?; true } catch { _ => false }
+            let _ = try { let _ = client.cmd_strs(["QUIT"])?; true } catch {
+                err => {
+                    std.sys.Stdio.eprintln("(quit) ${err}")
+                    false
+                }
+            }
             break
         }
         let _ = try {

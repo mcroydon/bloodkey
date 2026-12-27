@@ -24,24 +24,24 @@ pub fn Limits.default() -> Limits {
     Limits {}
 }
 
-pub struct RespPair {
-    pub key: RespValue
-    pub val: RespValue
+pub struct Pair {
+    pub key: Value
+    pub val: Value
 }
 
-pub enum RespValue {
+pub enum Value {
     SimpleString { value: str }
     SimpleError { value: str }
     Integer { value: i64 }
     BulkString { data: std.bytes.Bytes }
     Null
     NullArray
-    Array { items: Vec<RespValue> }
+    Array { items: Vec<Value> }
     Boolean { value: bool }
     Double { value: f64 }
-    Map { entries: Vec<RespPair> }
-    Set { items: Vec<RespValue> }
-    Push { items: Vec<RespValue> }
+    Map { entries: Vec<Pair> }
+    Set { items: Vec<Value> }
+    Push { items: Vec<Value> }
     Verbatim { enc: str, data: std.bytes.Bytes }
 }
 
@@ -54,7 +54,7 @@ pub enum CommandParse {
 
 pub enum ValueParse {
     Incomplete
-    Value { value: RespValue, consumed: u64 }
+    Value { value: Value, consumed: u64 }
     Error { message: str, fatal: bool }
 }
 
@@ -179,7 +179,7 @@ pub fn parse_f64_valkey(b: [u8]) -> Option<f64> {
         let v = std.num.parse_f64_bytes(b)?
         if v != v { .None } else { .Some(v) }
     } catch {
-        _ => .None
+        std.Malformed { .. } => .None
     }
     parsed
 }
@@ -531,7 +531,7 @@ priv fn parse_value_depth(buf: [u8], pos0: u64, limits: Limits, depth: u32) -> V
             return .Error { message: "ERR Protocol error: invalid aggregate length", fatal: true }
         }
         let count = count_i.to_u64()
-        let items = Vec.with_capacity<RespValue>(count)
+        let items = Vec.with_capacity<Value>(count)
         let cur = next
         for _ in 0u64..count {
             match parse_value_depth(buf, cur, limits, depth + 1u32) {
@@ -544,11 +544,11 @@ priv fn parse_value_depth(buf: [u8], pos0: u64, limits: Limits, depth: u32) -> V
             }
         }
         let out = if tag == 126u8 {
-            RespValue.Set { items: move items }
+            Value.Set { items: move items }
         } else if tag == 62u8 {
-            RespValue.Push { items: move items }
+            Value.Push { items: move items }
         } else {
-            RespValue.Array { items: move items }
+            Value.Array { items: move items }
         }
         return .Value { value: move out, consumed: cur - pos0 }
     }
@@ -561,7 +561,7 @@ priv fn parse_value_depth(buf: [u8], pos0: u64, limits: Limits, depth: u32) -> V
             return .Error { message: "ERR Protocol error: invalid map length", fatal: true }
         }
         let count = count_i.to_u64()
-        let entries = Vec.with_capacity<RespPair>(count)
+        let entries = Vec.with_capacity<Pair>(count)
         let cur = next
         for _ in 0u64..count {
             let k = match parse_value_depth(buf, cur, limits, depth + 1u32) {
@@ -574,7 +574,7 @@ priv fn parse_value_depth(buf: [u8], pos0: u64, limits: Limits, depth: u32) -> V
                 .Error { message, fatal } => return .Error { message, fatal }
                 .Value { value, consumed } => { cur = cur + consumed; move value }
             }
-            entries.push(RespPair { key: move k, val: move v })
+            entries.push(Pair { key: move k, val: move v })
         }
         return .Value { value: .Map { entries: move entries }, consumed: cur - pos0 }
     }
@@ -672,7 +672,7 @@ pub fn format_f64_resp(v: f64) -> str {
     "${v}"
 }
 
-pub fn encode_value(mut out: std.bytes.Bytes, val: RespValue, proto: Protocol) {
+pub fn encode_value(mut out: std.bytes.Bytes, val: Value, proto: Protocol) {
     match val {
         .SimpleString { value } => encode_simple(mut out, value)
         .SimpleError { value } => encode_error(mut out, value)
