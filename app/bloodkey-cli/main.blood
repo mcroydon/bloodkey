@@ -153,7 +153,7 @@ pub fn run(args: Vec<str>) -> u8 needs {
     let protocol = redis.Protocol.Resp3
     let cmd_args: Vec<str> = []
 
-    let i: u64 = 1u64
+    let i: u64 = 0u64
     while i < args.len() {
         let a = args[i]
         if cmd_args.len() == 0u64 && a == "--help" {

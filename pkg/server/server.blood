@@ -268,11 +268,13 @@ pub fn serve_bounded(cfg: config.Config, max_ticks: u64, on_bound: |u16|) needs 
     let active_clients: u32 = 0u32
     let last_expire_ms = store.now_wall_ms()
     let ticks: u64 = 0u64
+    let has_pending_rx = false
 
     while max_ticks == 0u64 || ticks < max_ticks {
         ticks = ticks + 1u64
+        let wait_ns: u64 = if has_pending_rx { 0u64 } else { POLL_TIMEOUT_NS }
         let _ = try {
-            std.sys.Poll.wait(mut poller, mut events, .Some(POLL_TIMEOUT_NS))?
+            std.sys.Poll.wait(mut poller, mut events, .Some(wait_ns))?
         } catch {
             _ => 0u64
         }
@@ -282,6 +284,28 @@ pub fn serve_bounded(cfg: config.Config, max_ticks: u64, on_bound: |u16|) needs 
             max_multibulk_len: 1_048_576u64
             max_inline_len: 65_536u64
             max_depth: cfg.max_resp_depth
+        }
+
+        // Drain any clients that still had pipelined commands buffered from the previous tick
+        if has_pending_rx {
+            has_pending_rx = false
+            for sidx in 0u64..slots.len() {
+                if slots[sidx].active && !slots[sidx].closing && slots[sidx].rx.len() > 0u64 {
+                    let before = slots[sidx].rx.len()
+                    let _ = process_slot_rx(mut st, mut opts, limits, mut slots[sidx], now_ms)
+                    let drop_c = !flush_slot_tx(mut slots[sidx])
+                        || (slots[sidx].closing && slots[sidx].tx_off >= slots[sidx].tx.len())
+                    if drop_c {
+                        close_slot(mut poller, mut slots[sidx], mut active_clients)
+                        free_slots.push(sidx)
+                    } else {
+                        if slots[sidx].rx.len() > 0u64 && slots[sidx].rx.len() < before {
+                            has_pending_rx = true
+                        }
+                        update_interest(mut poller, sidx, mut slots[sidx])
+                    }
+                }
+            }
         }
 
         for ev in events {
@@ -368,7 +392,11 @@ pub fn serve_bounded(cfg: config.Config, max_ticks: u64, on_bound: |u16|) needs 
                     if !read_ok {
                         drop_conn = true
                     } else {
+                        let before_rx = slots[sidx].rx.len()
                         let _ = process_slot_rx(mut st, mut opts, limits, mut slots[sidx], now_ms)
+                        if slots[sidx].rx.len() > 0u64 && slots[sidx].rx.len() < before_rx && !slots[sidx].closing {
+                            has_pending_rx = true
+                        }
                         if peer_eof && slots[sidx].rx.len() == 0u64 {
                             slots[sidx].closing = true
                         }

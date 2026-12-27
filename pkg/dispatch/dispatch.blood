@@ -206,6 +206,8 @@ pub fn execute(
         resp.encode_int(mut out, cnt)
     } else if cmd == "OBJECT" {
         handle_object(mut st, sess, args, now_ms, mut out)
+    } else if cmd == "FUNCTION" && args.len() >= 2u64 && resp.bytes_eq_ascii_ci(args[1].view_of(), "FLUSH") {
+        resp.encode_ok(mut out)
     } else {
         let raw_name = resp.bytes_to_str_lossy(args[0].view_of())
         resp.encode_error(mut out, "ERR unknown command '${raw_name}'")
