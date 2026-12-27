@@ -20,6 +20,8 @@ priv fn print_help() needs { std.sys.Stdio } {
     out_ln("  -p, --port <PORT>         Listen port (default: 6379)")
     out_ln("      --databases <N>       Number of logical databases (default: 16)")
     out_ln("      --requirepass <PASS>  Require password authentication")
+    out_ln("      --tui                 Launch live pkg/tui dashboard against server")
+    out_ln("      --host <HOST>         Target host for --tui (default: 127.0.0.1)")
     out_ln("  -V, --version             Print version and exit")
     out_ln("  -h, --help                Print help and exit")
 }
@@ -38,10 +40,14 @@ priv fn parse_u64(s: str) -> Option<u64> {
 }
 
 pub fn run(args: Vec<str>) -> u8 needs {
-    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio
+    std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll,
+    std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.TlsRoots,
+    terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup
 } {
     let config_path: Option<str> = .None
     let check_only = false
+    let tui_mode = false
+    let tui_host = "127.0.0.1"
     let override_bind: Option<str> = .None
     let override_port: Option<u16> = .None
     let override_dbs: Option<u32> = .None
@@ -59,6 +65,16 @@ pub fn run(args: Vec<str>) -> u8 needs {
         } else if arg == "--check-config" {
             check_only = true
             i = i + 1u64
+        } else if arg == "--tui" {
+            tui_mode = true
+            i = i + 1u64
+        } else if arg == "--host" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("bloodkey: missing host after --host")
+                return 2u8
+            }
+            tui_host = args[i + 1u64].clone()
+            i = i + 2u64
         } else if arg == "-c" || arg == "--config" {
             if i + 1u64 >= args.len() {
                 std.sys.Stdio.eprintln("bloodkey: missing path after ${arg}")
@@ -137,6 +153,11 @@ pub fn run(args: Vec<str>) -> u8 needs {
     }
     if !valid { return 1u8 }
 
+    if tui_mode {
+        let pass = match cfg.requirepass { .Some(p) => p, .None => "" }
+        return run_tui_dashboard(tui_host, cfg.port, pass)
+    }
+
     if check_only {
         out_ln(
             "ok: bloodkey ${dispatch.SERVER_VERSION} bind=${cfg.bind}:${cfg.port} databases=${cfg.databases} max_bulk=${cfg.proto_max_bulk_len}"
@@ -147,7 +168,7 @@ pub fn run(args: Vec<str>) -> u8 needs {
     let bind_display = cfg.bind.clone()
     let dbs = cfg.databases
     try {
-        server.serve(cfg, |port: u16| {
+        server.serve_with_config(cfg, config_path, |port: u16| {
             std.sys.Stdio.eprintln("bloodkey ${dispatch.SERVER_VERSION} listening on ${bind_display}:${port} (databases=${dbs})")
         })?
         0u8
@@ -159,14 +180,23 @@ pub fn run(args: Vec<str>) -> u8 needs {
     }
 }
 
-pub fn main() -> u8 {
+pub fn main() -> u8 needs {
+    std.sys.Clock,
+    std.sys.Dns,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.Signals,
+    std.sys.Stdio,
+    std.sys.TlsRoots,
+} {
     provide {
-        std.sys.Clock.Live,
-        std.sys.SystemEnv,
-        std.sys.SystemFs,
-        std.sys.Net.Live,
-        std.sys.Poll.Live,
-        std.sys.SystemStdio,
+        terminal.HostSys,
+        terminal.TermWakeCtlSys,
+        std.os.Libc,
+        std.os.ExitCleanup,
     } {
         run(std.os.args())
     }

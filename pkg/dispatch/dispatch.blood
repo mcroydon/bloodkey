@@ -9,41 +9,161 @@ pub fn execute(
     args: [std.bytes.Bytes],
     mut out: std.bytes.Bytes,
 ) needs { std.sys.Clock } {
-    if args.len() == 0u64 { return }
+    let _ = execute_with_mutation(mut st, mut sess, mut options, args, mut out)
+}
+
+/// Execute one parsed command and return `true` if a mutating command (or `EXEC`) ran
+/// that may unblock waiting `BLPOP`/`BRPOP`/`BLMOVE`/`BZPOP*` clients.
+pub fn execute_with_mutation(
+    mut st: store.Store,
+    mut sess: Session,
+    mut options: RuntimeOptions,
+    args: [std.bytes.Bytes],
+    mut out: std.bytes.Bytes,
+) -> bool needs { std.sys.Clock } {
+    if args.len() == 0u64 { return false }
+    let t0_us = store.now_wall_us()
+    let (sec0, _) = store.now_wall_sec_usec()
     st.total_commands_processed = st.total_commands_processed + 1u64
     let cmd = resp.bytes_to_ascii_upper(args[0].view_of())
 
     // Commands allowed before authentication
     if cmd == "AUTH" {
         handle_auth(mut sess, options, args, mut out)
-        return
+        return false
     }
     if cmd == "HELLO" {
         handle_hello(mut sess, options, args, mut out)
-        return
+        return false
     }
     if cmd == "QUIT" {
         sess.should_close = true
         resp.encode_ok(mut out)
-        return
+        return false
     }
     if cmd == "RESET" {
         sess.db = 0u64
         sess.proto = .Resp2
         sess.name = ""
         sess.authed = options.requirepass is .None
+        sess.clear_txn()
+        sess.sub_channels = []
+        sess.sub_patterns = []
+        sess.monitoring = false
         resp.encode_simple(mut out, "RESET")
-        return
+        return false
     }
 
     // Enforce authentication gate for all other commands
     if !sess.authed {
         resp.encode_error(mut out, "NOAUTH Authentication required.")
-        return
+        return false
     }
 
     let now_ms = store.now_wall_ms()
 
+    // Transaction control commands
+    if cmd == "MULTI" {
+        handle_multi(mut sess, args, mut out)
+        return false
+    }
+    if cmd == "DISCARD" {
+        handle_discard(mut sess, args, mut out)
+        return false
+    }
+    if cmd == "WATCH" {
+        handle_watch(mut st, mut sess, args, now_ms, mut out)
+        return false
+    }
+    if cmd == "UNWATCH" {
+        if sess.in_multi {
+            let copied = Vec.with_capacity<std.bytes.Bytes>(args.len())
+            for a in args { copied.push(a.clone()) }
+            sess.multi_queue.push(move copied)
+            resp.encode_simple(mut out, "QUEUED")
+        } else {
+            handle_unwatch(mut sess, args, mut out)
+        }
+        return false
+    }
+    if cmd == "EXEC" {
+        if args.len() != 1u64 { err_arity(mut out, "exec"); return false }
+        if !sess.in_multi {
+            resp.encode_error(mut out, "ERR EXEC without MULTI")
+            return false
+        }
+        let dirty_syntax = sess.multi_dirty
+        let queue = std.mem.replace(mut sess.multi_queue, [])
+        let watched = std.mem.replace(mut sess.watched, [])
+        sess.in_multi = false
+        sess.multi_dirty = false
+        if dirty_syntax {
+            resp.encode_error(mut out, "EXECABORT Transaction discarded because of previous errors.")
+            return false
+        }
+        if watched_keys_dirty(mut st, watched.view_of(), now_ms) {
+            resp.encode_null_array(mut out, sess.proto)
+            return false
+        }
+        resp.encode_array_header(mut out, queue.len())
+        let any_mut = false
+        for qcmd in queue {
+            if qcmd.len() > 0u64 {
+                let qname = resp.bytes_to_ascii_upper(qcmd[0].view_of())
+                if qname == "UNWATCH" {
+                    resp.encode_ok(mut out)
+                } else {
+                    execute_direct(mut st, mut sess, mut options, qname, qcmd.view_of(), now_ms, mut out)
+                    if is_waking_command(qname) {
+                        any_mut = true
+                    }
+                }
+            }
+        }
+        let dur_us = store.now_wall_us() - t0_us
+        options.record_slowlog(sec0, dur_us, args, sess.name)
+        return any_mut
+    }
+
+    // Queue commands while inside MULTI
+    if sess.in_multi {
+        if validate_queued_command(args[0].view_of(), args.len()) is .Some(err_msg) {
+            sess.multi_dirty = true
+            resp.encode_error(mut out, err_msg)
+            return false
+        }
+        let copied = Vec.with_capacity<std.bytes.Bytes>(args.len())
+        for a in args { copied.push(a.clone()) }
+        sess.multi_queue.push(move copied)
+        resp.encode_simple(mut out, "QUEUED")
+        return false
+    }
+
+    execute_direct(mut st, mut sess, mut options, cmd, args, now_ms, mut out)
+    let dur_us = store.now_wall_us() - t0_us
+    if cmd != "SLOWLOG" {
+        options.record_slowlog(sec0, dur_us, args, sess.name)
+    }
+    is_waking_command(cmd)
+}
+
+priv fn is_waking_command(cmd: str) -> bool {
+    cmd == "LPUSH" || cmd == "RPUSH" || cmd == "LPUSHX" || cmd == "RPUSHX"
+        || cmd == "LMOVE" || cmd == "RPOPLPUSH" || cmd == "ZADD" || cmd == "ZINCRBY"
+        || cmd == "ZUNIONSTORE" || cmd == "ZINTERSTORE" || cmd == "ZDIFFSTORE"
+        || cmd == "ZRANGESTORE" || cmd == "RENAME" || cmd == "RENAMENX" || cmd == "COPY"
+        || cmd == "SORT"
+}
+
+priv fn execute_direct(
+    mut st: store.Store,
+    mut sess: Session,
+    mut options: RuntimeOptions,
+    cmd: str,
+    args: [std.bytes.Bytes],
+    now_ms: i64,
+    mut out: std.bytes.Bytes,
+) needs { std.sys.Clock } {
     // Connection & server commands
     if cmd == "PING" {
         handle_ping(sess, args, mut out)
@@ -59,6 +179,8 @@ pub fn execute(
         handle_config(mut options, args, mut out)
     } else if cmd == "INFO" {
         handle_info(st, options, mut out)
+    } else if cmd == "SLOWLOG" {
+        handle_slowlog(mut options, args, mut out)
     } else if cmd == "TIME" {
         if args.len() != 1u64 { err_arity(mut out, "time"); return }
         let (sec, usec) = store.now_wall_sec_usec()

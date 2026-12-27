@@ -1,0 +1,78 @@
+/// Unit tests for Phase 3a transactions (`MULTI`/`EXEC`/`DISCARD`/`WATCH`/`UNWATCH`) and `SLOWLOG`.
+namespace dispatch
+
+test "MULTI / EXEC / DISCARD basic queueing and EXECABORT" {
+    provide { std.sys.Clock.Test } {
+        let st = store.Store.new(4u32)
+        let opts = RuntimeOptions.default()
+        let s = Session.new(1u64, false)
+
+        assert run_cmd(mut st, mut s, mut opts, ["MULTI"]) == "+OK\r\n"
+        assert run_cmd(mut st, mut s, mut opts, ["SET", "k1", "10"]) == "+QUEUED\r\n"
+        assert run_cmd(mut st, mut s, mut opts, ["INCRBY", "k1", "5"]) == "+QUEUED\r\n"
+        assert run_cmd(mut st, mut s, mut opts, ["GET", "k1"]) == "+QUEUED\r\n"
+        assert run_cmd(mut st, mut s, mut opts, ["EXEC"]) == "*3\r\n+OK\r\n:15\r\n$2\r\n15\r\n"
+
+        // DISCARD clears queued commands
+        assert run_cmd(mut st, mut s, mut opts, ["MULTI"]) == "+OK\r\n"
+        assert run_cmd(mut st, mut s, mut opts, ["SET", "k1", "999"]) == "+QUEUED\r\n"
+        assert run_cmd(mut st, mut s, mut opts, ["DISCARD"]) == "+OK\r\n"
+        assert run_cmd(mut st, mut s, mut opts, ["GET", "k1"]) == "$2\r\n15\r\n"
+
+        // Syntax/arity error during MULTI triggers EXECABORT on EXEC
+        assert run_cmd(mut st, mut s, mut opts, ["MULTI"]) == "+OK\r\n"
+        assert run_cmd(mut st, mut s, mut opts, ["SET", "only_one_arg"]) == "-ERR wrong number of arguments for 'set' command\r\n"
+        assert run_cmd(mut st, mut s, mut opts, ["EXEC"]) == "-EXECABORT Transaction discarded because of previous errors.\r\n"
+        assert run_cmd(mut st, mut s, mut opts, ["GET", "k1"]) == "$2\r\n15\r\n"
+    }
+}
+
+test "WATCH / UNWATCH optimistic CAS and ABA detection" {
+    provide { std.sys.Clock.Test } {
+        let st = store.Store.new(4u32)
+        let opts = RuntimeOptions.default()
+        let s1 = Session.new(1u64, false)
+        let s2 = Session.new(2u64, false)
+
+        let _ = run_cmd(mut st, mut s1, mut opts, ["SET", "bal", "100"])
+        assert run_cmd(mut st, mut s1, mut opts, ["WATCH", "bal"]) == "+OK\r\n"
+        assert run_cmd(mut st, mut s1, mut opts, ["MULTI"]) == "+OK\r\n"
+        assert run_cmd(mut st, mut s1, mut opts, ["INCRBY", "bal", "50"]) == "+QUEUED\r\n"
+        // Concurrent write from client 2 invalidates client 1's WATCH
+        assert run_cmd(mut st, mut s2, mut opts, ["SET", "bal", "200"]) == "+OK\r\n"
+        assert run_cmd(mut st, mut s1, mut opts, ["EXEC"]) == "*-1\r\n"
+        assert run_cmd(mut st, mut s1, mut opts, ["GET", "bal"]) == "$3\r\n200\r\n"
+
+        // ABA test on missing key: WATCH missing -> SET -> DEL -> EXEC must abort!
+        assert run_cmd(mut st, mut s1, mut opts, ["WATCH", "ghost"]) == "+OK\r\n"
+        assert run_cmd(mut st, mut s1, mut opts, ["MULTI"]) == "+OK\r\n"
+        assert run_cmd(mut st, mut s1, mut opts, ["SET", "ghost", "from_s1"]) == "+QUEUED\r\n"
+        let _ = run_cmd(mut st, mut s2, mut opts, ["SET", "ghost", "temp"])
+        let _ = run_cmd(mut st, mut s2, mut opts, ["DEL", "ghost"])
+        assert run_cmd(mut st, mut s1, mut opts, ["EXEC"]) == "*-1\r\n"
+
+        // UNWATCH clears dirty watch
+        assert run_cmd(mut st, mut s1, mut opts, ["WATCH", "bal"]) == "+OK\r\n"
+        let _ = run_cmd(mut st, mut s2, mut opts, ["INCR", "bal"])
+        assert run_cmd(mut st, mut s1, mut opts, ["UNWATCH"]) == "+OK\r\n"
+        assert run_cmd(mut st, mut s1, mut opts, ["MULTI"]) == "+OK\r\n"
+        assert run_cmd(mut st, mut s1, mut opts, ["INCR", "bal"]) == "+QUEUED\r\n"
+        assert run_cmd(mut st, mut s1, mut opts, ["EXEC"]) == "*1\r\n:202\r\n"
+    }
+}
+
+test "SLOWLOG records slow commands and resets cleanly" {
+    provide { std.sys.Clock.Test } {
+        let st = store.Store.new(4u32)
+        let opts = RuntimeOptions.default()
+        let s = Session.new(1u64, false)
+
+        // Log every command (>= 0 us)
+        assert run_cmd(mut st, mut s, mut opts, ["CONFIG", "SET", "slowlog-log-slower-than", "0"]) == "+OK\r\n"
+        let _ = run_cmd(mut st, mut s, mut opts, ["SET", "sl", "v"])
+        let _ = run_cmd(mut st, mut s, mut opts, ["GET", "sl"])
+        assert run_cmd(mut st, mut s, mut opts, ["SLOWLOG", "LEN"]) == ":3\r\n"
+        assert run_cmd(mut st, mut s, mut opts, ["SLOWLOG", "RESET"]) == "+OK\r\n"
+        assert run_cmd(mut st, mut s, mut opts, ["SLOWLOG", "LEN"]) == ":0\r\n"
+    }
+}

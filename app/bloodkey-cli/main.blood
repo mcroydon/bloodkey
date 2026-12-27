@@ -15,7 +15,7 @@ priv fn out_ln(s: str) needs { std.sys.Stdio } {
 }
 
 priv fn print_help() needs { std.sys.Stdio } {
-    out_ln("bloodkey-cli 0.2.0 (powered by Blood pkg/redis)")
+    out_ln("bloodkey-cli 0.3.0 (powered by Blood pkg/redis)")
     out_ln("")
     out_ln("Usage: bloodkey-cli [OPTIONS] [COMMAND [ARGS...]]")
     out_ln("")
@@ -26,6 +26,12 @@ priv fn print_help() needs { std.sys.Stdio } {
     out_ln("  -n, --db <INDEX>     Database index (default: 0)")
     out_ln("  -2, --resp2          Use RESP2 protocol")
     out_ln("  -3, --resp3          Use RESP3 protocol (default)")
+    out_ln("      --bench          Run built-in pipelined benchmark suite")
+    out_ln("      --requests <N>   Total requests per test in --bench (default: 10000)")
+    out_ln("  -c, --clients <N>    Concurrent clients in --bench (default: 1)")
+    out_ln("  -P, --pipeline <N>   Pipelined commands per batch in --bench (default: 1)")
+    out_ln("  -d, --data-size <B>  Payload bytes in --bench (default: 16)")
+    out_ln("  -t, --tests <CSV>    Comma-separated tests (default: PING,SET,GET,INCR,HSET,LPUSH,ZADD)")
     out_ln("      --help           Print help and exit")
 }
 
@@ -144,13 +150,19 @@ priv fn split_repl_line(line: str) -> Vec<str> {
 }
 
 pub fn run(args: Vec<str>) -> u8 needs {
-    std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots
+    std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots
 } {
     let host = "127.0.0.1"
     let port: u16 = 6379u16
     let password = ""
     let db: u32 = 0u32
     let protocol = redis.Protocol.Resp3
+    let bench_mode = false
+    let bench_requests: u64 = 10_000u64
+    let bench_clients: u64 = 1u64
+    let bench_pipeline: u64 = 1u64
+    let bench_data_size: u64 = 16u64
+    let bench_tests = "PING,SET,GET,INCR,HSET,LPUSH,ZADD"
     let cmd_args: Vec<str> = []
 
     let i: u64 = 0u64
@@ -189,10 +201,51 @@ pub fn run(args: Vec<str>) -> u8 needs {
         } else if cmd_args.len() == 0u64 && (a == "-3" || a == "--resp3") {
             protocol = .Resp3
             i = i + 1u64
+        } else if cmd_args.len() == 0u64 && a == "--bench" {
+            bench_mode = true
+            i = i + 1u64
+        } else if cmd_args.len() == 0u64 && a == "--requests" {
+            if i + 1u64 >= args.len() { std.sys.Stdio.eprintln("bloodkey-cli: missing --requests"); return 2u8 }
+            let .Some(v) = parse_u64(args[i + 1u64]) else { std.sys.Stdio.eprintln("bloodkey-cli: invalid --requests"); return 2u8 }
+            bench_requests = v
+            i = i + 2u64
+        } else if cmd_args.len() == 0u64 && (a == "-c" || a == "--clients") {
+            if i + 1u64 >= args.len() { std.sys.Stdio.eprintln("bloodkey-cli: missing --clients"); return 2u8 }
+            let .Some(v) = parse_u64(args[i + 1u64]) else { std.sys.Stdio.eprintln("bloodkey-cli: invalid --clients"); return 2u8 }
+            bench_clients = v
+            i = i + 2u64
+        } else if cmd_args.len() == 0u64 && (a == "-P" || a == "--pipeline") {
+            if i + 1u64 >= args.len() { std.sys.Stdio.eprintln("bloodkey-cli: missing --pipeline"); return 2u8 }
+            let .Some(v) = parse_u64(args[i + 1u64]) else { std.sys.Stdio.eprintln("bloodkey-cli: invalid --pipeline"); return 2u8 }
+            bench_pipeline = v
+            i = i + 2u64
+        } else if cmd_args.len() == 0u64 && (a == "-d" || a == "--data-size") {
+            if i + 1u64 >= args.len() { std.sys.Stdio.eprintln("bloodkey-cli: missing --data-size"); return 2u8 }
+            let .Some(v) = parse_u64(args[i + 1u64]) else { std.sys.Stdio.eprintln("bloodkey-cli: invalid --data-size"); return 2u8 }
+            bench_data_size = v
+            i = i + 2u64
+        } else if cmd_args.len() == 0u64 && (a == "-t" || a == "--tests") {
+            if i + 1u64 >= args.len() { std.sys.Stdio.eprintln("bloodkey-cli: missing --tests"); return 2u8 }
+            bench_tests = args[i + 1u64].clone()
+            i = i + 2u64
         } else {
             cmd_args.push(a.clone())
             i = i + 1u64
         }
+    }
+
+    if bench_mode {
+        return run_benchmark_suite(BenchConfig {
+            host: host.clone()
+            port
+            password: password.clone()
+            db
+            requests: bench_requests
+            clients: bench_clients
+            pipeline: bench_pipeline
+            data_size: bench_data_size
+            tests: bench_tests
+        })
     }
 
     let cfg = redis.Config {
@@ -292,6 +345,7 @@ pub fn main() -> u8 {
         std.sys.Clock.Live,
         std.sys.Dns.Live,
         std.sys.SystemEnv,
+        std.sys.SystemFs,
         std.sys.Net.Live,
         std.sys.Poll.Live,
         std.sys.Random.Live,

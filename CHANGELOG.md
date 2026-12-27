@@ -5,6 +5,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.3.0] — 2026-12-27
+
+Phase 3 release: Pub/Sub (RESP2 + RESP3 push frames), Transactions (`MULTI`/`EXEC`/`DISCARD`/`WATCH`/`UNWATCH`), Blocking List/ZSet ops, `SLOWLOG`, `MONITOR`, `SIGHUP` live config reload, `bloodkey --tui` live dashboard, and `bloodkey-cli --bench` (`175 / 243` top-level commands, 100% parity across Connection, String, Hash, List, Set, Sorted Set, Bitmap, Pub/Sub, and Transactions).
+
+### Added
+- **Pub/Sub (`pkg/server/pubsub.blood`)**: Complete 9/9 Valkey Pub/Sub surface (`SUBSCRIBE`, `UNSUBSCRIBE`, `PSUBSCRIBE`, `PUNSUBSCRIBE`, `PUBLISH`, `PUBSUB CHANNELS/NUMSUB/NUMPAT`, plus sharded `SSUBSCRIBE`/`SUNSUBSCRIBE`/`SPUBLISH`), native RESP3 push frames (`>`), and subscriber-mode command restriction.
+- **Transactions (`pkg/dispatch/txn_cmds.blood`, `pkg/store/store.blood`)**: Complete 5/5 Valkey transaction surface (`MULTI`, `EXEC`, `DISCARD`, `WATCH`, `UNWATCH`) with ABA-proof per-key version + flush-epoch CAS checks and `EXECABORT` syntax/arity validation.
+- **Blocking List & Sorted Set Operations (`pkg/server/blocking.blood`)**: `BLPOP`, `BRPOP`, `BLMOVE`, `BRPOPLPUSH`, `BLMPOP`, `BZPOPMIN`, `BZPOPMAX`, `BZMPOP` with FIFO waiter queues, immediate wake-on-write, and tight poll-deadline expiration (bringing both `list` 22/22 and `sorted_set` 35/35 to 100%).
+- **Observability & Live Reload (`pkg/server/server.blood`, `app/bloodkey/dashboard.blood`)**: `SLOWLOG GET/LEN/RESET`, `MONITOR` live command streaming (redacting `AUTH`/`HELLO`), graceful `SIGINT`/`SIGTERM` shutdown, `SIGHUP` live configuration reload, and interactive `bloodkey --tui` terminal dashboard built on Blood's `pkg/tui` + `pkg/redis` (ops/sec sparkline, hit rate, connected clients, keyspace, and live slowlog feed).
+- **Built-in Benchmark (`app/bloodkey-cli/bench.blood`)**: `bloodkey-cli --bench` multi-client non-blocking `Poll` pipelined benchmark (`-c`, `-P`, `--requests`, `-d`, `-t`) reporting ops/sec and P50/P95/P99 latency.
+
 ## [0.2.0] — 2026-12-27
 
 Phase 2 release: full Valkey core data structures (`151 / 243` top-level commands, 100% parity across Connection, String, Hash, Set, and Bitmap groups).

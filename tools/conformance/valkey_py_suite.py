@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
 """MIT-licensed valkey-py RESP2 & RESP3 conformance suite against bloodkey."""
+import os
+import signal
 import socket
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 
 import valkey
@@ -147,6 +151,93 @@ def run_suite_for_protocol(port: int, protocol: int) -> list[tuple[str, bool, st
         time.sleep(0.2)
         assert client.get("ttl:k") is None
 
+    def test_transactions() -> None:
+        client.set("tx:bal", "100")
+        pipe = client.pipeline(transaction=True)
+        pipe.incrby("tx:bal", 25)
+        pipe.get("tx:bal")
+        assert pipe.execute() == [125, "125"]
+        # WATCH optimistic CAS abort on concurrent write
+        other = valkey.Valkey(host="127.0.0.1", port=port, protocol=protocol, decode_responses=True)
+        try:
+            with client.pipeline() as wp:
+                wp.watch("tx:bal")
+                other.set("tx:bal", "999")
+                wp.multi()
+                wp.incr("tx:bal")
+                aborted = False
+                try:
+                    wp.execute()
+                except valkey.WatchError:
+                    aborted = True
+                assert aborted
+        finally:
+            other.close()
+        assert client.get("tx:bal") == "999"
+
+    def test_pubsub() -> None:
+        ps = client.pubsub()
+        ps.subscribe("news:blood")
+        ps.psubscribe("events:*")
+        # Drain subscribe acks
+        time.sleep(0.05)
+        pub = valkey.Valkey(host="127.0.0.1", port=port, protocol=protocol, decode_responses=True)
+        try:
+            assert pub.publish("news:blood", "hello-pubsub") == 1
+            assert pub.publish("events:login", "matt") == 1
+            assert "news:blood" in pub.pubsub_channels()
+            assert pub.pubsub_numpat() >= 1
+        finally:
+            pub.close()
+        got = []
+        deadline = time.time() + 1.5
+        while len(got) < 2 and time.time() < deadline:
+            msg = ps.get_message(timeout=0.1)
+            if msg and msg.get("type") in ("message", "pmessage"):
+                got.append((msg["type"], msg["channel"], msg["data"]))
+        ps.close()
+        assert ("message", "news:blood", "hello-pubsub") in got
+        assert ("pmessage", "events:login", "matt") in got
+
+    def test_blocking_ops() -> None:
+        client.delete("blk:q", "blk:z")
+        # Immediate timeout on empty key
+        assert client.blpop(["blk:q"], timeout=0.05) is None
+        # Live wake-up from another connection
+        def producer() -> None:
+            time.sleep(0.06)
+            p = valkey.Valkey(host="127.0.0.1", port=port, protocol=protocol, decode_responses=True)
+            try:
+                p.rpush("blk:q", "job-42")
+                time.sleep(0.04)
+                p.zadd("blk:z", {"urgent": 1.0})
+            finally:
+                p.close()
+
+        t = threading.Thread(target=producer, daemon=True)
+        t.start()
+        res_l = client.blpop(["blk:q"], timeout=2)
+        assert tuple(res_l) == ("blk:q", "job-42")
+        res_z = client.bzpopmin(["blk:z"], timeout=2)
+        assert res_z[0] == "blk:z" and res_z[1] == "urgent" and float(res_z[2]) == 1.0
+        t.join(timeout=2.0)
+
+    def test_slowlog_and_monitor() -> None:
+        client.config_set("slowlog-log-slower-than", "0")
+        client.slowlog_reset()
+        client.set("sl:k", "v")
+        entries = client.slowlog_get(5)
+        assert len(entries) >= 1
+        client.config_set("slowlog-log-slower-than", "10000")
+        # MONITOR live capture over raw socket
+        with socket.create_connection(("127.0.0.1", port), timeout=1.0) as ms:
+            ms.sendall(b"*1\r\n$7\r\nMONITOR\r\n")
+            assert ms.recv(64).startswith(b"+OK\r\n")
+            client.set("mon:key", "monval")
+            ms.settimeout(1.0)
+            captured = ms.recv(1024)
+            assert b'"mon:key"' in captured and b'"monval"' in captured
+
     check("Strings + LCS", test_strings)
     check("Hashes + Valkey 8/9 HEXPIRE", test_hashes_and_hexpire)
     check("Lists", test_lists)
@@ -154,8 +245,45 @@ def run_suite_for_protocol(port: int, protocol: int) -> list[tuple[str, bool, st
     check("Sorted Sets (Skip List)", test_zsets)
     check("Bitmaps, BITFIELD & SORT", test_bitmaps_and_sort)
     check("Pipelining & TTL", test_pipeline_and_ttl)
+    check("Transactions (MULTI/EXEC/WATCH)", test_transactions)
+    check("Pub/Sub (SUBSCRIBE/PSUBSCRIBE/PUBLISH)", test_pubsub)
+    check("Blocking Ops (BLPOP/BZPOPMIN)", test_blocking_ops)
+    check("SLOWLOG & MONITOR", test_slowlog_and_monitor)
     client.close()
     return results
+
+
+def test_sighup_reload(binary: str) -> tuple[str, bool, str]:
+    port = 16585
+    with tempfile.NamedTemporaryFile("w", suffix=".toml", delete=False) as tf:
+        cfg_path = tf.name
+        tf.write(f'bind = "127.0.0.1"\nport = {port}\ntimeout = 0\n')
+    proc = subprocess.Popen([binary, "-c", cfg_path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        wait_port(port)
+        c = valkey.Valkey(host="127.0.0.1", port=port, protocol=2, decode_responses=True)
+        try:
+            assert c.config_get("timeout")["timeout"] == "0"
+            with open(cfg_path, "w", encoding="utf-8") as f:
+                f.write(f'bind = "127.0.0.1"\nport = {port}\ntimeout = 123\n')
+            proc.send_signal(signal.SIGHUP)
+            time.sleep(0.15)
+            assert c.config_get("timeout")["timeout"] == "123"
+            return ("SIGHUP live config reload", True, "")
+        finally:
+            c.close()
+    except Exception as exc:
+        return ("SIGHUP live config reload", False, repr(exc))
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        try:
+            os.unlink(cfg_path)
+        except OSError:
+            pass
 
 
 def main() -> int:
@@ -176,6 +304,7 @@ def main() -> int:
             proc.wait(timeout=2.0)
         except subprocess.TimeoutExpired:
             proc.kill()
+    all_results.append(test_sighup_reload(binary))
 
     passed = 0
     failed = 0

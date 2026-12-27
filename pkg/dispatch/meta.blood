@@ -1,8 +1,26 @@
 /// Command metadata, client session state, and runtime options for bloodkey dispatch.
 namespace dispatch
 
-pub const SERVER_VERSION: str = "0.2.0"
+pub const SERVER_VERSION: str = "0.3.0"
 pub const VALKEY_COMPAT_VERSION: str = "8.1.0"
+
+/// Watched key snapshot recorded by `WATCH` for optimistic CAS on `EXEC`.
+pub struct WatchedKey {
+    pub db: u64
+    pub key: std.bytes.Bytes
+    pub epoch: u64
+    pub live_ver: u64
+    pub del_ver: u64
+}
+
+/// One recorded slow command entry for `SLOWLOG GET`.
+pub struct SlowlogEntry {
+    pub id: u64
+    pub timestamp_sec: i64
+    pub duration_us: i64
+    pub args: Vec<std.bytes.Bytes>
+    pub client_name: str
+}
 
 /// Per-connection session state tracked by the server reactor.
 pub struct Session {
@@ -12,6 +30,13 @@ pub struct Session {
     pub authed: bool
     pub name: str
     pub should_close: bool
+    pub in_multi: bool
+    pub multi_dirty: bool
+    pub multi_queue: Vec<Vec<std.bytes.Bytes>>
+    pub watched: Vec<WatchedKey>
+    pub sub_channels: Vec<std.bytes.Bytes>
+    pub sub_patterns: Vec<std.bytes.Bytes>
+    pub monitoring: bool
 }
 
 pub fn Session.new(id: u64, require_auth: bool) -> Session {
@@ -22,7 +47,29 @@ pub fn Session.new(id: u64, require_auth: bool) -> Session {
         authed: !require_auth
         name: ""
         should_close: false
+        in_multi: false
+        multi_dirty: false
+        multi_queue: []
+        watched: []
+        sub_channels: []
+        sub_patterns: []
+        monitoring: false
     }
+}
+
+pub fn Session.is_subscribed(s: Session) -> bool {
+    s.sub_channels.len() > 0u64 || s.sub_patterns.len() > 0u64
+}
+
+pub fn Session.total_subscriptions(s: Session) -> u64 {
+    s.sub_channels.len() + s.sub_patterns.len()
+}
+
+pub fn Session.clear_txn(mut s: Session) {
+    s.in_multi = false
+    s.multi_dirty = false
+    s.multi_queue = []
+    s.watched = []
 }
 
 /// Pure runtime options mirrored from `config.Config` (no filesystem/env caps needed).
@@ -39,6 +86,48 @@ pub struct RuntimeOptions {
     pub slowlog_max_len: u64 = 128u64
     pub log_level: str = "info"
     pub compat_params: std.Map<str, str> = std.Map.new()
+    pub slowlog: Vec<SlowlogEntry> = []
+    pub slowlog_next_id: u64 = 0u64
+    pub connected_clients: u32 = 0u32
+}
+
+pub fn RuntimeOptions.record_slowlog(
+    mut o: RuntimeOptions,
+    timestamp_sec: i64,
+    duration_us: i64,
+    args: [std.bytes.Bytes],
+    client_name: str,
+) {
+    if o.slowlog_log_slower_than_us < 0i64 || o.slowlog_max_len == 0u64 { return }
+    if duration_us < o.slowlog_log_slower_than_us { return }
+    let id = o.slowlog_next_id
+    o.slowlog_next_id = o.slowlog_next_id + 1u64
+    let copied = Vec.with_capacity<std.bytes.Bytes>(if args.len() > 32u64 { 32u64 } else { args.len() })
+    let lim = if args.len() > 32u64 { 32u64 } else { args.len() }
+    for i in 0u64..lim {
+        copied.push(args[i].clone())
+    }
+    o.slowlog.push(SlowlogEntry {
+        id
+        timestamp_sec
+        duration_us
+        args: move copied
+        client_name: client_name.clone()
+    })
+    if o.slowlog.len() > o.slowlog_max_len {
+        let drop_n = o.slowlog.len() - o.slowlog_max_len
+        let kept = Vec.with_capacity<SlowlogEntry>(o.slowlog_max_len)
+        for i in drop_n..o.slowlog.len() {
+            kept.push(SlowlogEntry {
+                id: o.slowlog[i].id
+                timestamp_sec: o.slowlog[i].timestamp_sec
+                duration_us: o.slowlog[i].duration_us
+                args: o.slowlog[i].args.clone()
+                client_name: o.slowlog[i].client_name.clone()
+            })
+        }
+        o.slowlog = move kept
+    }
 }
 
 pub fn RuntimeOptions.default() -> RuntimeOptions {
@@ -239,7 +328,61 @@ pub fn all_commands() -> Vec<CommandMeta> {
     cmds.push(CommandMeta { name: "sort", arity: -2, first_key: 1, last_key: 1, step: 1, is_write: true, is_fast: false, is_admin: false })
     cmds.push(CommandMeta { name: "sort_ro", arity: -2, first_key: 1, last_key: 1, step: 1, is_write: false, is_fast: false, is_admin: false })
     cmds.push(CommandMeta { name: "lcs", arity: -3, first_key: 1, last_key: 2, step: 1, is_write: false, is_fast: false, is_admin: false })
+    // Transactions
+    cmds.push(CommandMeta { name: "multi", arity: 1, first_key: 0, last_key: 0, step: 0, is_write: false, is_fast: true, is_admin: false })
+    cmds.push(CommandMeta { name: "exec", arity: 1, first_key: 0, last_key: 0, step: 0, is_write: false, is_fast: false, is_admin: false })
+    cmds.push(CommandMeta { name: "discard", arity: 1, first_key: 0, last_key: 0, step: 0, is_write: false, is_fast: true, is_admin: false })
+    cmds.push(CommandMeta { name: "watch", arity: -2, first_key: 1, last_key: -1, step: 1, is_write: false, is_fast: true, is_admin: false })
+    cmds.push(CommandMeta { name: "unwatch", arity: 1, first_key: 0, last_key: 0, step: 0, is_write: false, is_fast: true, is_admin: false })
+    // Pub/Sub
+    cmds.push(CommandMeta { name: "publish", arity: 3, first_key: 0, last_key: 0, step: 0, is_write: false, is_fast: true, is_admin: false })
+    cmds.push(CommandMeta { name: "subscribe", arity: -2, first_key: 0, last_key: 0, step: 0, is_write: false, is_fast: false, is_admin: false })
+    cmds.push(CommandMeta { name: "unsubscribe", arity: -1, first_key: 0, last_key: 0, step: 0, is_write: false, is_fast: false, is_admin: false })
+    cmds.push(CommandMeta { name: "psubscribe", arity: -2, first_key: 0, last_key: 0, step: 0, is_write: false, is_fast: false, is_admin: false })
+    cmds.push(CommandMeta { name: "punsubscribe", arity: -1, first_key: 0, last_key: 0, step: 0, is_write: false, is_fast: false, is_admin: false })
+    cmds.push(CommandMeta { name: "pubsub", arity: -2, first_key: 0, last_key: 0, step: 0, is_write: false, is_fast: false, is_admin: false })
+    cmds.push(CommandMeta { name: "spublish", arity: 3, first_key: 1, last_key: 1, step: 1, is_write: false, is_fast: true, is_admin: false })
+    cmds.push(CommandMeta { name: "ssubscribe", arity: -2, first_key: 1, last_key: -1, step: 1, is_write: false, is_fast: false, is_admin: false })
+    cmds.push(CommandMeta { name: "sunsubscribe", arity: -1, first_key: 1, last_key: -1, step: 1, is_write: false, is_fast: false, is_admin: false })
+    // Blocking List & ZSet commands
+    cmds.push(CommandMeta { name: "blpop", arity: -3, first_key: 1, last_key: -2, step: 1, is_write: true, is_fast: false, is_admin: false })
+    cmds.push(CommandMeta { name: "brpop", arity: -3, first_key: 1, last_key: -2, step: 1, is_write: true, is_fast: false, is_admin: false })
+    cmds.push(CommandMeta { name: "blmove", arity: 6, first_key: 1, last_key: 2, step: 1, is_write: true, is_fast: false, is_admin: false })
+    cmds.push(CommandMeta { name: "brpoplpush", arity: 4, first_key: 1, last_key: 2, step: 1, is_write: true, is_fast: false, is_admin: false })
+    cmds.push(CommandMeta { name: "blmpop", arity: -5, first_key: 3, last_key: 3, step: 1, is_write: true, is_fast: false, is_admin: false })
+    cmds.push(CommandMeta { name: "bzpopmin", arity: -3, first_key: 1, last_key: -2, step: 1, is_write: true, is_fast: true, is_admin: false })
+    cmds.push(CommandMeta { name: "bzpopmax", arity: -3, first_key: 1, last_key: -2, step: 1, is_write: true, is_fast: true, is_admin: false })
+    cmds.push(CommandMeta { name: "bzmpop", arity: -5, first_key: 3, last_key: 3, step: 1, is_write: true, is_fast: false, is_admin: false })
+    // Observability
+    cmds.push(CommandMeta { name: "slowlog", arity: -2, first_key: 0, last_key: 0, step: 0, is_write: false, is_fast: false, is_admin: true })
+    cmds.push(CommandMeta { name: "monitor", arity: 1, first_key: 0, last_key: 0, step: 0, is_write: false, is_fast: false, is_admin: true })
     cmds
+}
+
+/// Check whether `cmd_upper` with `argc` arguments is valid to queue inside `MULTI`.
+/// Returns `Some(error_message)` if unknown command or invalid arity.
+pub fn validate_queued_command(cmd_raw: [u8], argc: u64) -> Option<str> {
+    let cmds = all_commands()
+    let found = for m in cmds {
+        if resp.bytes_eq_ascii_ci(cmd_raw, m.name) {
+            let ok = if m.arity > 0i64 {
+                argc == m.arity.to_u64()
+            } else {
+                argc >= (-m.arity).to_u64()
+            }
+            if !ok {
+                return .Some("ERR wrong number of arguments for '${m.name}' command")
+            }
+            break true
+        }
+    } else {
+        false
+    }
+    if !found {
+        let name = resp.bytes_to_str_lossy(cmd_raw)
+        return .Some("ERR unknown command '${name}'")
+    }
+    .None
 }
 
 pub fn encode_command_meta(mut out: std.bytes.Bytes, m: CommandMeta, proto: resp.Protocol) {

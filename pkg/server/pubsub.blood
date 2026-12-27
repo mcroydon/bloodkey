@@ -1,0 +1,376 @@
+/// Pub/Sub (`SUBSCRIBE`, `UNSUBSCRIBE`, `PSUBSCRIBE`, `PUNSUBSCRIBE`, `PUBLISH`, `PUBSUB`,
+/// sharded `S*` aliases) and `MONITOR` fan-out for the bloodkey server reactor.
+namespace server
+
+priv fn bytes_slice_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn vec_contains_bytes(list: [std.bytes.Bytes], target: [u8]) -> bool {
+    for item in list {
+        if bytes_slice_eq(item.view_of(), target) { return true }
+    }
+    false
+}
+
+priv fn vec_remove_bytes(mut list: Vec<std.bytes.Bytes>, target: [u8]) -> bool {
+    let idx: Option<u64> = .None
+    for i in 0u64..list.len() {
+        if bytes_slice_eq(list[i].view_of(), target) {
+            idx = .Some(i)
+            break
+        }
+    }
+    let .Some(pos) = idx else { return false }
+    let next = Vec.with_capacity<std.bytes.Bytes>(list.len() - 1u64)
+    for i in 0u64..list.len() {
+        if i != pos { next.push(list[i].clone()) }
+    }
+    list = move next
+    true
+}
+
+priv fn encode_push_header(mut out: std.bytes.Bytes, count: u64, proto: resp.Protocol) {
+    match proto {
+        .Resp3 => {
+            out.push_byte(62u8) // '>'
+            out.push_u64(count)
+            out.push_str("\r\n")
+        }
+        .Resp2 => resp.encode_array_header(mut out, count)
+    }
+}
+
+priv fn encode_sub_reply(mut out: std.bytes.Bytes, kind: str, target: Option<[u8]>, total: u64, proto: resp.Protocol) {
+    encode_push_header(mut out, 3u64, proto)
+    resp.encode_bulk_str(mut out, kind)
+    match target {
+        .Some(t) => resp.encode_bulk_slice(mut out, t)
+        .None => resp.encode_null(mut out, proto)
+    }
+    resp.encode_int(mut out, total.to_i64())
+}
+
+priv fn encode_pub_message(mut out: std.bytes.Bytes, channel: [u8], payload: [u8], proto: resp.Protocol) {
+    encode_push_header(mut out, 3u64, proto)
+    resp.encode_bulk_str(mut out, "message")
+    resp.encode_bulk_slice(mut out, channel)
+    resp.encode_bulk_slice(mut out, payload)
+}
+
+priv fn encode_pub_pmessage(mut out: std.bytes.Bytes, pattern: [u8], channel: [u8], payload: [u8], proto: resp.Protocol) {
+    encode_push_header(mut out, 4u64, proto)
+    resp.encode_bulk_str(mut out, "pmessage")
+    resp.encode_bulk_slice(mut out, pattern)
+    resp.encode_bulk_slice(mut out, channel)
+    resp.encode_bulk_slice(mut out, payload)
+}
+
+priv fn is_pubsub_allowed_in_sub_mode(cmd: str) -> bool {
+    cmd == "SUBSCRIBE" || cmd == "UNSUBSCRIBE" || cmd == "PSUBSCRIBE" || cmd == "PUNSUBSCRIBE"
+        || cmd == "SSUBSCRIBE" || cmd == "SUNSUBSCRIBE"
+        || cmd == "PING" || cmd == "QUIT" || cmd == "RESET"
+}
+
+/// Returns `true` if `cmd` was handled as a Pub/Sub command (or rejected by subscriber-mode gate).
+priv fn try_handle_pubsub(
+    mut slots: Vec<ClientSlot>,
+    sidx: u64,
+    cmd: str,
+    args: [std.bytes.Bytes],
+    mut poller: std.sys.Poller,
+) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let in_sub = slots[sidx].session.is_subscribed()
+    let in_multi = slots[sidx].session.in_multi
+
+    // Enforce subscriber-mode command restriction
+    if in_sub && !is_pubsub_allowed_in_sub_mode(cmd) {
+        let lower = resp.bytes_to_str_lossy(args[0].view_of())
+        resp.encode_error(
+            mut slots[sidx].tx,
+            "ERR Can't execute '${lower}': only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT / RESET are allowed in this context",
+        )
+        return true
+    }
+
+    // PING inside subscriber mode has special RESP2 wire format: ["pong", msg]
+    if in_sub && cmd == "PING" {
+        if args.len() > 2u64 {
+            resp.encode_error(mut slots[sidx].tx, "ERR wrong number of arguments for 'ping' command")
+            return true
+        }
+        let proto = slots[sidx].session.proto
+        match proto {
+            .Resp3 => {
+                if args.len() == 2u64 {
+                    resp.encode_bulk_slice(mut slots[sidx].tx, args[1].view_of())
+                } else {
+                    resp.encode_simple(mut slots[sidx].tx, "PONG")
+                }
+            }
+            .Resp2 => {
+                resp.encode_array_header(mut slots[sidx].tx, 2u64)
+                resp.encode_bulk_str(mut slots[sidx].tx, "pong")
+                if args.len() == 2u64 {
+                    resp.encode_bulk_slice(mut slots[sidx].tx, args[1].view_of())
+                } else {
+                    resp.encode_bulk_str(mut slots[sidx].tx, "")
+                }
+            }
+        }
+        return true
+    }
+
+    // Do not intercept PUBLISH/PUBSUB when queueing inside MULTI — wait: PUBLISH inside MULTI
+    // needs server-side fan-out if we allow it, so only intercept when not in_multi (except sub cmds).
+    if in_multi { return false }
+
+    if cmd == "SUBSCRIBE" || cmd == "SSUBSCRIBE" {
+        if args.len() < 2u64 {
+            resp.encode_error(mut slots[sidx].tx, "ERR wrong number of arguments for 'subscribe' command")
+            return true
+        }
+        let proto = slots[sidx].session.proto
+        let kind = if cmd == "SSUBSCRIBE" { "ssubscribe" } else { "subscribe" }
+        for i in 1u64..args.len() {
+            let ch = args[i].view_of()
+            if !vec_contains_bytes(slots[sidx].session.sub_channels.view_of(), ch) {
+                slots[sidx].session.sub_channels.push(args[i].clone())
+            }
+            let total = slots[sidx].session.total_subscriptions()
+            encode_sub_reply(mut slots[sidx].tx, kind, .Some(ch), total, proto)
+        }
+        return true
+    }
+
+    if cmd == "UNSUBSCRIBE" || cmd == "SUNSUBSCRIBE" {
+        let proto = slots[sidx].session.proto
+        let kind = if cmd == "SUNSUBSCRIBE" { "sunsubscribe" } else { "unsubscribe" }
+        if args.len() == 1u64 {
+            let existing = std.mem.replace(mut slots[sidx].session.sub_channels, [])
+            if existing.len() == 0u64 {
+                let total = slots[sidx].session.total_subscriptions()
+                encode_sub_reply(mut slots[sidx].tx, kind, .None, total, proto)
+            } else {
+                let remaining = existing.len()
+                for ch in existing {
+                    remaining = remaining - 1u64
+                    let total = remaining + slots[sidx].session.sub_patterns.len()
+                    encode_sub_reply(mut slots[sidx].tx, kind, .Some(ch.view_of()), total, proto)
+                }
+            }
+        } else {
+            for i in 1u64..args.len() {
+                let ch = args[i].view_of()
+                let _ = vec_remove_bytes(mut slots[sidx].session.sub_channels, ch)
+                let total = slots[sidx].session.total_subscriptions()
+                encode_sub_reply(mut slots[sidx].tx, kind, .Some(ch), total, proto)
+            }
+        }
+        return true
+    }
+
+    if cmd == "PSUBSCRIBE" {
+        if args.len() < 2u64 {
+            resp.encode_error(mut slots[sidx].tx, "ERR wrong number of arguments for 'psubscribe' command")
+            return true
+        }
+        let proto = slots[sidx].session.proto
+        for i in 1u64..args.len() {
+            let pat = args[i].view_of()
+            if !vec_contains_bytes(slots[sidx].session.sub_patterns.view_of(), pat) {
+                slots[sidx].session.sub_patterns.push(args[i].clone())
+            }
+            let total = slots[sidx].session.total_subscriptions()
+            encode_sub_reply(mut slots[sidx].tx, "psubscribe", .Some(pat), total, proto)
+        }
+        return true
+    }
+
+    if cmd == "PUNSUBSCRIBE" {
+        let proto = slots[sidx].session.proto
+        if args.len() == 1u64 {
+            let existing = std.mem.replace(mut slots[sidx].session.sub_patterns, [])
+            if existing.len() == 0u64 {
+                let total = slots[sidx].session.total_subscriptions()
+                encode_sub_reply(mut slots[sidx].tx, "punsubscribe", .None, total, proto)
+            } else {
+                let remaining = existing.len()
+                for pat in existing {
+                    remaining = remaining - 1u64
+                    let total = slots[sidx].session.sub_channels.len() + remaining
+                    encode_sub_reply(mut slots[sidx].tx, "punsubscribe", .Some(pat.view_of()), total, proto)
+                }
+            }
+        } else {
+            for i in 1u64..args.len() {
+                let pat = args[i].view_of()
+                let _ = vec_remove_bytes(mut slots[sidx].session.sub_patterns, pat)
+                let total = slots[sidx].session.total_subscriptions()
+                encode_sub_reply(mut slots[sidx].tx, "punsubscribe", .Some(pat), total, proto)
+            }
+        }
+        return true
+    }
+
+    if cmd == "PUBLISH" || cmd == "SPUBLISH" {
+        if args.len() != 3u64 {
+            resp.encode_error(mut slots[sidx].tx, "ERR wrong number of arguments for 'publish' command")
+            return true
+        }
+        let ch = args[1].view_of()
+        let payload = args[2].view_of()
+        let delivered: i64 = 0i64
+        for i in 0u64..slots.len() {
+            if !slots[i].active || slots[i].closing { continue }
+            let sent_any = false
+            if vec_contains_bytes(slots[i].session.sub_channels.view_of(), ch) {
+                let p = slots[i].session.proto
+                encode_pub_message(mut slots[i].tx, ch, payload, p)
+                delivered = delivered + 1i64
+                sent_any = true
+            }
+            if cmd == "PUBLISH" {
+                let npats = slots[i].session.sub_patterns.len()
+                for pi in 0u64..npats {
+                    let pat = slots[i].session.sub_patterns[pi].view_of()
+                    if store.glob_match(pat, ch) {
+                        let p = slots[i].session.proto
+                        encode_pub_pmessage(mut slots[i].tx, pat, ch, payload, p)
+                        delivered = delivered + 1i64
+                        sent_any = true
+                    }
+                }
+            }
+            if sent_any && i != sidx {
+                let _ = flush_slot_tx(mut slots[i])
+                update_interest(mut poller, i, mut slots[i])
+            }
+        }
+        resp.encode_int(mut slots[sidx].tx, delivered)
+        return true
+    }
+
+    if cmd == "PUBSUB" {
+        if args.len() < 2u64 {
+            resp.encode_error(mut slots[sidx].tx, "ERR wrong number of arguments for 'pubsub' command")
+            return true
+        }
+        let sub = args[1].view_of()
+        if resp.bytes_eq_ascii_ci(sub, "CHANNELS") || resp.bytes_eq_ascii_ci(sub, "SHARDCHANNELS") {
+            let pat_opt: Option<[u8]> = if args.len() >= 3u64 { .Some(args[2].view_of()) } else { .None }
+            let unique: Vec<std.bytes.Bytes> = []
+            for i in 0u64..slots.len() {
+                if !slots[i].active || slots[i].closing { continue }
+                for ch in slots[i].session.sub_channels {
+                    let ok = match pat_opt {
+                        .Some(p) => store.glob_match(p, ch.view_of())
+                        .None => true
+                    }
+                    if ok && !vec_contains_bytes(unique.view_of(), ch.view_of()) {
+                        unique.push(ch.clone())
+                    }
+                }
+            }
+            resp.encode_array_header(mut slots[sidx].tx, unique.len())
+            for ch in unique {
+                resp.encode_bulk_slice(mut slots[sidx].tx, ch.view_of())
+            }
+        } else if resp.bytes_eq_ascii_ci(sub, "NUMSUB") || resp.bytes_eq_ascii_ci(sub, "SHARDNUMSUB") {
+            let n = args.len() - 2u64
+            resp.encode_array_header(mut slots[sidx].tx, n * 2u64)
+            for k in 2u64..args.len() {
+                let ch = args[k].view_of()
+                let cnt: i64 = 0i64
+                for i in 0u64..slots.len() {
+                    if !slots[i].active || slots[i].closing { continue }
+                    if vec_contains_bytes(slots[i].session.sub_channels.view_of(), ch) {
+                        cnt = cnt + 1i64
+                    }
+                }
+                resp.encode_bulk_slice(mut slots[sidx].tx, ch)
+                resp.encode_int(mut slots[sidx].tx, cnt)
+            }
+        } else if resp.bytes_eq_ascii_ci(sub, "NUMPAT") {
+            let total: i64 = 0i64
+            for i in 0u64..slots.len() {
+                if !slots[i].active || slots[i].closing { continue }
+                total = total + slots[i].session.sub_patterns.len().to_i64()
+            }
+            resp.encode_int(mut slots[sidx].tx, total)
+        } else {
+            resp.encode_error(mut slots[sidx].tx, "ERR unknown subcommand for PUBSUB")
+        }
+        return true
+    }
+
+    false
+}
+
+/// Broadcast executed command line to all active `MONITOR` clients.
+priv fn broadcast_monitor(
+    mut slots: Vec<ClientSlot>,
+    sender_idx: u64,
+    db: u64,
+    args: [std.bytes.Bytes],
+    mut poller: std.sys.Poller,
+) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    // Fast check: skip formatting unless at least one active monitor exists
+    let has_mon = for i in 0u64..slots.len() {
+        if slots[i].active && !slots[i].closing && slots[i].session.monitoring && i != sender_idx {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_mon { return }
+
+    let (sec, usec) = store.now_wall_sec_usec()
+    let line = std.bytes.Bytes.new()
+    line.push_byte(43u8) // '+'
+    line.push_i64(sec)
+    line.push_byte(46u8) // '.'
+    // Zero-pad 6-digit microseconds
+    let u = if usec < 0i64 { 0i64 } else { usec }
+    if u < 100_000i64 { line.push_byte(48u8) }
+    if u < 10_000i64 { line.push_byte(48u8) }
+    if u < 1_000i64 { line.push_byte(48u8) }
+    if u < 100i64 { line.push_byte(48u8) }
+    if u < 10i64 { line.push_byte(48u8) }
+    line.push_i64(u)
+    line.push_str(" [")
+    line.push_u64(db)
+    line.push_str(" 127.0.0.1:0]")
+    for a in args {
+        line.push_str(" \"")
+        let bv = a.view_of()
+        for k in 0u64..bv.len() {
+            let c = bv[k]
+            if c == 34u8 || c == 92u8 {
+                line.push_byte(92u8)
+                line.push_byte(c)
+            } else if c >= 32u8 && c < 127u8 {
+                line.push_byte(c)
+            } else {
+                line.push_str("\\x")
+                let hex = "0123456789abcdef"
+                line.push_byte(hex.byte((c >> 4u8).to_u64()))
+                line.push_byte(hex.byte((c & 15u8).to_u64()))
+            }
+        }
+        line.push_byte(34u8)
+    }
+    line.push_str("\r\n")
+
+    for i in 0u64..slots.len() {
+        if slots[i].active && !slots[i].closing && slots[i].session.monitoring && i != sender_idx {
+            slots[i].tx.push_bytes(line.view_of())
+            let _ = flush_slot_tx(mut slots[i])
+            update_interest(mut poller, i, mut slots[i])
+        }
+    }
+}

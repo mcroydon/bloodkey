@@ -289,6 +289,8 @@ priv fn handle_config(mut opts: RuntimeOptions, args: [std.bytes.Bytes], mut out
             ("timeout", "${opts.timeout_secs}")
             ("maxclients", "${opts.max_clients}")
             ("proto-max-bulk-len", "${opts.proto_max_bulk_len}")
+            ("slowlog-log-slower-than", "${opts.slowlog_log_slower_than_us}")
+            ("slowlog-max-len", "${opts.slowlog_max_len}")
             ("loglevel", opts.log_level.clone())
         ]
         let compat_keys: [str; 17] = [
@@ -347,6 +349,22 @@ priv fn handle_config(mut opts: RuntimeOptions, args: [std.bytes.Bytes], mut out
                     return
                 }
                 opts.proto_max_bulk_len = sz.to_u64()
+            } else if resp.bytes_eq_ascii_ci(k, "slowlog-log-slower-than") {
+                let .Some(us) = resp.parse_i64_strict(v) else {
+                    resp.encode_error(mut out, "ERR Invalid argument for CONFIG SET 'slowlog-log-slower-than'")
+                    return
+                }
+                opts.slowlog_log_slower_than_us = us
+            } else if resp.bytes_eq_ascii_ci(k, "slowlog-max-len") {
+                let .Some(ml) = resp.parse_i64_strict(v) else {
+                    resp.encode_error(mut out, "ERR Invalid argument for CONFIG SET 'slowlog-max-len'")
+                    return
+                }
+                if ml < 0i64 {
+                    resp.encode_error(mut out, "ERR Invalid argument for CONFIG SET 'slowlog-max-len'")
+                    return
+                }
+                opts.slowlog_max_len = ml.to_u64()
             } else if resp.bytes_eq_ascii_ci(k, "loglevel") {
                 opts.log_level = resp.bytes_to_str_lossy(v)
             } else if is_compat_config_key(k) {
@@ -383,6 +401,8 @@ priv fn handle_info(st: store.Store, opts: RuntimeOptions, mut out: std.bytes.By
     body.push_str("server_name:bloodkey\r\n")
     body.push_str("tcp_port:${opts.port}\r\n")
     body.push_str("uptime_in_seconds:${uptime}\r\n")
+    body.push_str("\r\n# Clients\r\n")
+    body.push_str("connected_clients:${opts.connected_clients}\r\n")
     body.push_str("\r\n# Stats\r\n")
     body.push_str("total_commands_processed:${st.total_commands_processed}\r\n")
     body.push_str("expired_keys:${st.expired_keys}\r\n")

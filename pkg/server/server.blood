@@ -32,6 +32,7 @@ priv struct ClientSlot {
     tx: std.bytes.Bytes
     tx_off: u64
     session: dispatch.Session
+    blocked: Option<BlockedWaiter>
     last_active_ms: i64
     closing: bool
 }
@@ -45,6 +46,7 @@ priv fn ClientSlot.empty() -> ClientSlot {
         tx: std.bytes.Bytes.new()
         tx_off: 0u64
         session: dispatch.Session.new(0u64, false)
+        blocked: .None
         last_active_ms: 0i64
         closing: false
     }
@@ -132,6 +134,11 @@ priv fn close_slot(mut poller: std.sys.Poller, mut slot: ClientSlot, mut active_
     slot.tx.clear()
     slot.tx_off = 0u64
     slot.closing = false
+    slot.blocked = .None
+    slot.session.sub_channels = []
+    slot.session.sub_patterns = []
+    slot.session.monitoring = false
+    slot.session.clear_txn()
     if active_clients > 0u32 {
         active_clients = active_clients - 1u32
     }
@@ -174,60 +181,135 @@ priv fn process_slot_rx(
     mut st: store.Store,
     mut opts: dispatch.RuntimeOptions,
     limits: resp.Limits,
-    mut slot: ClientSlot,
+    mut slots: Vec<ClientSlot>,
+    sidx: u64,
+    mut poller: std.sys.Poller,
     now_ms: i64,
-) -> bool needs { std.sys.Clock } {
-    // Returns false if client should be immediately closed after flushing error reply
+    mut block_seq: u64,
+) -> (bool, bool) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    // Returns (ok_to_keep_open, woken_other_has_rx)
     let processed: u32 = 0u32
-    while processed < MAX_CMDS_PER_WAKE && slot.rx.len() > 0u64 && !slot.closing {
-        let parsed = resp.parse_command(slot.rx.view_of(), limits)
+    let woken_rx = false
+    while processed < MAX_CMDS_PER_WAKE
+        && slots[sidx].rx.len() > 0u64
+        && !slots[sidx].closing
+        && (slots[sidx].blocked is .None)
+    {
+        let parsed = resp.parse_command(slots[sidx].rx.view_of(), limits)
         match parsed {
             .Incomplete => break
             .Empty { consumed } => {
-                if consumed >= slot.rx.len() {
-                    slot.rx.clear()
+                if consumed >= slots[sidx].rx.len() {
+                    slots[sidx].rx.clear()
                 } else {
-                    slot.rx.consume(consumed)
+                    slots[sidx].rx.consume(consumed)
                 }
             }
             .Error { message, fatal } => {
-                resp.encode_error(mut slot.tx, message)
-                slot.rx.clear()
+                resp.encode_error(mut slots[sidx].tx, message)
+                slots[sidx].rx.clear()
                 if fatal {
-                    slot.closing = true
-                    return false
+                    slots[sidx].closing = true
+                    return (false, woken_rx)
                 }
                 break
             }
             .Command { args, consumed } => {
-                if consumed >= slot.rx.len() {
-                    slot.rx.clear()
+                if consumed >= slots[sidx].rx.len() {
+                    slots[sidx].rx.clear()
                 } else {
-                    slot.rx.consume(consumed)
+                    slots[sidx].rx.consume(consumed)
                 }
-                slot.last_active_ms = now_ms
-                dispatch.execute(mut st, mut slot.session, mut opts, args.view_of(), mut slot.tx)
+                slots[sidx].last_active_ms = now_ms
+                if args.len() == 0u64 { continue }
+                let cmd = resp.bytes_to_ascii_upper(args[0].view_of())
+
+                // Broadcast to MONITOR clients (skip AUTH/HELLO to avoid leaking passwords)
+                if cmd != "AUTH" && cmd != "HELLO" && cmd != "MONITOR" {
+                    let db_num = slots[sidx].session.db
+                    broadcast_monitor(mut slots, sidx, db_num, args.view_of(), mut poller)
+                }
+
+                // MONITOR command
+                if cmd == "MONITOR" && slots[sidx].session.authed && !slots[sidx].session.in_multi && !slots[sidx].session.is_subscribed() {
+                    if args.len() != 1u64 {
+                        resp.encode_error(mut slots[sidx].tx, "ERR wrong number of arguments for 'monitor' command")
+                    } else {
+                        slots[sidx].session.monitoring = true
+                        resp.encode_ok(mut slots[sidx].tx)
+                    }
+                    processed = processed + 1u32
+                    continue
+                }
+
+                // Pub/Sub & subscriber-mode gate
+                if slots[sidx].session.authed && try_handle_pubsub(mut slots, sidx, cmd, args.view_of(), mut poller) {
+                    processed = processed + 1u32
+                    if slots[sidx].session.should_close {
+                        slots[sidx].closing = true
+                        break
+                    }
+                    continue
+                }
+
+                // Blocking List & ZSet commands
+                if try_handle_blocking(mut st, mut slots, sidx, cmd, args.view_of(), now_ms, mut block_seq) {
+                    processed = processed + 1u32
+                    continue
+                }
+
+                // Standard Valkey command dispatch
+                let may_wake = dispatch.execute_with_mutation(
+                    mut st,
+                    mut slots[sidx].session,
+                    mut opts,
+                    args.view_of(),
+                    mut slots[sidx].tx,
+                )
                 processed = processed + 1u32
-                if slot.session.should_close {
-                    slot.closing = true
+                if may_wake {
+                    if wake_blocked_waiters(mut st, mut slots, mut poller, now_ms) {
+                        woken_rx = true
+                    }
+                }
+                if slots[sidx].session.should_close {
+                    slots[sidx].closing = true
                     break
                 }
             }
         }
     }
-    true
+    (true, woken_rx)
+}
+
+/// Apply runtime-safe reloaded config options without dropping active connections.
+priv fn apply_reloaded_config(mut opts: dispatch.RuntimeOptions, cfg: config.Config) {
+    opts.timeout_secs = cfg.timeout_secs
+    opts.proto_max_bulk_len = cfg.proto_max_bulk_len
+    opts.client_query_buffer_limit = cfg.client_query_buffer_limit
+    opts.max_clients = cfg.max_clients
+    opts.slowlog_log_slower_than_us = cfg.slowlog_log_slower_than_us
+    opts.slowlog_max_len = cfg.slowlog_max_len
+    opts.log_level = cfg.log_level.clone()
+    opts.requirepass = cfg.requirepass.clone()
 }
 
 /// Bind a TCP listener for `cfg` and run the non-blocking `Poll` event loop.
-/// Pass `max_ticks > 0` for bounded test runs; `0` runs indefinitely.
-pub fn serve_bounded(config: config.Config, max_ticks: u64, on_bound: |u16|) needs {
-    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll
+/// Pass `max_ticks > 0` for bounded test runs; `0` runs indefinitely until `SIGINT`/`SIGTERM`.
+/// When `config_path` is `Some`, receiving `SIGHUP` validates and reloads runtime options live.
+pub fn serve_bounded_with_config(
+    initial_config: config.Config,
+    config_path: Option<str>,
+    max_ticks: u64,
+    on_bound: |u16|,
+) needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals
 } fails { Error } {
-    let addr = parse_socket_addr(config.bind, config.port)?
+    let addr = parse_socket_addr(initial_config.bind, initial_config.port)?
     let listener = try {
         std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true })?
     } catch {
-        err => fail Error { detail: "failed to listen on ${config.bind}:${config.port}: ${err.kind}" }
+        err => fail Error { detail: "failed to listen on ${initial_config.bind}:${initial_config.port}: ${err.kind}" }
     }
     let _ = try {
         std.sys.Net.set_nonblocking(listener, true)?
@@ -238,7 +320,7 @@ pub fn serve_bounded(config: config.Config, max_ticks: u64, on_bound: |u16|) nee
             fail Error { detail: "failed to set listener non-blocking: ${err.kind}" }
         }
     }
-    let bound_port = try { std.sys.Net.local_port(listener)? } catch { std.sys.IoError { .. } => config.port }
+    let bound_port = try { std.sys.Net.local_port(listener)? } catch { std.sys.IoError { .. } => initial_config.port }
     on_bound(bound_port)
 
     let poller = try { std.sys.Poll.open()? } catch {
@@ -259,47 +341,103 @@ pub fn serve_bounded(config: config.Config, max_ticks: u64, on_bound: |u16|) nee
         }
     }
 
-    let st = store.Store.new(config.databases)
-    let opts = runtime_opts_from_config(config)
+    let st = store.Store.new(initial_config.databases)
+    let opts = runtime_opts_from_config(initial_config)
     let slots: Vec<ClientSlot> = []
     let free_slots: Vec<u64> = []
     let events = Vec.with_capacity<std.sys.PollEvent>(128u64)
     let next_client_id: u64 = 1u64
     let active_clients: u32 = 0u32
+    let block_seq: u64 = 0u64
     let last_expire_ms = store.now_wall_ms()
     let ticks: u64 = 0u64
     let has_pending_rx = false
 
-    while max_ticks == 0u64 || ticks < max_ticks {
+    let sigs = try {
+        std.sys.Signals.open([.Int, .Term, .Hup])?
+    } catch {
+        err => {
+            let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
+            close_raw_fd(listener_raw)
+            fail Error { detail: "failed to open signal watcher: ${err.kind}" }
+        }
+    }
+    defer { let _ = try { std.sys.Signals.close(move sigs)?; true } catch { std.sys.IoError { .. } => false } }
+    let stop_requested = false
+    let max_resp_depth = initial_config.max_resp_depth
+
+    while !stop_requested && (max_ticks == 0u64 || ticks < max_ticks) {
         ticks = ticks + 1u64
-        let wait_ns: u64 = if has_pending_rx { 0u64 } else { POLL_TIMEOUT_NS }
+        // Poll pending OS signals (SIGINT / SIGTERM graceful shutdown, SIGHUP live reload)
+        loop {
+            let ev_opt: Option<std.sys.Signal> = try {
+                std.sys.Signals.try_recv(sigs)?
+            } catch {
+                std.sys.IoError { .. } => .None
+            }
+            match ev_opt {
+                .None => break
+                .Some(.Int) => {
+                    stop_requested = true
+                    break
+                }
+                .Some(.Term) => {
+                    stop_requested = true
+                    break
+                }
+                .Some(.Hup) => {
+                    if config_path is .Some(path) {
+                        let reloaded: Option<config.Config> = try {
+                            let c = config.load_file(path)?
+                            config.validate(c)?
+                            .Some(move c)
+                        } catch {
+                            config.Error { .. } => .None
+                        }
+                        if reloaded is .Some(new_cfg) {
+                            max_resp_depth = new_cfg.max_resp_depth
+                            apply_reloaded_config(mut opts, new_cfg)
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if stop_requested { break }
+        opts.connected_clients = active_clients
+        let pre_ms = store.now_wall_ms()
+        let wait_ns: u64 = if has_pending_rx { 0u64 } else { next_poll_timeout_ns(slots.view_of(), pre_ms, POLL_TIMEOUT_NS) }
         let _ = try {
             std.sys.Poll.wait(mut poller, mut events, .Some(wait_ns))?
         } catch {
             std.sys.IoError { .. } => 0u64
         }
         let now_ms = store.now_wall_ms()
+        if expire_blocked_waiters(mut slots, mut poller, now_ms) {
+            has_pending_rx = true
+        }
         let limits = resp.Limits {
             max_bulk_len: opts.proto_max_bulk_len
             max_multibulk_len: 1_048_576u64
             max_inline_len: 65_536u64
-            max_depth: config.max_resp_depth
+            max_depth: max_resp_depth
         }
 
         // Drain any clients that still had pipelined commands buffered from the previous tick
         if has_pending_rx {
             has_pending_rx = false
             for sidx in 0u64..slots.len() {
-                if slots[sidx].active && !slots[sidx].closing && slots[sidx].rx.len() > 0u64 {
+                if slots[sidx].active && !slots[sidx].closing && (slots[sidx].blocked is .None) && slots[sidx].rx.len() > 0u64 {
                     let before = slots[sidx].rx.len()
-                    let _ = process_slot_rx(mut st, mut opts, limits, mut slots[sidx], now_ms)
+                    let (_, woken_rx) = process_slot_rx(mut st, mut opts, limits, mut slots, sidx, mut poller, now_ms, mut block_seq)
+                    if woken_rx { has_pending_rx = true }
                     let drop_c = !flush_slot_tx(mut slots[sidx])
                         || (slots[sidx].closing && slots[sidx].tx_off >= slots[sidx].tx.len())
                     if drop_c {
                         close_slot(mut poller, mut slots[sidx], mut active_clients)
                         free_slots.push(sidx)
                     } else {
-                        if slots[sidx].rx.len() > 0u64 && slots[sidx].rx.len() < before {
+                        if slots[sidx].rx.len() > 0u64 && slots[sidx].rx.len() < before && (slots[sidx].blocked is .None) {
                             has_pending_rx = true
                         }
                         update_interest(mut poller, sidx, mut slots[sidx])
@@ -341,6 +479,7 @@ pub fn serve_bounded(config: config.Config, max_ticks: u64, on_bound: |u16|) nee
                         tx: std.bytes.Bytes.with_capacity(4096u64)
                         tx_off: 0u64
                         session: dispatch.Session.new(cid, require_auth)
+                        blocked: .None
                         last_active_ms: now_ms
                         closing: false
                     }
@@ -393,8 +532,9 @@ pub fn serve_bounded(config: config.Config, max_ticks: u64, on_bound: |u16|) nee
                         drop_conn = true
                     } else {
                         let before_rx = slots[sidx].rx.len()
-                        let _ = process_slot_rx(mut st, mut opts, limits, mut slots[sidx], now_ms)
-                        if slots[sidx].rx.len() > 0u64 && slots[sidx].rx.len() < before_rx && !slots[sidx].closing {
+                        let (_, woken_rx) = process_slot_rx(mut st, mut opts, limits, mut slots, sidx, mut poller, now_ms, mut block_seq)
+                        if woken_rx { has_pending_rx = true }
+                        if slots[sidx].rx.len() > 0u64 && slots[sidx].rx.len() < before_rx && !slots[sidx].closing && (slots[sidx].blocked is .None) {
                             has_pending_rx = true
                         }
                         if peer_eof && slots[sidx].rx.len() == 0u64 {
@@ -451,9 +591,23 @@ pub fn serve_bounded(config: config.Config, max_ticks: u64, on_bound: |u16|) nee
     close_raw_fd(listener_raw)
 }
 
+/// Bind and run for `max_ticks` reactor ticks (helper for tests).
+pub fn serve_bounded(config: config.Config, max_ticks: u64, on_bound: |u16|) needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals
+} fails { Error } {
+    serve_bounded_with_config(config, .None, max_ticks, on_bound)?
+}
+
+/// Run the server indefinitely until terminated, reloading `config_path` on `SIGHUP`.
+pub fn serve_with_config(config: config.Config, config_path: Option<str>, on_bound: |u16|) needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals
+} fails { Error } {
+    serve_bounded_with_config(config, config_path, 0u64, on_bound)?
+}
+
 /// Run the server indefinitely until terminated.
 pub fn serve(config: config.Config, on_bound: |u16|) needs {
-    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals
 } fails { Error } {
-    serve_bounded(config, 0u64, on_bound)?
+    serve_bounded_with_config(config, .None, 0u64, on_bound)?
 }

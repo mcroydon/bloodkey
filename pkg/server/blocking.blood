@@ -1,0 +1,477 @@
+/// Blocking List (`BLPOP`, `BRPOP`, `BLMOVE`, `BRPOPLPUSH`, `BLMPOP`) and
+/// Sorted Set (`BZPOPMIN`, `BZPOPMAX`, `BZMPOP`) waiter queue management.
+namespace server
+
+@derive(Eq, Show, Copy)
+priv enum BlockedKind {
+    BLPop
+    BRPop
+    BLMove
+    BLMPop
+    BZPopMin
+    BZPopMax
+    BZMPop
+}
+
+priv struct BlockedWaiter {
+    seq: u64
+    kind: BlockedKind
+    db: u64
+    keys: Vec<std.bytes.Bytes>
+    dst_key: std.bytes.Bytes
+    src_side: store.ListSide
+    dst_side: store.ListSide
+    max_side: bool
+    count: u64
+    has_deadline: bool
+    deadline_ms: i64
+}
+
+priv fn parse_block_timeout_ms(raw: [u8], now_ms: i64) -> Option<(bool, i64)> {
+    let .Some(secs) = resp.parse_f64_valkey(raw) else { return .None }
+    if secs < 0.0 || secs != secs || secs == 1.0 / 0.0 { return .None }
+    if secs == 0.0 {
+        .Some((false, 0i64))
+    } else {
+        let add_ms = (secs * 1000.0).to_i64()
+        let clamped = if add_ms <= 0i64 { 1i64 } else { add_ms }
+        .Some((true, now_ms + clamped))
+    }
+}
+
+/// Try to immediately satisfy `w` from `st`.
+/// Returns: `1` if satisfied (reply written to `out`), `0` if keys empty, `-1` if WRONGTYPE written.
+priv fn try_fulfill_waiter(
+    mut st: store.Store,
+    w: BlockedWaiter,
+    proto: resp.Protocol,
+    now_ms: i64,
+    mut out: std.bytes.Bytes,
+) -> i8 {
+    match w.kind {
+        .BLPop => {
+            for k in w.keys {
+                match st.lpop_or_rpop(w.db, store.Key.from_slice(k.view_of()), true, 1u64, now_ms) {
+                    .WrongType => {
+                        resp.encode_error(mut out, "WRONGTYPE Operation against a key holding the wrong kind of value")
+                        return -1i8
+                    }
+                    .Ok { items } => {
+                        if items.len() > 0u64 {
+                            resp.encode_array_header(mut out, 2u64)
+                            resp.encode_bulk_slice(mut out, k.view_of())
+                            resp.encode_bulk_slice(mut out, items[0].view_of())
+                            return 1i8
+                        }
+                    }
+                }
+            }
+            0i8
+        }
+        .BRPop => {
+            for k in w.keys {
+                match st.lpop_or_rpop(w.db, store.Key.from_slice(k.view_of()), false, 1u64, now_ms) {
+                    .WrongType => {
+                        resp.encode_error(mut out, "WRONGTYPE Operation against a key holding the wrong kind of value")
+                        return -1i8
+                    }
+                    .Ok { items } => {
+                        if items.len() > 0u64 {
+                            resp.encode_array_header(mut out, 2u64)
+                            resp.encode_bulk_slice(mut out, k.view_of())
+                            resp.encode_bulk_slice(mut out, items[0].view_of())
+                            return 1i8
+                        }
+                    }
+                }
+            }
+            0i8
+        }
+        .BLMove => {
+            if w.keys.len() == 0u64 { return 0i8 }
+            match st.lmove(
+                w.db,
+                store.Key.from_slice(w.keys[0].view_of()),
+                store.Key.from_slice(w.dst_key.view_of()),
+                w.src_side,
+                w.dst_side,
+                now_ms,
+            ) {
+                .WrongType => {
+                    resp.encode_error(mut out, "WRONGTYPE Operation against a key holding the wrong kind of value")
+                    -1i8
+                }
+                .Miss => 0i8
+                .Hit { data } => {
+                    resp.encode_bulk_slice(mut out, data.view_of())
+                    1i8
+                }
+            }
+        }
+        .BLMPop => {
+            let left = w.src_side == .Left
+            for k in w.keys {
+                match st.lpop_or_rpop(w.db, store.Key.from_slice(k.view_of()), left, w.count, now_ms) {
+                    .WrongType => {
+                        resp.encode_error(mut out, "WRONGTYPE Operation against a key holding the wrong kind of value")
+                        return -1i8
+                    }
+                    .Ok { items } => {
+                        if items.len() > 0u64 {
+                            resp.encode_array_header(mut out, 2u64)
+                            resp.encode_bulk_slice(mut out, k.view_of())
+                            resp.encode_array_header(mut out, items.len())
+                            for it in items { resp.encode_bulk_slice(mut out, it.view_of()) }
+                            return 1i8
+                        }
+                    }
+                }
+            }
+            0i8
+        }
+        .BZPopMin => {
+            for k in w.keys {
+                match st.zpop(w.db, store.Key.from_slice(k.view_of()), false, 1u64, now_ms) {
+                    .WrongType => {
+                        resp.encode_error(mut out, "WRONGTYPE Operation against a key holding the wrong kind of value")
+                        return -1i8
+                    }
+                    .Ok { items } => {
+                        if items.len() > 0u64 {
+                            resp.encode_array_header(mut out, 3u64)
+                            resp.encode_bulk_slice(mut out, k.view_of())
+                            resp.encode_bulk_slice(mut out, items[0].0.view_of())
+                            resp.encode_value(mut out, .Double { value: items[0].1 }, proto)
+                            return 1i8
+                        }
+                    }
+                }
+            }
+            0i8
+        }
+        .BZPopMax => {
+            for k in w.keys {
+                match st.zpop(w.db, store.Key.from_slice(k.view_of()), true, 1u64, now_ms) {
+                    .WrongType => {
+                        resp.encode_error(mut out, "WRONGTYPE Operation against a key holding the wrong kind of value")
+                        return -1i8
+                    }
+                    .Ok { items } => {
+                        if items.len() > 0u64 {
+                            resp.encode_array_header(mut out, 3u64)
+                            resp.encode_bulk_slice(mut out, k.view_of())
+                            resp.encode_bulk_slice(mut out, items[0].0.view_of())
+                            resp.encode_value(mut out, .Double { value: items[0].1 }, proto)
+                            return 1i8
+                        }
+                    }
+                }
+            }
+            0i8
+        }
+        .BZMPop => {
+            for k in w.keys {
+                match st.zpop(w.db, store.Key.from_slice(k.view_of()), w.max_side, w.count, now_ms) {
+                    .WrongType => {
+                        resp.encode_error(mut out, "WRONGTYPE Operation against a key holding the wrong kind of value")
+                        return -1i8
+                    }
+                    .Ok { items } => {
+                        if items.len() > 0u64 {
+                            resp.encode_array_header(mut out, 2u64)
+                            resp.encode_bulk_slice(mut out, k.view_of())
+                            resp.encode_array_header(mut out, items.len())
+                            for p in items {
+                                resp.encode_array_header(mut out, 2u64)
+                                resp.encode_bulk_slice(mut out, p.0.view_of())
+                                resp.encode_value(mut out, .Double { value: p.1 }, proto)
+                            }
+                            return 1i8
+                        }
+                    }
+                }
+            }
+            0i8
+        }
+    }
+}
+
+priv fn is_blocking_command(cmd: str) -> bool {
+    cmd == "BLPOP" || cmd == "BRPOP" || cmd == "BLMOVE" || cmd == "BRPOPLPUSH"
+        || cmd == "BLMPOP" || cmd == "BZPOPMIN" || cmd == "BZPOPMAX" || cmd == "BZMPOP"
+}
+
+/// Handle a blocking List or ZSet command. Returns `true` if handled (either answered immediately or blocked).
+priv fn try_handle_blocking(
+    mut st: store.Store,
+    mut slots: Vec<ClientSlot>,
+    sidx: u64,
+    cmd: str,
+    args: [std.bytes.Bytes],
+    now_ms: i64,
+    mut block_seq: u64,
+) -> bool {
+    if !is_blocking_command(cmd) { return false }
+    if !slots[sidx].session.authed || slots[sidx].session.in_multi { return false }
+
+    let db = slots[sidx].session.db
+    let proto = slots[sidx].session.proto
+    let waiter_opt: Option<BlockedWaiter> = .None
+
+    if cmd == "BLPOP" || cmd == "BRPOP" || cmd == "BZPOPMIN" || cmd == "BZPOPMAX" {
+        if args.len() < 3u64 {
+            resp.encode_error(mut slots[sidx].tx, "ERR wrong number of arguments")
+            return true
+        }
+        let .Some((has_dl, dl_ms)) = parse_block_timeout_ms(args[args.len() - 1u64].view_of(), now_ms) else {
+            resp.encode_error(mut slots[sidx].tx, "ERR timeout is not a float or out of range")
+            return true
+        }
+        let keys = Vec.with_capacity<std.bytes.Bytes>(args.len() - 2u64)
+        for i in 1u64..(args.len() - 1u64) { keys.push(args[i].clone()) }
+        let kind = if cmd == "BLPOP" { BlockedKind.BLPop }
+            else if cmd == "BRPOP" { BlockedKind.BRPop }
+            else if cmd == "BZPOPMIN" { BlockedKind.BZPopMin }
+            else { BlockedKind.BZPopMax }
+        block_seq = block_seq + 1u64
+        waiter_opt = .Some(BlockedWaiter {
+            seq: block_seq
+            kind
+            db
+            keys: move keys
+            dst_key: std.bytes.Bytes.new()
+            src_side: .Left
+            dst_side: .Left
+            max_side: cmd == "BZPOPMAX"
+            count: 1u64
+            has_deadline: has_dl
+            deadline_ms: dl_ms
+        })
+    } else if cmd == "BRPOPLPUSH" {
+        if args.len() != 4u64 {
+            resp.encode_error(mut slots[sidx].tx, "ERR wrong number of arguments for 'brpoplpush' command")
+            return true
+        }
+        let .Some((has_dl, dl_ms)) = parse_block_timeout_ms(args[3].view_of(), now_ms) else {
+            resp.encode_error(mut slots[sidx].tx, "ERR timeout is not a float or out of range")
+            return true
+        }
+        let keys: Vec<std.bytes.Bytes> = [args[1].clone()]
+        block_seq = block_seq + 1u64
+        waiter_opt = .Some(BlockedWaiter {
+            seq: block_seq
+            kind: .BLMove
+            db
+            keys: move keys
+            dst_key: args[2].clone()
+            src_side: .Right
+            dst_side: .Left
+            max_side: false
+            count: 1u64
+            has_deadline: has_dl
+            deadline_ms: dl_ms
+        })
+    } else if cmd == "BLMOVE" {
+        if args.len() != 6u64 {
+            resp.encode_error(mut slots[sidx].tx, "ERR wrong number of arguments for 'blmove' command")
+            return true
+        }
+        let s1 = if resp.bytes_eq_ascii_ci(args[3].view_of(), "LEFT") { store.ListSide.Left }
+            else if resp.bytes_eq_ascii_ci(args[3].view_of(), "RIGHT") { store.ListSide.Right }
+            else { resp.encode_error(mut slots[sidx].tx, "ERR syntax error"); return true }
+        let s2 = if resp.bytes_eq_ascii_ci(args[4].view_of(), "LEFT") { store.ListSide.Left }
+            else if resp.bytes_eq_ascii_ci(args[4].view_of(), "RIGHT") { store.ListSide.Right }
+            else { resp.encode_error(mut slots[sidx].tx, "ERR syntax error"); return true }
+        let .Some((has_dl, dl_ms)) = parse_block_timeout_ms(args[5].view_of(), now_ms) else {
+            resp.encode_error(mut slots[sidx].tx, "ERR timeout is not a float or out of range")
+            return true
+        }
+        let keys: Vec<std.bytes.Bytes> = [args[1].clone()]
+        block_seq = block_seq + 1u64
+        waiter_opt = .Some(BlockedWaiter {
+            seq: block_seq
+            kind: .BLMove
+            db
+            keys: move keys
+            dst_key: args[2].clone()
+            src_side: s1
+            dst_side: s2
+            max_side: false
+            count: 1u64
+            has_deadline: has_dl
+            deadline_ms: dl_ms
+        })
+    } else if cmd == "BLMPOP" || cmd == "BZMPOP" {
+        // BLMPOP timeout numkeys key [key ...] LEFT|RIGHT [COUNT count]
+        // BZMPOP timeout numkeys key [key ...] MIN|MAX [COUNT count]
+        if args.len() < 5u64 {
+            resp.encode_error(mut slots[sidx].tx, "ERR wrong number of arguments")
+            return true
+        }
+        let .Some((has_dl, dl_ms)) = parse_block_timeout_ms(args[1].view_of(), now_ms) else {
+            resp.encode_error(mut slots[sidx].tx, "ERR timeout is not a float or out of range")
+            return true
+        }
+        let .Some(nk) = resp.parse_i64_strict(args[2].view_of()) else {
+            resp.encode_error(mut slots[sidx].tx, "ERR numkeys should be greater than 0")
+            return true
+        }
+        if nk <= 0i64 {
+            resp.encode_error(mut slots[sidx].tx, "ERR numkeys should be greater than 0")
+            return true
+        }
+        let dir_idx = 3u64 + nk.to_u64()
+        if dir_idx >= args.len() {
+            resp.encode_error(mut slots[sidx].tx, "ERR syntax error")
+            return true
+        }
+        let keys = Vec.with_capacity<std.bytes.Bytes>(nk.to_u64())
+        for ki in 3u64..dir_idx { keys.push(args[ki].clone()) }
+        let src_side = store.ListSide.Left
+        let max_side = false
+        if cmd == "BLMPOP" {
+            if resp.bytes_eq_ascii_ci(args[dir_idx].view_of(), "LEFT") { src_side = .Left }
+            else if resp.bytes_eq_ascii_ci(args[dir_idx].view_of(), "RIGHT") { src_side = .Right }
+            else { resp.encode_error(mut slots[sidx].tx, "ERR syntax error"); return true }
+        } else {
+            if resp.bytes_eq_ascii_ci(args[dir_idx].view_of(), "MIN") { max_side = false }
+            else if resp.bytes_eq_ascii_ci(args[dir_idx].view_of(), "MAX") { max_side = true }
+            else { resp.encode_error(mut slots[sidx].tx, "ERR syntax error"); return true }
+        }
+        let count: u64 = 1u64
+        if dir_idx + 1u64 < args.len() {
+            if dir_idx + 3u64 != args.len() || !resp.bytes_eq_ascii_ci(args[dir_idx + 1u64].view_of(), "COUNT") {
+                resp.encode_error(mut slots[sidx].tx, "ERR syntax error")
+                return true
+            }
+            let .Some(c) = resp.parse_i64_strict(args[dir_idx + 2u64].view_of()) else {
+                resp.encode_error(mut slots[sidx].tx, "ERR count should be greater than 0")
+                return true
+            }
+            if c <= 0i64 {
+                resp.encode_error(mut slots[sidx].tx, "ERR count should be greater than 0")
+                return true
+            }
+            count = c.to_u64()
+        }
+        block_seq = block_seq + 1u64
+        waiter_opt = .Some(BlockedWaiter {
+            seq: block_seq
+            kind: if cmd == "BLMPOP" { BlockedKind.BLMPop } else { BlockedKind.BZMPop }
+            db
+            keys: move keys
+            dst_key: std.bytes.Bytes.new()
+            src_side
+            dst_side: .Left
+            max_side
+            count
+            has_deadline: has_dl
+            deadline_ms: dl_ms
+        })
+    }
+
+    let .Some(w) = waiter_opt else { return false }
+    let immediate = try_fulfill_waiter(mut st, w, proto, now_ms, mut slots[sidx].tx)
+    if immediate == 0i8 {
+        slots[sidx].blocked = .Some(move w)
+    }
+    true
+}
+
+/// Wake blocked clients in FIFO order whenever a mutating command may have populated a List or ZSet.
+/// Returns `true` if any woken client still has buffered `rx` bytes ready to process.
+priv fn wake_blocked_waiters(
+    mut st: store.Store,
+    mut slots: Vec<ClientSlot>,
+    mut poller: std.sys.Poller,
+    now_ms: i64,
+) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let any_pending_rx = false
+    loop {
+        // Pick the earliest-blocked (lowest seq) waiting client whose key can now be satisfied
+        let best_idx: Option<u64> = .None
+        let best_seq: u64 = 18_446_744_073_709_551_615u64
+        for i in 0u64..slots.len() {
+            if !slots[i].active || slots[i].closing { continue }
+            if slots[i].blocked is .Some(w) {
+                if w.seq < best_seq {
+                    // Check if any watched key exists (cheap pre-check)
+                    let ready = for k in w.keys {
+                        if st.exists_key(w.db, store.Key.from_slice(k.view_of()), now_ms) {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    if ready {
+                        best_seq = w.seq
+                        best_idx = .Some(i)
+                    }
+                }
+            }
+        }
+        let .Some(idx) = best_idx else { break }
+        let taken = std.mem.replace(mut slots[idx].blocked, .None)
+        let .Some(w) = taken else { break }
+        let proto = slots[idx].session.proto
+        let res = try_fulfill_waiter(mut st, w, proto, now_ms, mut slots[idx].tx)
+        if res == 0i8 {
+            // Race or expired between pre-check and pop: re-block
+            slots[idx].blocked = .Some(move w)
+            break
+        }
+        let _ = flush_slot_tx(mut slots[idx])
+        update_interest(mut poller, idx, mut slots[idx])
+        if slots[idx].rx.len() > 0u64 {
+            any_pending_rx = true
+        }
+    }
+    any_pending_rx
+}
+
+/// Expire any blocked clients whose timeout deadline has elapsed.
+priv fn expire_blocked_waiters(
+    mut slots: Vec<ClientSlot>,
+    mut poller: std.sys.Poller,
+    now_ms: i64,
+) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let any_pending_rx = false
+    for i in 0u64..slots.len() {
+        if !slots[i].active || slots[i].closing { continue }
+        let expired = match slots[i].blocked {
+            .Some(w) => w.has_deadline && now_ms >= w.deadline_ms
+            .None => false
+        }
+        if expired {
+            slots[i].blocked = .None
+            let p = slots[i].session.proto
+            resp.encode_null_array(mut slots[i].tx, p)
+            let _ = flush_slot_tx(mut slots[i])
+            update_interest(mut poller, i, mut slots[i])
+            if slots[i].rx.len() > 0u64 {
+                any_pending_rx = true
+            }
+        }
+    }
+    any_pending_rx
+}
+
+/// Compute tight poll timeout in nanoseconds so expiring blocked waiters wake promptly.
+priv fn next_poll_timeout_ns(slots: [ClientSlot], now_ms: i64, default_ns: u64) -> u64 {
+    let best_ns = default_ns
+    for i in 0u64..slots.len() {
+        if !slots[i].active || slots[i].closing { continue }
+        if slots[i].blocked is .Some(w) {
+            if w.has_deadline {
+                if now_ms >= w.deadline_ms {
+                    return 0u64
+                }
+                let rem_ns = (w.deadline_ms - now_ms).to_u64() * 1_000_000u64
+                if rem_ns < best_ns {
+                    best_ns = rem_ns
+                }
+            }
+        }
+    }
+    best_ns
+}

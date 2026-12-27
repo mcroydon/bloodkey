@@ -77,6 +77,9 @@ pub struct Database {
     priv index: std.Map<Key, u64>
     priv slots: Vec<EntrySlot>
     priv free_list: Vec<u64>
+    priv del_versions: std.Map<Key, u64>
+    priv del_seq: u64
+    pub flush_epoch: u64
     pub live_count: u64
     pub expire_count: u64
 }
@@ -86,6 +89,9 @@ pub fn Database.new() -> Database {
         index: std.Map.new<Key, u64>()
         slots: []
         free_list: []
+        del_versions: std.Map.new<Key, u64>()
+        del_seq: 0u64
+        flush_epoch: 1u64
         live_count: 0u64
         expire_count: 0u64
     }
@@ -105,6 +111,11 @@ pub struct Store {
 pub fn now_wall_ms() -> i64 needs { std.sys.Clock } {
     let ts = std.sys.Clock.wall()
     ts.ns / 1_000_000i64
+}
+
+pub fn now_wall_us() -> i64 needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    ts.ns / 1_000i64
 }
 
 pub fn now_wall_sec_usec() -> (i64, i64) needs { std.sys.Clock } {
@@ -187,6 +198,8 @@ priv fn remove_slot(mut db: Database, idx: u64) {
     if idx >= db.slots.len() || !db.slots[idx].alive { return }
     let k = db.slots[idx].key.clone()
     let _ = db.index.remove(k)
+    db.del_seq = db.del_seq + 1u64
+    let _ = db.del_versions.insert(move k, db.del_seq)
     if db.slots[idx].has_expire && db.expire_count > 0u64 {
         db.expire_count = db.expire_count - 1u64
     }
@@ -1056,13 +1069,29 @@ pub fn Store.dbsize(mut s: Store, db_idx: u64, now_ms: i64) -> u64 {
     s.dbs[db_idx].live_count
 }
 
+pub fn Store.watched_stamp(mut s: Store, db_idx: u64, key: Key, now_ms: i64) -> (u64, u64, u64) {
+    let epoch = s.dbs[db_idx].flush_epoch
+    let live_ver: u64 = match lookup_live(mut s, db_idx, key, now_ms) {
+        .Some(idx) => s.dbs[db_idx].slots[idx].version
+        .None => 0u64
+    }
+    let del_ver: u64 = s.dbs[db_idx].del_versions.get_cloned(key) ?? 0u64
+    (epoch, live_ver, del_ver)
+}
+
 pub fn Store.flush_db(mut s: Store, db_idx: u64) {
-    s.dbs[db_idx] = Database.new()
+    let next_ep = s.dbs[db_idx].flush_epoch + 1u64
+    let fresh = Database.new()
+    fresh.flush_epoch = next_ep
+    s.dbs[db_idx] = move fresh
 }
 
 pub fn Store.flush_all(mut s: Store) {
     for i in 0u64..s.dbs.len() {
-        s.dbs[i] = Database.new()
+        let next_ep = s.dbs[i].flush_epoch + 1u64
+        let fresh = Database.new()
+        fresh.flush_epoch = next_ep
+        s.dbs[i] = move fresh
     }
 }
 
@@ -1072,5 +1101,7 @@ pub fn Store.swap_db(mut s: Store, a: u64, b: u64) -> bool {
     let db_a = std.mem.replace(mut s.dbs[a], Database.new())
     let db_b = std.mem.replace(mut s.dbs[b], move db_a)
     let _ = std.mem.replace(mut s.dbs[a], move db_b)
+    s.dbs[a].flush_epoch = s.dbs[a].flush_epoch + 1u64
+    s.dbs[b].flush_epoch = s.dbs[b].flush_epoch + 1u64
     true
 }

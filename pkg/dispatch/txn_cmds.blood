@@ -1,0 +1,104 @@
+/// Transaction (`MULTI`/`EXEC`/`DISCARD`/`WATCH`/`UNWATCH`) and `SLOWLOG` handlers.
+namespace dispatch
+
+priv fn handle_watch(mut st: store.Store, mut sess: Session, args: [std.bytes.Bytes], now_ms: i64, mut out: std.bytes.Bytes) {
+    if args.len() < 2u64 { err_arity(mut out, "watch"); return }
+    if sess.in_multi {
+        resp.encode_error(mut out, "ERR WATCH inside MULTI is not allowed")
+        return
+    }
+    for i in 1u64..args.len() {
+        let k = store.Key.from_slice(args[i].view_of())
+        let (epoch, live_ver, del_ver) = st.watched_stamp(sess.db, k, now_ms)
+        sess.watched.push(WatchedKey {
+            db: sess.db
+            key: args[i].clone()
+            epoch
+            live_ver
+            del_ver
+        })
+    }
+    resp.encode_ok(mut out)
+}
+
+priv fn handle_unwatch(mut sess: Session, args: [std.bytes.Bytes], mut out: std.bytes.Bytes) {
+    if args.len() != 1u64 { err_arity(mut out, "unwatch"); return }
+    sess.watched = []
+    resp.encode_ok(mut out)
+}
+
+priv fn handle_multi(mut sess: Session, args: [std.bytes.Bytes], mut out: std.bytes.Bytes) {
+    if args.len() != 1u64 { err_arity(mut out, "multi"); return }
+    if sess.in_multi {
+        resp.encode_error(mut out, "ERR MULTI calls can not be nested")
+        return
+    }
+    sess.in_multi = true
+    sess.multi_dirty = false
+    sess.multi_queue = []
+    resp.encode_ok(mut out)
+}
+
+priv fn handle_discard(mut sess: Session, args: [std.bytes.Bytes], mut out: std.bytes.Bytes) {
+    if args.len() != 1u64 { err_arity(mut out, "discard"); return }
+    if !sess.in_multi {
+        resp.encode_error(mut out, "ERR DISCARD without MULTI")
+        return
+    }
+    sess.clear_txn()
+    resp.encode_ok(mut out)
+}
+
+priv fn watched_keys_dirty(mut st: store.Store, watched: [WatchedKey], now_ms: i64) -> bool {
+    for w in watched {
+        let (ep, lv, dv) = st.watched_stamp(w.db, store.Key.from_slice(w.key.view_of()), now_ms)
+        if ep != w.epoch || lv != w.live_ver || dv != w.del_ver {
+            return true
+        }
+    }
+    false
+}
+
+priv fn handle_slowlog(mut opts: RuntimeOptions, args: [std.bytes.Bytes], mut out: std.bytes.Bytes) {
+    if args.len() < 2u64 { err_arity(mut out, "slowlog"); return }
+    let sub = args[1].view_of()
+    if resp.bytes_eq_ascii_ci(sub, "LEN") {
+        if args.len() != 2u64 { err_arity(mut out, "slowlog|len"); return }
+        resp.encode_int(mut out, opts.slowlog.len().to_i64())
+    } else if resp.bytes_eq_ascii_ci(sub, "RESET") {
+        if args.len() != 2u64 { err_arity(mut out, "slowlog|reset"); return }
+        opts.slowlog = []
+        resp.encode_ok(mut out)
+    } else if resp.bytes_eq_ascii_ci(sub, "GET") {
+        if args.len() > 3u64 { err_arity(mut out, "slowlog|get"); return }
+        let want: u64 = 10u64
+        if args.len() == 3u64 {
+            let .Some(c) = resp.parse_i64_strict(args[2].view_of()) else { err_not_int(mut out); return }
+            if c < -1i64 {
+                resp.encode_error(mut out, "ERR count should be greater than or equal to -1")
+                return
+            }
+            want = if c == -1i64 { opts.slowlog.len() } else { c.to_u64() }
+        }
+        let avail = opts.slowlog.len()
+        let n = if want < avail { want } else { avail }
+        resp.encode_array_header(mut out, n)
+        // Most recent entries first (Valkey order)
+        for k in 0u64..n {
+            let idx = avail - 1u64 - k
+            let e = opts.slowlog[idx]
+            resp.encode_array_header(mut out, 6u64)
+            resp.encode_int(mut out, e.id.to_i64())
+            resp.encode_int(mut out, e.timestamp_sec)
+            resp.encode_int(mut out, e.duration_us)
+            resp.encode_array_header(mut out, e.args.len())
+            for a in e.args {
+                resp.encode_bulk_slice(mut out, a.view_of())
+            }
+            resp.encode_bulk_str(mut out, "127.0.0.1:0")
+            resp.encode_bulk_str(mut out, e.client_name)
+        }
+    } else {
+        resp.encode_error(mut out, "ERR unknown subcommand for SLOWLOG")
+    }
+}

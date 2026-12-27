@@ -1,0 +1,503 @@
+/// Live terminal dashboard (`bloodkey --tui`) built on Blood's `pkg/tui` + `pkg/redis`.
+/// Polls `INFO` and `SLOWLOG GET 8` every 500ms and renders ops/sec sparkline, hit rate,
+/// connected clients, per-DB keyspace stats, and recent slow commands.
+namespace bloodkey
+
+priv const DASH_POLL_NS: u64 = 500_000_000u64
+priv const KEY_Q: u32 = 113u32
+priv const KEY_UPPER_Q: u32 = 81u32
+priv const KEY_C: u32 = 99u32
+priv const KEY_R: u32 = 114u32
+priv const KEY_X: u32 = 120u32
+
+@derive(Copy)
+pub enum DashMsg {
+    Noop
+}
+
+pub struct DbRow {
+    pub name: str
+    pub keys: u64
+    pub expires: u64
+}
+
+pub struct SlowRow {
+    pub id: i64
+    pub duration_us: i64
+    pub command: str
+}
+
+pub struct DashboardState {
+    pub target_label: str
+    pub connected: bool
+    pub version: str
+    pub uptime_sec: u64
+    pub connected_clients: u64
+    pub total_commands: u64
+    pub ops_per_sec: u64
+    pub keyspace_hits: u64
+    pub keyspace_misses: u64
+    pub expired_keys: u64
+    pub prev_commands: u64
+    pub prev_sample_ms: u64
+    pub ops_history: Vec<u64>
+    pub dbs: Vec<DbRow>
+    pub slowlog: Vec<SlowRow>
+    pub notice: str
+}
+
+pub fn DashboardState.new(target_label: str) -> DashboardState {
+    DashboardState {
+        target_label: target_label.clone()
+        connected: false
+        version: "-"
+        uptime_sec: 0u64
+        connected_clients: 0u64
+        total_commands: 0u64
+        ops_per_sec: 0u64
+        keyspace_hits: 0u64
+        keyspace_misses: 0u64
+        expired_keys: 0u64
+        prev_commands: 0u64
+        prev_sample_ms: 0u64
+        ops_history: []
+        dbs: []
+        slowlog: []
+        notice: "live (500ms refresh)"
+    }
+}
+
+pub fn DashboardState.hit_rate_pct(s: DashboardState) -> u64 {
+    let total = s.keyspace_hits + s.keyspace_misses
+    if total == 0u64 { 0u64 } else { (s.keyspace_hits * 100u64) / total }
+}
+
+pub fn DashboardState.total_keys(s: DashboardState) -> u64 {
+    let sum: u64 = 0u64
+    for r in s.dbs { sum = sum + r.keys }
+    sum
+}
+
+priv fn parse_u64_prefix(raw: [u8]) -> u64 {
+    let acc: u64 = 0u64
+    for i in 0u64..raw.len() {
+        let c = raw[i]
+        if c < 48u8 || c > 57u8 { break }
+        acc = acc * 10u64 + (c - 48u8).to_u64()
+    }
+    acc
+}
+
+priv fn find_byte(buf: [u8], ch: u8) -> Option<u64> {
+    for i in 0u64..buf.len() {
+        if buf[i] == ch { return .Some(i) }
+    }
+    .None
+}
+
+/// Parse Valkey/bloodkey `INFO` text into `DashboardState`.
+pub fn DashboardState.apply_info(mut s: DashboardState, info_text: str, now_ms: u64) {
+    s.connected = true
+    s.dbs = []
+    let raw = std.bytes.of_str(info_text)
+    let bv = raw.view_of()
+    let pos: u64 = 0u64
+    while pos < bv.len() {
+        let end = pos
+        while end < bv.len() && bv[end] != 10u8 && bv[end] != 13u8 {
+            end = end + 1u64
+        }
+        if end > pos && bv[pos] != 35u8 {
+            let line = bv[pos..end]
+            if find_byte(line, 58u8) is .Some(colon) {
+                let k = std.text.from_utf8_lossy(line[0u64..colon])
+                let v = line[(colon + 1u64)..line.len()]
+                if k == "bloodkey_version" || (k == "valkey_version" && s.version == "-") {
+                    s.version = std.text.from_utf8_lossy(v)
+                } else if k == "uptime_in_seconds" {
+                    s.uptime_sec = parse_u64_prefix(v)
+                } else if k == "connected_clients" {
+                    s.connected_clients = parse_u64_prefix(v)
+                } else if k == "total_commands_processed" {
+                    s.total_commands = parse_u64_prefix(v)
+                } else if k == "keyspace_hits" {
+                    s.keyspace_hits = parse_u64_prefix(v)
+                } else if k == "keyspace_misses" {
+                    s.keyspace_misses = parse_u64_prefix(v)
+                } else if k == "expired_keys" {
+                    s.expired_keys = parse_u64_prefix(v)
+                } else if line.len() >= 3u64 && line[0] == 100u8 && line[1] == 98u8 && line[2] >= 48u8 && line[2] <= 57u8 {
+                    // db0:keys=12,expires=3
+                    let keys_v: u64 = 0u64
+                    let exp_v: u64 = 0u64
+                    if find_byte(v, 61u8) is .Some(eq1) {
+                        keys_v = parse_u64_prefix(v[(eq1 + 1u64)..v.len()])
+                        if find_byte(v[(eq1 + 1u64)..v.len()], 61u8) is .Some(eq2) {
+                            exp_v = parse_u64_prefix(v[(eq1 + 2u64 + eq2)..v.len()])
+                        }
+                    }
+                    s.dbs.push(DbRow { name: move k, keys: keys_v, expires: exp_v })
+                }
+            }
+        }
+        pos = end + 1u64
+    }
+
+    if s.prev_sample_ms > 0u64 && now_ms > s.prev_sample_ms && s.total_commands >= s.prev_commands {
+        let dt_ms = now_ms - s.prev_sample_ms
+        let d_ops = s.total_commands - s.prev_commands
+        s.ops_per_sec = (d_ops * 1000u64) / dt_ms
+    } else {
+        s.ops_per_sec = 0u64
+    }
+    s.prev_commands = s.total_commands
+    s.prev_sample_ms = now_ms
+    s.ops_history.push(s.ops_per_sec)
+    if s.ops_history.len() > 32u64 {
+        let kept = Vec.with_capacity<u64>(32u64)
+        for i in (s.ops_history.len() - 32u64)..s.ops_history.len() {
+            kept.push(s.ops_history[i])
+        }
+        s.ops_history = move kept
+    }
+}
+
+pub fn render_sparkline(samples: [u64], max_bars: u64) -> str {
+    if samples.len() == 0u64 { return "-" }
+    let glyphs: [str; 8] = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"]
+    let start = if samples.len() > max_bars { samples.len() - max_bars } else { 0u64 }
+    let peak: u64 = 1u64
+    for i in start..samples.len() {
+        if samples[i] > peak { peak = samples[i] }
+    }
+    let out = std.bytes.Bytes.new()
+    for i in start..samples.len() {
+        let idx = (samples[i] * 7u64) / peak
+        out.push_str(glyphs[if idx > 7u64 { 7u64 } else { idx }])
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn draw_kpi(mut v: tui.View<DashMsg>, label: str, value: str, fg: tui.Color) {
+    let th = v.theme()
+    v.col(tui.Box { width: .Fill }) { mut v =>
+        v.text(label, tui.TextOptions { foreground: th.quiet.foreground })
+        v.text(value, tui.TextOptions { foreground: fg, bold: true })
+    }
+}
+
+pub fn draw_bloodkey_dashboard(st: DashboardState, mut v: tui.View<DashMsg>) {
+    let th = v.theme()
+    v.col(tui.Box {
+        width: .Fill,
+        height: .Fill,
+        gap: 1u8,
+        padding: tui.Insets.xy(1u8, 0u8),
+    }) { mut v =>
+        // 1. Header
+        v.row(tui.Box {
+            width: .Fill,
+            border: .Rounded,
+            padding: tui.Insets.xy(1u8, 0u8),
+            justify: .SpaceBetween,
+        }) { mut v =>
+            v.row(tui.Box { gap: 2u8 }) { mut v =>
+                v.text("bloodkey --tui", tui.TextOptions { foreground: th.title.foreground, bold: true })
+                v.text_untrusted("v${st.version}", tui.TextOptions { foreground: th.quiet.foreground })
+            }
+            v.row(tui.Box { gap: 2u8 }) { mut v =>
+                v.text_untrusted(st.target_label, tui.TextOptions { foreground: th.accent.foreground })
+                if st.connected {
+                    v.text("ONLINE", tui.TextOptions { foreground: th.ok.foreground, bold: true })
+                } else {
+                    v.text("OFFLINE", tui.TextOptions { foreground: th.danger.foreground, bold: true })
+                }
+            }
+        }
+
+        // 2. KPI Metrics & Ops Sparkline
+        v.col(tui.Box {
+            width: .Fill,
+            border: .Rounded,
+            padding: tui.Insets.xy(1u8, 0u8),
+            gap: 1u8,
+        }) { mut v =>
+            v.row(tui.Box { width: .Fill, gap: 2u8 }) { mut v =>
+                draw_kpi(mut v, "OPS/SEC", "${st.ops_per_sec}", th.accent.foreground)
+                draw_kpi(mut v, "TOTAL CMDS", "${st.total_commands}", th.text.foreground)
+                draw_kpi(mut v, "HIT RATE", "${st.hit_rate_pct()}%", th.ok.foreground)
+                draw_kpi(mut v, "CLIENTS", "${st.connected_clients}", th.text.foreground)
+                draw_kpi(mut v, "KEYS", "${st.total_keys()}", th.accent.foreground)
+                draw_kpi(mut v, "EXPIRED", "${st.expired_keys}", th.quiet.foreground)
+            }
+            let spark = render_sparkline(st.ops_history.view_of(), 28u64)
+            v.row(tui.Box { width: .Fill, gap: 2u8 }) { mut v =>
+                v.text("OPS TREND  ${spark}", tui.TextOptions { foreground: th.accent.foreground, width: .Fill })
+                v.text("UPTIME  ${st.uptime_sec}s", tui.TextOptions { foreground: th.quiet.foreground })
+            }
+        }
+
+        // 3. Keyspace & Slowlog Split
+        v.row(tui.Box { width: .Fill, height: .Fill, gap: 1u8 }) { mut v =>
+            // Keyspace panel
+            v.col(tui.Box {
+                width: .Fixed { cells: 30u16 },
+                height: .Fill,
+                border: .Rounded,
+                padding: tui.Insets.xy(1u8, 0u8),
+            }) { mut v =>
+                v.text("KEYSPACE", tui.TextOptions { foreground: th.title.foreground, bold: true })
+                if st.dbs.len() == 0u64 {
+                    v.text("(empty)", tui.TextOptions { foreground: th.quiet.foreground })
+                } else {
+                    for db in st.dbs {
+                        v.row(tui.Box { width: .Fill, justify: .SpaceBetween }) { mut v =>
+                            v.text_untrusted(db.name, tui.TextOptions { foreground: th.accent.foreground, bold: true })
+                            v.text("${db.keys} keys (${db.expires} exp)", tui.TextOptions { foreground: th.text.foreground })
+                        }
+                    }
+                }
+            }
+
+            // Slowlog panel
+            v.col(tui.Box {
+                width: .Fill,
+                height: .Fill,
+                border: .Rounded,
+                padding: tui.Insets.xy(1u8, 0u8),
+            }) { mut v =>
+                v.text("SLOWLOG (RECENT)", tui.TextOptions { foreground: th.title.foreground, bold: true })
+                if st.slowlog.len() == 0u64 {
+                    v.text("(no slow commands recorded)", tui.TextOptions { foreground: th.quiet.foreground })
+                } else {
+                    for sr in st.slowlog {
+                        v.row(tui.Box { width: .Fill, gap: 1u8 }) { mut v =>
+                            v.text("#${sr.id}", tui.TextOptions { foreground: th.quiet.foreground, width: .Fixed { cells: 5u16 } })
+                            v.text("${sr.duration_us}us", tui.TextOptions { foreground: th.accent.foreground, width: .Fixed { cells: 9u16 } })
+                            v.text_untrusted(sr.command, tui.TextOptions { foreground: th.text.foreground, width: .Fill })
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Footer
+        v.row(tui.Box {
+            width: .Fill,
+            padding: tui.Insets.xy(1u8, 0u8),
+            justify: .SpaceBetween,
+        }) { mut v =>
+            v.text("[r] refresh  [x] reset slowlog  [q] quit", tui.TextOptions { foreground: th.quiet.foreground })
+            v.text_untrusted(st.notice, tui.TextOptions { foreground: th.accent.foreground })
+        }
+    }
+}
+
+priv fn redis_value_to_str(v: redis.Value) -> str {
+    match v {
+        .Bulk(b) => std.text.from_utf8_lossy(b.view_of())
+        .SimpleString(s) => s.clone()
+        .Int(n) => "${n}"
+        _ => ""
+    }
+}
+
+priv fn poll_bloodkey_metrics(
+    mut st: DashboardState,
+    host: str,
+    port: u16,
+    password: str,
+    now_ms: u64,
+) needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    let cfg = redis.Config {
+        host: host.clone()
+        port
+        password: password.clone()
+        db: 0u32
+        protocol: .Resp2
+        client_name: "bloodkey-tui"
+        tls: .Disable
+    }
+    let ok = try {
+        let client = redis.Client.connect(cfg)?
+        defer { client.close() }
+        let info_v = client.cmd_strs(["INFO"])?
+        st.apply_info(redis_value_to_str(info_v), now_ms)
+        st.slowlog = []
+        let sl_v = client.cmd_strs(["SLOWLOG", "GET", "8"])?
+        if sl_v is .Array(entries) {
+            for e in entries {
+                if e is .Array(fields) {
+                    if fields.len() >= 4u64 {
+                        let id = match fields[0] { .Int(n) => n, _ => 0i64 }
+                        let dur = match fields[2] { .Int(n) => n, _ => 0i64 }
+                        let cmd_buf = std.bytes.Bytes.new()
+                        if fields[3] is .Array(cargs) {
+                            for ci in 0u64..cargs.len() {
+                                if ci > 0u64 { cmd_buf.push_byte(32u8) }
+                                cmd_buf.push_str(redis_value_to_str(cargs[ci]))
+                            }
+                        }
+                        st.slowlog.push(SlowRow {
+                            id
+                            duration_us: dur
+                            command: std.text.from_utf8_lossy(cmd_buf.view_of())
+                        })
+                    }
+                }
+            }
+        }
+        true
+    } catch {
+        err => {
+            st.notice = "err: ${err}"
+            false
+        }
+    }
+    if !ok {
+        st.connected = false
+        st.notice = "reconnecting..."
+    }
+}
+
+pub fn run_tui_dashboard(host: str, port: u16, password: str) -> u8 needs {
+    std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random,
+    std.sys.Stdio, std.sys.TlsRoots, terminal.HostSys, terminal.TermWakeCtlSys,
+    std.os.Libc, std.os.ExitCleanup
+} {
+    let run_cfg = tui.RunConfig {
+        alt_screen: true,
+        mouse: false,
+        kitty: true,
+        probes: true,
+        tick_ms: 500u64,
+        title: "bloodkey --tui",
+    }
+    let host_term = tui.open_host(run_cfg)
+    if !host_term.is_tty() {
+        let _ = host_term.close()
+        std.sys.Stdio.eprintln("bloodkey --tui: stdout/stdin is not an interactive terminal (TTY)")
+        return 1u8
+    }
+    defer { let _ = host_term.close() }
+
+    let wch = terminal.WakeChannel.open()
+    defer { wch.close() }
+    if !wch.is_open() {
+        std.sys.Stdio.eprintln("bloodkey --tui: failed to open terminal wake channel")
+        return 1u8
+    }
+
+    let caps = terminal.caps_from_env()
+    let rt = tui.Runtime.new<DashMsg>(80u16, 24u16, ui.tokens.Theme.Dark, caps, run_cfg)
+    rt.note_host_size(host_term.size())
+
+    let st = DashboardState.new("${host}:${port}")
+    let now_ns = std.sys.Clock.now()
+    poll_bloodkey_metrics(mut st, host, port, password, now_ns / 1_000_000u64)
+    let next_poll_ns = now_ns + DASH_POLL_NS
+
+    let _ = rt.render(now_ns) { mut v => draw_bloodkey_dashboard(st, mut v) }
+    let _ = rt.flush(mut host_term)
+
+    let scratch: [u8; 4096] = [0u8; 4096]
+    let events: Vec<terminal.Event> = []
+    let running = true
+
+    while running {
+        let deadline = rt.keys.wait_deadline(next_poll_ns)
+        let wait_until = if deadline < next_poll_ns { deadline } else { next_poll_ns }
+        let n = rt.poll_host(mut host_term, wch, wait_until, mut scratch)
+        let step_now = std.sys.Clock.now()
+        let need_redraw = false
+        let need_refresh = false
+
+        if n > 0i32 {
+            events.clear()
+            rt.step_host_bytes(scratch[0..n.to_u64()], host_term.last_read_was_report(), step_now, mut events)
+            for i in 0u64..events.len() {
+                match events[i] {
+                    .Resize { cols, rows, width: _, height: _, inband: _ } => {
+                        rt.resize(cols.to_u16(), rows.to_u16())
+                        need_redraw = true
+                    }
+                    .Key { code, mods, kind, key: _, us_key: _ } => {
+                        if kind == terminal.KEY_RELEASE { continue }
+                        let is_ctrl = (mods & terminal.MOD_CTRL) != 0u8
+                        if code == KEY_Q || code == KEY_UPPER_Q || code == terminal.KEY_ESCAPE || (is_ctrl && code == KEY_C) {
+                            running = false
+                            break
+                        } else if code == KEY_R {
+                            st.notice = "refreshed"
+                            need_refresh = true
+                        } else if code == KEY_X {
+                            let cfg = redis.Config {
+                                host: host.clone()
+                                port
+                                password: password.clone()
+                                db: 0u32
+                                protocol: .Resp2
+                                client_name: "bloodkey-tui"
+                                tls: .Disable
+                            }
+                            let _ = try {
+                                let c = redis.Client.connect(cfg)?
+                                defer { c.close() }
+                                let _ = c.cmd_strs(["SLOWLOG", "RESET"])?
+                                st.notice = "slowlog cleared"
+                                true
+                            } catch {
+                                err => {
+                                    st.notice = "reset err: ${err}"
+                                    false
+                                }
+                            }
+                            need_refresh = true
+                        }
+                    }
+                    _ => ()
+                }
+            }
+        } else if n < 0i32 {
+            running = false
+        }
+
+        let after_now = std.sys.Clock.now()
+        if running && (need_refresh || after_now >= next_poll_ns) {
+            poll_bloodkey_metrics(mut st, host, port, password, after_now / 1_000_000u64)
+            next_poll_ns = after_now + DASH_POLL_NS
+            need_redraw = true
+        }
+        if running && need_redraw {
+            rt.note_host_size(host_term.size())
+            let _ = rt.render(after_now) { mut v => draw_bloodkey_dashboard(st, mut v) }
+            let _ = rt.flush(mut host_term)
+        }
+    }
+    0u8
+}
+
+test "bloodkey --tui parses INFO and renders cleanly via tui.TestApp" {
+    let info1 = "# Server\r\nbloodkey_version:0.3.0\r\nuptime_in_seconds:42\r\n# Clients\r\nconnected_clients:5\r\n# Stats\r\ntotal_commands_processed:1000\r\nexpired_keys:7\r\nkeyspace_hits:80\r\nkeyspace_misses:20\r\n# Keyspace\r\ndb0:keys=125,expires=12\r\n"
+    let info2 = "# Server\r\nbloodkey_version:0.3.0\r\nuptime_in_seconds:43\r\n# Clients\r\nconnected_clients:6\r\n# Stats\r\ntotal_commands_processed:1500\r\nexpired_keys:8\r\nkeyspace_hits:90\r\nkeyspace_misses:10\r\n# Keyspace\r\ndb0:keys=130,expires=10\r\n"
+
+    let st = DashboardState.new("127.0.0.1:6379")
+    st.apply_info(info1, 1000u64)
+    assert st.connected
+    assert st.hit_rate_pct() == 80u64
+    assert st.total_keys() == 125u64
+    st.apply_info(info2, 1500u64)
+    assert st.ops_per_sec == 1000u64
+    assert st.hit_rate_pct() == 90u64
+    st.slowlog.push(SlowRow { id: 1i64, duration_us: 1450i64, command: "SORT biglist" })
+
+    let app = tui.TestApp.new<DashMsg>(100u16, 26u16)
+    let _ = app.draw { mut v => draw_bloodkey_dashboard(st, mut v) }
+    assert app.contains("bloodkey --tui")
+    assert app.contains("ONLINE")
+    assert app.contains("1000")
+    assert app.contains("90%")
+    assert app.contains("db0")
+    assert app.contains("SORT biglist")
+    assert tui.lint_layout(app.rt.view.decl, app.rt.laid).is_empty()
+}
