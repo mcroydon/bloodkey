@@ -5,6 +5,32 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.8.0] — 2026-12-28
+
+Full **Valkey Cluster** (16,384 hash slots, CRC16-XMODEM `{hash_tag}` routing, `MOVED`/`ASK`/`CROSSSLOT`, `CLUSTER` control plane, `ASKING`/`RESTORE-ASKING`, deadlock-free async gossip bus, automatic failure detection & quorum replica election, 6-node `ValkeyCluster` suite), **Cluster TUI**, **53/53** security probes, **46/46** Blood tests, and verified zero-regression performance (**11.93M ops/sec** `PING_INLINE`, **7.40M ops/sec** 3-primary `CLUSTER GET`, **2.76M ops/sec** TLS 1.3 `GET`).
+
+### Added
+- **Valkey Cluster Routing & Control Plane (`pkg/server/cluster.blood`, `pkg/server/cluster_tests.blood`, `pkg/server/server.blood`)**:
+  - 256-entry precomputed CRC16-XMODEM table + `{hash_tag}` key-slot hashing (`cluster_key_slot`) matching canonical Valkey test vectors.
+  - O(1) 16,384-slot ownership table with zero-alloc single-key routing fast path, multi-key `CROSSSLOT` validation, `SELECT > 0` rejection, `-MOVED` / `-ASK` redirects, `ASKING`, `RESTORE-ASKING` (also used by `MIGRATE` in cluster mode), and `READONLY` replica read routing.
+  - Full `CLUSTER` command suite: `KEYSLOT`, `MYID`, `MYSHARDID`, `INFO`, `NODES`, `SLOTS`, `SHARDS` (RESP2 & RESP3), `ADDSLOTS`, `ADDSLOTSRANGE`, `DELSLOTS`, `DELSLOTSRANGE`, `SETSLOT` (`IMPORTING`/`MIGRATING`/`STABLE`/`NODE`), `COUNTKEYSINSLOT`, `GETKEYSINSLOT`, `MEET`, `REPLICATE` (auto-wiring `v0.7.0` `ReplicaLink`), `FAILOVER`, `BUMPEPOCH`, `FORGET`, `RESET` (`HARD`/`SOFT`), `REPLICAS`/`SLAVES`, `COUNT-FAILURE-REPORTS`, `LINKS`, and `SAVECONFIG`.
+  - Deadlock-free **one-way async Cluster Bus Gossip Protocol** (`port + 10000`, `BKCL1` framed `MEET`/`PING`/`PONG`/`UPDATE`/`FAIL`/`VOTE_REQ`/`VOTE_ACK` with 40ms bounded Poll reads): automatic `PFAIL`/`FAIL` detection and quorum replica election & slot takeover on primary crash.
+- **Cluster Configuration & CLI (`pkg/config/config.blood`, `app/bloodkey/main.blood`, `pkg/dispatch/meta.blood`)**:
+  - Added `cluster_enabled`, `cluster_node_timeout_ms`, `cluster_announce_ip`, `cluster_announce_port`, `cluster_announce_bus_port` across `.toml`, `.yaml`/`.yml`, `.json`, and `.conf`, plus `--cluster-enabled`, `--cluster-node-timeout`, `--cluster-announce-ip`, `--cluster-announce-port`, `--cluster-announce-bus-port`, `# Cluster` in `INFO`, and `CONFIG GET cluster-*`.
+- **Cluster TUI (`app/bloodkey/dashboard.blood`)**:
+  - Live `CLUSTER PRIMARY` / `CLUSTER REPLICA` header badges and cluster state (`cluster ok 6n 16384/16384`) inside the `TOPOLOGY` panel, verified with a new `tui.TestApp` + `tui.lint_layout` Cluster Replica test (`0` layout warnings).
+- **6-Node Cluster Conformance Suite (`tools/conformance/cluster_suite.py`, `.github/workflows/ci.yml`)**:
+  - Tests 6-node (3 primary + 3 replica) bootstrap & gossip convergence, `MOVED`/`CROSSSLOT`/`{hash_tag}`/`SELECT`/`READONLY`, real **`valkey-py` `ValkeyCluster`** client operations, live zero-downtime slot migration (`ASK`/`ASKING`/`RESTORE-ASKING`), and primary `SIGKILL` → `FAIL` → quorum replica election & automatic slot takeover. Wired into GitHub Actions CI.
+
+### Security
+- **Cluster Bus & Control-Plane Hardening (`pkg/server/cluster.blood`, `pkg/dispatch/acl.blood`)**:
+  - Enforced `CLUSTER_MAX_PEERS = 256`, strict 40-hex node ID validation, host-token validation on all peer IPs/`VOTE_REQ` frames, max 264 lines / 64 KB cap per cluster bus frame, self-`FAIL` rejection, non-admin ACL gating on `CLUSTER`, and protected read-only `CONFIG SET cluster-enabled`.
+- **Security Probes (`tools/conformance/security_probe.py`)**: Expanded from 51 to **53/53** passing adversarial probes (adding Cluster ACL/config/slot-bounds/CRLF/`SELECT 1`/`CROSSSLOT` and malformed/70 KB/HTTP cluster-bus flood resilience probes).
+
+### Performance
+- **Zero Standalone Regression & New Highs**: Zero-overhead `!cluster.enabled` standalone guard and zero-alloc single-key cluster slot check — **`11.93M ops/sec`** `PING_INLINE` (**5.32x** Valkey 1t / **4.59x** Valkey 4io), **`7.21M`** `SET` hotkey (**4.42x**), **`6.02M`** `GET r=100k` (**2.75x**), **`5.79M`** `SET r=100k` (**3.75x**), **`3.41M`** `HSET r=100k` (**2.30x**), and **`2.76M ops/sec`** verified TLS 1.3 `GET`.
+- **Live 3-Primary Valkey Cluster Throughput (`3 primaries × 16c, P=64`, `valkey-benchmark`)**: **`7.40M ops/sec`** `CLUSTER GET` (~2.47M/shard) and **`6.95M ops/sec`** `CLUSTER SET` (~2.32M/shard).
+
 ## [0.7.0] — 2026-12-28
 
 Multi-node **Primary ↔ Replica Replication**, **TLS 1.3 Encrypted Replication**, coordinated **`FAILOVER`**, live **`MIGRATE`**, **bidirectional `valkey-server` 8.1 replication interop**, and a **Multi-Node Topology TUI** (**51/51** security probes, **5/5** multi-node + Valkey interop suites, **43/43** Blood tests).

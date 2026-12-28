@@ -61,6 +61,12 @@ pub struct Config {
     pub masterauth: Option<str> = .None
     pub replica_read_only: bool = true
     pub repl_backlog_size: u64 = 1_048_576u64
+    // Valkey Cluster (v0.8.0)
+    pub cluster_enabled: bool = false
+    pub cluster_node_timeout_ms: u64 = 15_000u64
+    pub cluster_announce_ip: Option<str> = .None
+    pub cluster_announce_port: u16 = 0u16
+    pub cluster_announce_bus_port: u16 = 0u16
 }
 
 pub fn Config.default() -> Config {
@@ -257,6 +263,9 @@ pub fn validate(config: Config) fails { Error } {
             fail Error { detail: "config error: replicaof requires a non-empty host and port 1..65535" }
         }
     }
+    if config.cluster_node_timeout_ms < 100u64 {
+        fail Error { detail: "config error: cluster_node_timeout_ms must be >= 100ms" }
+    }
 }
 
 /// Parse `"host port"` or `"host:port"` (or `"no one"` to clear).
@@ -342,6 +351,15 @@ priv fn apply_kv_int(mut cfg: Config, key: str, v: i64) fails { Error } {
     } else if key == "repl_backlog_size" || key == "repl-backlog-size" {
         if v < 16_384i64 { fail Error { detail: "invalid repl_backlog_size: ${v}" } }
         cfg.repl_backlog_size = v.to_u64()
+    } else if key == "cluster_node_timeout_ms" || key == "cluster-node-timeout" || key == "cluster_node_timeout" {
+        if v < 100i64 { fail Error { detail: "invalid cluster_node_timeout_ms: ${v}" } }
+        cfg.cluster_node_timeout_ms = v.to_u64()
+    } else if key == "cluster_announce_port" || key == "cluster-announce-port" {
+        if v < 0i64 || v > 65535i64 { fail Error { detail: "invalid cluster_announce_port: ${v}" } }
+        cfg.cluster_announce_port = v.to_u16()
+    } else if key == "cluster_announce_bus_port" || key == "cluster-announce-bus-port" {
+        if v < 0i64 || v > 65535i64 { fail Error { detail: "invalid cluster_announce_bus_port: ${v}" } }
+        cfg.cluster_announce_bus_port = v.to_u16()
     } else {
         fail Error { detail: "unknown integer config key '${key}'" }
     }
@@ -362,6 +380,8 @@ priv fn apply_kv_bool(mut cfg: Config, key: str, v: bool) fails { Error } {
         cfg.replica_read_only = v
     } else if key == "tls_replication" || key == "tls-replication" {
         cfg.tls_replication = v
+    } else if key == "cluster_enabled" || key == "cluster-enabled" {
+        cfg.cluster_enabled = v
     } else {
         fail Error { detail: "unknown boolean config key '${key}'" }
     }
@@ -440,6 +460,11 @@ priv fn apply_kv_str(mut cfg: Config, key: str, v: str) fails { Error } {
             fail Error { detail: "invalid byte size for '${key}': '${v}'" }
         }
         cfg.repl_backlog_size = sz
+    } else if key == "cluster_enabled" || key == "cluster-enabled" {
+        let lv = to_ascii_lower(v)
+        cfg.cluster_enabled = lv == "yes" || lv == "true" || lv == "1"
+    } else if key == "cluster_announce_ip" || key == "cluster-announce-ip" {
+        if v.len() == 0u64 { cfg.cluster_announce_ip = .None } else { cfg.cluster_announce_ip = .Some(v.clone()) }
     } else {
         fail Error { detail: "unknown string config key '${key}'" }
     }
@@ -480,13 +505,14 @@ priv fn parse_yaml_config(text: str) -> Config fails { Error } {
         validate(cfg)?
         return cfg
     }
-    let str_keys: [str; 25] = [
+    let str_keys: [str; 27] = [
         "bind", "log_level", "loglevel", "requirepass",
         "dir", "dbfilename", "snapshot_format", "snapshot-format",
         "appendfilename", "appendfsync", "maxmemory_policy", "maxmemory-policy",
         "tls_cert_file", "tls-cert-file", "tls_key_file", "tls-key-file",
         "tls_ca_cert_file", "tls-ca-cert-file", "tls_ciphersuites", "tls-ciphersuites",
         "tls_alpn", "tls-alpn", "masterauth", "replicaof", "slaveof",
+        "cluster_announce_ip", "cluster-announce-ip",
     ]
     for k in str_keys {
         if doc.get(root, k) is .Some(nid) {
@@ -497,10 +523,11 @@ priv fn parse_yaml_config(text: str) -> Config fails { Error } {
             }
         }
     }
-    let bool_keys: [str; 8] = [
+    let bool_keys: [str; 10] = [
         "valkey_compat", "valkey-compat", "appendonly",
         "replica_read_only", "replica-read-only", "slave-read-only",
         "tls_replication", "tls-replication",
+        "cluster_enabled", "cluster-enabled",
     ]
     for k in bool_keys {
         if doc.get(root, k) is .Some(nid) {
@@ -518,7 +545,7 @@ priv fn parse_yaml_config(text: str) -> Config fails { Error } {
             apply_kv_str(mut cfg, "maxmemory", sv)?
         }
     }
-    let int_keys: [str; 23] = [
+    let int_keys: [str; 30] = [
         "port", "tls_port", "tls-port", "databases", "timeout_secs", "timeout",
         "tcp_keepalive_secs", "tcp-keepalive", "max_clients", "maxclients",
         "proto_max_bulk_len", "proto-max-bulk-len",
@@ -526,6 +553,9 @@ priv fn parse_yaml_config(text: str) -> Config fails { Error } {
         "max_resp_depth", "slowlog_log_slower_than_us", "slowlog-log-slower-than",
         "slowlog_max_len", "shards", "io_threads", "io-threads",
         "repl_backlog_size", "repl-backlog-size",
+        "cluster_node_timeout_ms", "cluster-node-timeout", "cluster_node_timeout",
+        "cluster_announce_port", "cluster-announce-port",
+        "cluster_announce_bus_port", "cluster-announce-bus-port",
     ]
     for k in int_keys {
         if doc.get(root, k) is .Some(nid) {
@@ -617,6 +647,8 @@ priv fn parse_json_config(text: str) -> Config fails { Error } {
                         } else if key == "repl_backlog_size" || key == "repl-backlog-size" {
                             if parse_byte_size(sv) is .Some(sz) { cfg.repl_backlog_size = sz }
                             else { err_msg = .Some("invalid byte size for '${key}': '${sv}'") }
+                        } else if key == "cluster_announce_ip" || key == "cluster-announce-ip" {
+                            if sv.len() == 0u64 { cfg.cluster_announce_ip = .None } else { cfg.cluster_announce_ip = .Some(sv) }
                         }
                     }
                     .Bool => {
@@ -624,6 +656,7 @@ priv fn parse_json_config(text: str) -> Config fails { Error } {
                         if key == "appendonly" { cfg.appendonly = bv }
                         else if key == "replica_read_only" || key == "replica-read-only" || key == "slave-read-only" { cfg.replica_read_only = bv }
                         else if key == "tls_replication" || key == "tls-replication" { cfg.tls_replication = bv }
+                        else if key == "cluster_enabled" || key == "cluster-enabled" { cfg.cluster_enabled = bv }
                         else if key == "valkey_compat" || key == "valkey-compat" {
                             cfg.valkey_compat = bv
                             if !bv && cfg.snapshot_format == "rdb" {
@@ -650,6 +683,9 @@ priv fn parse_json_config(text: str) -> Config fails { Error } {
                         else if (key == "slowlog_max_len" || key == "slowlog-max-len") && iv >= 0i64 { cfg.slowlog_max_len = iv.to_u64() }
                         else if key == "maxmemory" && iv >= 0i64 { cfg.maxmemory = iv.to_u64() }
                         else if (key == "repl_backlog_size" || key == "repl-backlog-size") && iv >= 16_384i64 { cfg.repl_backlog_size = iv.to_u64() }
+                        else if (key == "cluster_node_timeout_ms" || key == "cluster-node-timeout" || key == "cluster_node_timeout") && iv >= 100i64 { cfg.cluster_node_timeout_ms = iv.to_u64() }
+                        else if (key == "cluster_announce_port" || key == "cluster-announce-port") && iv >= 0i64 && iv <= 65535i64 { cfg.cluster_announce_port = iv.to_u16() }
+                        else if (key == "cluster_announce_bus_port" || key == "cluster-announce-bus-port") && iv >= 0i64 && iv <= 65535i64 { cfg.cluster_announce_bus_port = iv.to_u16() }
                     }
                     .Null => {
                         if key == "requirepass" { cfg.requirepass = .None }
@@ -772,6 +808,28 @@ priv fn parse_conf_config(text: str) -> Config fails { Error } {
                     fail Error { detail: "valkey.conf line ${line_no}: invalid repl-backlog-size '${val}'" }
                 }
                 cfg.repl_backlog_size = sz
+            } else if key == "cluster-enabled" || key == "cluster_enabled" {
+                let lv = to_ascii_lower(val)
+                cfg.cluster_enabled = lv == "yes" || lv == "true" || lv == "1"
+            } else if key == "cluster-node-timeout" || key == "cluster_node_timeout_ms" {
+                let .Some(tm) = parse_u64_strict(val) else {
+                    fail Error { detail: "valkey.conf line ${line_no}: invalid cluster-node-timeout '${val}'" }
+                }
+                cfg.cluster_node_timeout_ms = tm
+            } else if key == "cluster-announce-ip" || key == "cluster_announce_ip" {
+                if val.len() == 0u64 { cfg.cluster_announce_ip = .None } else { cfg.cluster_announce_ip = .Some(val) }
+            } else if key == "cluster-announce-port" || key == "cluster_announce_port" {
+                let .Some(pv) = parse_u64_strict(val) else {
+                    fail Error { detail: "valkey.conf line ${line_no}: invalid cluster-announce-port '${val}'" }
+                }
+                if pv > 65535u64 { fail Error { detail: "valkey.conf line ${line_no}: cluster-announce-port out of range" } }
+                cfg.cluster_announce_port = pv.to_u16()
+            } else if key == "cluster-announce-bus-port" || key == "cluster_announce_bus_port" {
+                let .Some(pv) = parse_u64_strict(val) else {
+                    fail Error { detail: "valkey.conf line ${line_no}: invalid cluster-announce-bus-port '${val}'" }
+                }
+                if pv > 65535u64 { fail Error { detail: "valkey.conf line ${line_no}: cluster-announce-bus-port out of range" } }
+                cfg.cluster_announce_bus_port = pv.to_u16()
             } else if key == "replicaof" || key == "slaveof" {
                 if toks.len() >= 3u64 {
                     let h_low = to_ascii_lower(toks[1])

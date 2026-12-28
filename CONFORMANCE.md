@@ -2,14 +2,14 @@
 
 Auto-generated against upstream `valkey-io/valkey` `src/commands/*.json` (fetched out-of-tree).
 
-**Overall top-level command coverage:** `228 / 243` (93.8%)
+**Overall top-level command coverage:** `240 / 243` (98.8%)
 
 | Command Group | Implemented | Total | Coverage | Implemented Commands |
 | :--- | :---: | :---: | :---: | :--- |
 | `bitmap` | 7 | 7 | 100% | `BITCOUNT`, `BITFIELD`, `BITFIELD_RO`, `BITOP`, `BITPOS`, `GETBIT`, `SETBIT` |
-| `cluster` | 0 | 4 | 0% | — |
+| `cluster` | 4 | 4 | 100% | `ASKING`, `CLUSTER`, `READONLY`, `READWRITE` |
 | `connection` | 8 | 8 | 100% | `AUTH`, `CLIENT`, `ECHO`, `HELLO`, `PING`, `QUIT`, `RESET`, `SELECT` |
-| `generic` | 28 | 29 | 97% | `COPY`, `DEL`, `DUMP`, `EXISTS`, `EXPIRE`, `EXPIREAT`, `EXPIRETIME`, `KEYS`, `MOVE`, `OBJECT`, `PERSIST`, `PEXPIRE`, `PEXPIREAT`, `PEXPIRETIME`, `PTTL`, `RANDOMKEY`, `RENAME`, `RENAMENX`, `RESTORE`, `SCAN`, `SORT`, `SORT_RO`, `TOUCH`, `TTL`, `TYPE`, `UNLINK`, `WAIT`, `WAITAOF` |
+| `generic` | 29 | 29 | 100% | `COPY`, `DEL`, `DUMP`, `EXISTS`, `EXPIRE`, `EXPIREAT`, `EXPIRETIME`, `KEYS`, `MIGRATE`, `MOVE`, `OBJECT`, `PERSIST`, `PEXPIRE`, `PEXPIREAT`, `PEXPIRETIME`, `PTTL`, `RANDOMKEY`, `RENAME`, `RENAMENX`, `RESTORE`, `SCAN`, `SORT`, `SORT_RO`, `TOUCH`, `TTL`, `TYPE`, `UNLINK`, `WAIT`, `WAITAOF` |
 | `geo` | 10 | 10 | 100% | `GEOADD`, `GEODIST`, `GEOHASH`, `GEOPOS`, `GEORADIUS`, `GEORADIUS_RO`, `GEORADIUSBYMEMBER`, `GEORADIUSBYMEMBER_RO`, `GEOSEARCH`, `GEOSEARCHSTORE` |
 | `hash` | 16 | 16 | 100% | `HDEL`, `HEXISTS`, `HGET`, `HGETALL`, `HINCRBY`, `HINCRBYFLOAT`, `HKEYS`, `HLEN`, `HMGET`, `HMSET`, `HRANDFIELD`, `HSCAN`, `HSET`, `HSETNX`, `HSTRLEN`, `HVALS` |
 | `hyperloglog` | 5 | 5 | 100% | `PFADD`, `PFCOUNT`, `PFDEBUG`, `PFMERGE`, `PFSELFTEST` |
@@ -17,7 +17,7 @@ Auto-generated against upstream `valkey-io/valkey` `src/commands/*.json` (fetche
 | `pubsub` | 9 | 9 | 100% | `PSUBSCRIBE`, `PUBLISH`, `PUBSUB`, `PUNSUBSCRIBE`, `SPUBLISH`, `SSUBSCRIBE`, `SUBSCRIBE`, `SUNSUBSCRIBE`, `UNSUBSCRIBE` |
 | `scripting` | 8 | 8 | 100% | `EVAL`, `EVAL_RO`, `EVALSHA`, `EVALSHA_RO`, `FCALL`, `FCALL_RO`, `FUNCTION`, `SCRIPT` |
 | `sentinel` | 0 | 1 | 0% | — |
-| `server` | 21 | 30 | 70% | `ACL`, `BGREWRITEAOF`, `BGSAVE`, `COMMAND`, `COMMANDLOG`, `CONFIG`, `DBSIZE`, `FLUSHALL`, `FLUSHDB`, `INFO`, `LASTSAVE`, `LATENCY`, `LOLWUT`, `MEMORY`, `MONITOR`, `ROLE`, `SAVE`, `SHUTDOWN`, `SLOWLOG`, `SWAPDB`, `TIME` |
+| `server` | 28 | 30 | 93% | `ACL`, `BGREWRITEAOF`, `BGSAVE`, `COMMAND`, `COMMANDLOG`, `CONFIG`, `DBSIZE`, `FAILOVER`, `FLUSHALL`, `FLUSHDB`, `INFO`, `LASTSAVE`, `LATENCY`, `LOLWUT`, `MEMORY`, `MONITOR`, `PSYNC`, `REPLCONF`, `REPLICAOF`, `RESTORE-ASKING`, `ROLE`, `SAVE`, `SHUTDOWN`, `SLAVEOF`, `SLOWLOG`, `SWAPDB`, `SYNC`, `TIME` |
 | `set` | 17 | 17 | 100% | `SADD`, `SCARD`, `SDIFF`, `SDIFFSTORE`, `SINTER`, `SINTERCARD`, `SINTERSTORE`, `SISMEMBER`, `SMEMBERS`, `SMISMEMBER`, `SMOVE`, `SPOP`, `SRANDMEMBER`, `SREM`, `SSCAN`, `SUNION`, `SUNIONSTORE` |
 | `sorted_set` | 35 | 35 | 100% | `BZMPOP`, `BZPOPMAX`, `BZPOPMIN`, `ZADD`, `ZCARD`, `ZCOUNT`, `ZDIFF`, `ZDIFFSTORE`, `ZINCRBY`, `ZINTER`, `ZINTERCARD`, `ZINTERSTORE`, `ZLEXCOUNT`, `ZMPOP`, `ZMSCORE`, `ZPOPMAX`, `ZPOPMIN`, `ZRANDMEMBER`, `ZRANGE`, `ZRANGEBYLEX`, `ZRANGEBYSCORE`, `ZRANGESTORE`, `ZRANK`, `ZREM`, `ZREMRANGEBYLEX`, `ZREMRANGEBYRANK`, `ZREMRANGEBYSCORE`, `ZREVRANGE`, `ZREVRANGEBYLEX`, `ZREVRANGEBYSCORE`, `ZREVRANK`, `ZSCAN`, `ZSCORE`, `ZUNION`, `ZUNIONSTORE` |
 | `stream` | 15 | 15 | 100% | `XACK`, `XADD`, `XAUTOCLAIM`, `XCLAIM`, `XDEL`, `XGROUP`, `XINFO`, `XLEN`, `XPENDING`, `XRANGE`, `XREAD`, `XREADGROUP`, `XREVRANGE`, `XSETID`, `XTRIM` |

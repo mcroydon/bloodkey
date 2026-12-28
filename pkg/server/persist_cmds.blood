@@ -80,8 +80,8 @@ priv fn try_handle_persist_cmd(
         return true
     }
 
-    if cmd == "RESTORE" {
-        // RESTORE key ttl serialized-value [REPLACE] [ABSTTL]
+    if cmd == "RESTORE" || cmd == "RESTORE-ASKING" {
+        // RESTORE / RESTORE-ASKING key ttl serialized-value [REPLACE] [ABSTTL]
         if args.len() < 4u64 {
             resp.encode_error(mut slots[sidx].tx, "ERR wrong number of arguments for 'restore' command")
             return true

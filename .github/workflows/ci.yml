@@ -67,3 +67,6 @@ jobs:
 
       - name: Run multi-node replication, failover, MIGRATE & TLS 1.3 replication suite
         run: python3 tools/conformance/multinode_suite.py ./target/bloodkey
+
+      - name: Run 6-node Valkey Cluster (slots, MOVED/ASK, migration & crash failover) suite
+        run: python3 tools/conformance/cluster_suite.py ./target/bloodkey

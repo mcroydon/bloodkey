@@ -29,6 +29,11 @@ priv fn print_help() needs { std.sys.Stdio } {
     out_ln("      --masterauth <PASS>   Password to authenticate with primary")
     out_ln("      --replica-read-only B Enforce read-only on replica (yes|no, default: yes)")
     out_ln("      --repl-backlog-size S Circular replication backlog size (default: 1mb)")
+    out_ln("      --cluster-enabled     Enable Valkey Cluster mode (16,384 hash slots + gossip bus)")
+    out_ln("      --cluster-node-timeout MS  Cluster node failure detection timeout (default: 15000)")
+    out_ln("      --cluster-announce-ip IP   Advertised IP for cluster topology")
+    out_ln("      --cluster-announce-port P  Advertised client port for cluster topology")
+    out_ln("      --cluster-announce-bus-port P Advertised cluster bus port (default: port+10000)")
     out_ln("      --databases <N>       Number of logical databases (default: 16)")
     out_ln("      --requirepass <PASS>  Require password authentication")
     out_ln("      --dir <DIR>           Persistence working directory (default: .)")
@@ -91,6 +96,11 @@ pub fn run(args: Vec<str>) -> u8 needs {
     let override_masterauth: Option<str> = .None
     let override_repl_ro: Option<bool> = .None
     let override_repl_backlog: Option<u64> = .None
+    let override_cluster_enabled = false
+    let override_cluster_timeout: Option<u64> = .None
+    let override_cluster_ip: Option<str> = .None
+    let override_cluster_port: Option<u16> = .None
+    let override_cluster_bus_port: Option<u16> = .None
 
     let i: u64 = 0u64
     while i < args.len() {
@@ -282,6 +292,39 @@ pub fn run(args: Vec<str>) -> u8 needs {
             }
             override_repl_backlog = .Some(sz)
             i = i + 2u64
+        } else if arg == "--cluster-enabled" {
+            override_cluster_enabled = true
+            i = i + 1u64
+        } else if arg == "--cluster-node-timeout" {
+            if i + 1u64 >= args.len() { std.sys.Stdio.eprintln("bloodkey: missing ms after --cluster-node-timeout"); return 2u8 }
+            let .Some(tm) = parse_u64(args[i + 1u64]) else {
+                std.sys.Stdio.eprintln("bloodkey: invalid --cluster-node-timeout '${args[i + 1u64]}'")
+                return 2u8
+            }
+            override_cluster_timeout = .Some(tm)
+            i = i + 2u64
+        } else if arg == "--cluster-announce-ip" {
+            if i + 1u64 >= args.len() { std.sys.Stdio.eprintln("bloodkey: missing IP after --cluster-announce-ip"); return 2u8 }
+            override_cluster_ip = .Some(args[i + 1u64].clone())
+            i = i + 2u64
+        } else if arg == "--cluster-announce-port" {
+            if i + 1u64 >= args.len() { std.sys.Stdio.eprintln("bloodkey: missing port after --cluster-announce-port"); return 2u8 }
+            let .Some(cp) = parse_u64(args[i + 1u64]) else {
+                std.sys.Stdio.eprintln("bloodkey: invalid --cluster-announce-port '${args[i + 1u64]}'")
+                return 2u8
+            }
+            if cp > 65535u64 { std.sys.Stdio.eprintln("bloodkey: --cluster-announce-port out of range"); return 2u8 }
+            override_cluster_port = .Some(cp.to_u16())
+            i = i + 2u64
+        } else if arg == "--cluster-announce-bus-port" {
+            if i + 1u64 >= args.len() { std.sys.Stdio.eprintln("bloodkey: missing port after --cluster-announce-bus-port"); return 2u8 }
+            let .Some(bp) = parse_u64(args[i + 1u64]) else {
+                std.sys.Stdio.eprintln("bloodkey: invalid --cluster-announce-bus-port '${args[i + 1u64]}'")
+                return 2u8
+            }
+            if bp > 65535u64 { std.sys.Stdio.eprintln("bloodkey: --cluster-announce-bus-port out of range"); return 2u8 }
+            override_cluster_bus_port = .Some(bp.to_u16())
+            i = i + 2u64
         } else {
             std.sys.Stdio.eprintln("bloodkey: unknown argument '${arg}' (try --help)")
             return 2u8
@@ -340,6 +383,11 @@ pub fn run(args: Vec<str>) -> u8 needs {
     if override_masterauth is .Some(ma) { cfg.masterauth = .Some(ma) }
     if override_repl_ro is .Some(ro) { cfg.replica_read_only = ro }
     if override_repl_backlog is .Some(rb) { cfg.repl_backlog_size = rb }
+    if override_cluster_enabled { cfg.cluster_enabled = true }
+    if override_cluster_timeout is .Some(ct) { cfg.cluster_node_timeout_ms = ct }
+    if override_cluster_ip is .Some(cip) { cfg.cluster_announce_ip = .Some(cip) }
+    if override_cluster_port is .Some(cp) { cfg.cluster_announce_port = cp }
+    if override_cluster_bus_port is .Some(cbp) { cfg.cluster_announce_bus_port = cbp }
     let valid = try { config.validate(cfg)?; true } catch {
         e => {
             std.sys.Stdio.eprintln("bloodkey: ${e.detail}")

@@ -144,6 +144,8 @@ priv fn runtime_opts_from_config(cfg: config.Config) -> dispatch.RuntimeOptions 
         repl_backlog_size: cfg.repl_backlog_size
         tls_replication: cfg.tls_replication
         tls_ca_cert_file: cfg.tls_ca_cert_file.clone()
+        cluster_enabled: cfg.cluster_enabled
+        cluster_node_timeout_ms: cfg.cluster_node_timeout_ms
     }
 }
 
@@ -374,6 +376,7 @@ priv fn process_slot_rx(
     mut primary: ReplPrimaryState,
     mut link: ReplicaLink,
     mut repl_tls: ClientTls,
+    mut cluster: ClusterState,
     limits: resp.Limits,
     mut slots: Vec<ClientSlot>,
     sidx: u64,
@@ -394,8 +397,8 @@ priv fn process_slot_rx(
         && !slots[sidx].closing
         && (slots[sidx].blocked is .None)
     {
-        // Fast zero-allocation span parse + direct dispatch when standalone (no MONITOR, no replication active)
-        if active_monitors == 0u32 && primary.connected_replicas == 0u32 && !primary.backlog.active && !link.enabled && !primary.failover_active {
+        // Fast zero-allocation span parse + direct dispatch when standalone (no MONITOR, no replication, no cluster)
+        if active_monitors == 0u32 && !cluster.enabled && primary.connected_replicas == 0u32 && !primary.backlog.active && !link.enabled && !primary.failover_active {
             let fp = resp.parse_command_spans(slots[sidx].rx.view_of(), slots[sidx].rx_off, limits, mut spans)
             match fp {
                 .Incomplete => break
@@ -560,6 +563,36 @@ priv fn process_slot_rx(
                     continue
                 }
 
+                // Valkey Cluster control plane (CLUSTER ..., ASKING)
+                if try_handle_cluster_cmd(
+                    mut st,
+                    mut opts,
+                    mut cluster,
+                    mut primary,
+                    mut link,
+                    mut repl_tls,
+                    mut slots,
+                    sidx,
+                    mut poller,
+                    cmd,
+                    args.view_of(),
+                    now_ms,
+                ) {
+                    processed = processed + 1u32
+                    continue
+                }
+
+                // Valkey Cluster 16,384 hash-slot routing gate (MOVED / ASK / CROSSSLOT / CLUSTERDOWN)
+                let was_asking = slots[sidx].session.asking
+                if cluster.enabled && cluster_route_check(cluster, mut st, mut slots, sidx, cmd, args.view_of(), now_ms) {
+                    slots[sidx].session.asking = false
+                    processed = processed + 1u32
+                    continue
+                }
+                if was_asking {
+                    slots[sidx].session.asking = false
+                }
+
                 // Replica read-only & FAILOVER write-pause gate
                 if slots[sidx].session.authed && !slots[sidx].session.in_multi && !slots[sidx].session.is_subscribed() && !slots[sidx].is_replica {
                     if link.enabled && opts.repl_read_only && is_repl_write_cmd(cmd) {
@@ -599,16 +632,17 @@ priv fn process_slot_rx(
                 let p_tx_before = slots[sidx].tx.len()
                 let p_db_before = slots[sidx].session.db
                 if try_handle_persist_cmd(mut st, mut opts, mut aof, mut slots, sidx, cmd, args.view_of(), now_ms) {
-                    if cmd == "RESTORE" && slots[sidx].tx.len() > p_tx_before && slots[sidx].tx.view_of()[p_tx_before] != 45u8 {
+                    if (cmd == "RESTORE" || cmd == "RESTORE-ASKING") && slots[sidx].tx.len() > p_tx_before && slots[sidx].tx.view_of()[p_tx_before] != 45u8 {
                         repl_propagate_cmd(mut primary, mut slots, mut poller, p_db_before, args.view_of())
                     }
                     processed = processed + 1u32
                     continue
                 }
 
-                // Refresh live replication snapshot right before INFO or ROLE
+                // Refresh live replication & cluster snapshot right before INFO or ROLE
                 if cmd == "INFO" || cmd == "ROLE" {
                     sync_repl_runtime_opts(mut opts, primary, link, slots.view_of(), now_ms)
+                    sync_cluster_runtime_opts(mut opts, cluster)
                 }
 
                 // Standard Valkey command dispatch
@@ -866,7 +900,34 @@ pub fn serve_bounded_with_ports(
     if repl_link.enabled {
         repl_link_start_connect(mut poller, mut repl_link, mut repl_tls, boot_ms)
     }
+    let cluster = cluster_state_new(initial_config, bound_plain_port, bound_tls_port, boot_ms)
+    if cluster.enabled && cluster.my_bus_port > 0u16 {
+        let bus_res: Result<(i32, u16), Error> = try {
+            .Ok(bind_nonblocking_listener(initial_config.bind, cluster.my_bus_port)?)
+        } catch {
+            e => .Err(e)
+        }
+        match bus_res {
+            .Ok((bfd, bbp)) => {
+                cluster.bus_fd = bfd
+                cluster.my_bus_port = bbp
+                let _ = try {
+                    std.sys.Poll.register(mut poller, bfd, std.sys.Token { raw: TOKEN_CLUSTER_BUS }, std.sys.Interest.of(.Readable))?
+                    true
+                } catch { std.sys.IoError { .. } => false }
+            }
+            .Err(err) => {
+                let dummy_c = std.bytes.Bytes.new()
+                Vec.drain_with(move tls_slots) { move ts => slot_tls_close(move ts, mut dummy_c, false) }
+                let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
+                close_raw_fd(listener_raw)
+                close_raw_fd(tls_listener_raw)
+                fail Error { detail: "failed to bind cluster bus port ${cluster.my_bus_port}: ${err.detail}" }
+            }
+        }
+    }
     sync_repl_runtime_opts(mut opts, primary, repl_link, slots.view_of(), boot_ms)
+    sync_cluster_runtime_opts(mut opts, cluster)
 
     let sigs = try {
         std.sys.Signals.open([.Int, .Term, .Hup])?
@@ -976,7 +1037,7 @@ pub fn serve_bounded_with_ports(
                     }
                     let before = slots[sidx].rx.len() - slots[sidx].rx_off
                     if before > 0u64 && !slots[sidx].closing {
-                        let (_, woken_rx) = process_slot_rx(mut st, mut opts, mut aof, mut primary, mut repl_link, mut repl_tls, limits, mut slots, sidx, mut poller, now_ms, mut block_seq, mut active_monitors, mut blocked_clients, mut stop_requested)
+                        let (_, woken_rx) = process_slot_rx(mut st, mut opts, mut aof, mut primary, mut repl_link, mut repl_tls, mut cluster, limits, mut slots, sidx, mut poller, now_ms, mut block_seq, mut active_monitors, mut blocked_clients, mut stop_requested)
                         if woken_rx { has_pending_rx = true }
                     }
                     let drop_c = !flush_slot_io(mut slots[sidx], mut tls_slots[sidx])
@@ -1095,6 +1156,10 @@ pub fn serve_bounded_with_ports(
                     limits,
                     now_ms,
                 )
+            } else if tok == TOKEN_CLUSTER_BUS {
+                cluster_bus_on_accept(mut cluster, mut poller, mut repl_link, mut repl_tls, mut primary, now_ms)
+                sync_repl_runtime_opts(mut opts, primary, repl_link, slots.view_of(), now_ms)
+                sync_cluster_runtime_opts(mut opts, cluster)
             } else if tok >= TOKEN_CLIENT_BASE {
                 let sidx = tok - TOKEN_CLIENT_BASE
                 if sidx >= slots.len() || !slots[sidx].active { continue }
@@ -1154,7 +1219,7 @@ pub fn serve_bounded_with_ports(
                             } else if !slot_tls_is_handshaking(tls_slots[sidx]) {
                                 let before_rx = slots[sidx].rx.len() - slots[sidx].rx_off
                                 if before_rx > 0u64 {
-                                    let (_, woken_rx) = process_slot_rx(mut st, mut opts, mut aof, mut primary, mut repl_link, mut repl_tls, limits, mut slots, sidx, mut poller, now_ms, mut block_seq, mut active_monitors, mut blocked_clients, mut stop_requested)
+                                    let (_, woken_rx) = process_slot_rx(mut st, mut opts, mut aof, mut primary, mut repl_link, mut repl_tls, mut cluster, limits, mut slots, sidx, mut poller, now_ms, mut block_seq, mut active_monitors, mut blocked_clients, mut stop_requested)
                                     if woken_rx { has_pending_rx = true }
                                     let after_rx = slots[sidx].rx.len() - slots[sidx].rx_off
                                     if after_rx > 0u64 && after_rx < before_rx && !slots[sidx].closing && (slots[sidx].blocked is .None) {
@@ -1202,7 +1267,7 @@ pub fn serve_bounded_with_ports(
                             drop_conn = true
                         } else {
                             let before_rx = slots[sidx].rx.len() - slots[sidx].rx_off
-                            let (_, woken_rx) = process_slot_rx(mut st, mut opts, mut aof, mut primary, mut repl_link, mut repl_tls, limits, mut slots, sidx, mut poller, now_ms, mut block_seq, mut active_monitors, mut blocked_clients, mut stop_requested)
+                            let (_, woken_rx) = process_slot_rx(mut st, mut opts, mut aof, mut primary, mut repl_link, mut repl_tls, mut cluster, limits, mut slots, sidx, mut poller, now_ms, mut block_seq, mut active_monitors, mut blocked_clients, mut stop_requested)
                             if woken_rx { has_pending_rx = true }
                             let after_rx = slots[sidx].rx.len() - slots[sidx].rx_off
                             if after_rx > 0u64 && after_rx < before_rx && !slots[sidx].closing && (slots[sidx].blocked is .None) {
@@ -1260,7 +1325,9 @@ pub fn serve_bounded_with_ports(
                 }
             }
             repl_periodic_tick(mut poller, mut repl_link, mut repl_tls, mut primary, mut slots, mut opts, now_ms)
+            cluster_periodic_tick(mut cluster, mut poller, mut repl_link, mut repl_tls, mut primary, now_ms)
             sync_repl_runtime_opts(mut opts, primary, repl_link, slots.view_of(), now_ms)
+            sync_cluster_runtime_opts(mut opts, cluster)
         }
     }
 
@@ -1277,6 +1344,7 @@ pub fn serve_bounded_with_ports(
     let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
     close_raw_fd(listener_raw)
     close_raw_fd(tls_listener_raw)
+    close_raw_fd(cluster.bus_fd)
 }
 
 /// Bind and run for `max_ticks` reactor ticks (helper for tests).

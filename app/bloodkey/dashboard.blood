@@ -284,7 +284,13 @@ pub fn draw_bloodkey_dashboard(st: DashboardState, mut v: tui.View<DashMsg>) {
             v.row(tui.Box { gap: 2u8 }) { mut v =>
                 v.text("bloodkey --tui", tui.TextOptions { foreground: th.title.foreground, bold: true })
                 v.text_untrusted("v${st.version}", tui.TextOptions { foreground: th.quiet.foreground })
-                let role_badge = if st.role == "slave" { "REPLICA" } else { "PRIMARY" }
+                let role_badge = if st.cluster_enabled {
+                    if st.role == "slave" { "CLUSTER REPLICA" } else { "CLUSTER PRIMARY" }
+                } else if st.role == "slave" {
+                    "REPLICA"
+                } else {
+                    "PRIMARY"
+                }
                 v.text(role_badge, tui.TextOptions { foreground: th.accent.foreground, bold: true })
             }
             v.row(tui.Box { gap: 2u8 }) { mut v =>
@@ -621,5 +627,18 @@ test "bloodkey --tui parses INFO and renders cleanly via tui.TestApp" {
     assert app.contains("90%")
     assert app.contains("db0")
     assert app.contains("SORT biglist")
+    assert tui.lint_layout(app.rt.view.decl, app.rt.laid).is_empty()
+}
+
+test "bloodkey --tui renders Cluster Replica topology cleanly via tui.TestApp" {
+    let info_c = "# Server\r\nbloodkey_version:0.8.0\r\nuptime_in_seconds:12\r\n# Clients\r\nconnected_clients:3\r\n# Stats\r\ntotal_commands_processed:500\r\nexpired_keys:0\r\nkeyspace_hits:10\r\nkeyspace_misses:0\r\n# Replication\r\nrole:slave\r\nmaster_host:127.0.0.1\r\nmaster_port:17201\r\nmaster_link_status:up\r\nmaster_repl_offset:8192\r\n# Cluster\r\ncluster_enabled:1\r\ncluster_state:ok\r\ncluster_known_nodes:6\r\ncluster_slots_assigned:16384\r\n# Keyspace\r\ndb0:keys=42,expires=0\r\n"
+    let st = DashboardState.new("127.0.0.1:17204")
+    st.apply_info(info_c, 2000u64)
+    assert st.cluster_enabled && st.cluster_state == "ok" && st.cluster_known_nodes == 6u64 && st.cluster_slots_assigned == 16_384u64
+    let app = tui.TestApp.new<DashMsg>(100u16, 26u16)
+    let _ = app.draw { mut v => draw_bloodkey_dashboard(st, mut v) }
+    assert app.contains("CLUSTER REPLICA")
+    assert app.contains("127.0.0.1:17201")
+    assert app.contains("6n 16384/16384")
     assert tui.lint_layout(app.rt.view.decl, app.rt.laid).is_empty()
 }

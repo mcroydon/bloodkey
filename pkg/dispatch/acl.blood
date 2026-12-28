@@ -273,6 +273,109 @@ priv fn acl_user_allows_channel(u: AclUser, chan_bytes: [u8]) -> bool {
     false
 }
 
+/// Extract argument indices of all keys referenced by `cmd` (used by Valkey Cluster slot routing & CROSSSLOT validation).
+pub fn extract_command_key_indices(cmd: str, args: [std.bytes.Bytes]) -> Vec<u64> {
+    let idxs: Vec<u64> = []
+    if args.len() < 2u64 { return idxs }
+    if cmd == "RESTORE-ASKING" {
+        idxs.push(1u64)
+        return idxs
+    }
+    if !acl_command_has_key_arg1(cmd)
+        && cmd != "EVAL" && cmd != "EVAL_RO" && cmd != "EVALSHA" && cmd != "EVALSHA_RO"
+        && cmd != "FCALL" && cmd != "FCALL_RO"
+        && cmd != "XREAD" && cmd != "XREADGROUP"
+    {
+        return idxs
+    }
+    if cmd == "MGET" || cmd == "DEL" || cmd == "UNLINK" || cmd == "EXISTS" || cmd == "TOUCH"
+        || cmd == "PFCOUNT" || cmd == "PFMERGE"
+        || cmd == "SINTER" || cmd == "SUNION" || cmd == "SDIFF"
+        || cmd == "SINTERSTORE" || cmd == "SUNIONSTORE" || cmd == "SDIFFSTORE"
+        || cmd == "WATCH"
+    {
+        for i in 1u64..args.len() { idxs.push(i) }
+        return idxs
+    }
+    if cmd == "MSET" || cmd == "MSETNX" {
+        let i: u64 = 1u64
+        while i < args.len() { idxs.push(i); i = i + 2u64 }
+        return idxs
+    }
+    if cmd == "RENAME" || cmd == "RENAMENX" || cmd == "COPY" || cmd == "SMOVE"
+        || cmd == "LMOVE" || cmd == "RPOPLPUSH" || cmd == "BLMOVE" || cmd == "BRPOPLPUSH"
+        || cmd == "GEOSEARCHSTORE" || cmd == "ZRANGESTORE" || cmd == "LCS"
+    {
+        let lim = if args.len() < 3u64 { args.len() } else { 3u64 }
+        for i in 1u64..lim { idxs.push(i) }
+        return idxs
+    }
+    if cmd == "BITOP" {
+        for i in 2u64..args.len() { idxs.push(i) }
+        return idxs
+    }
+    if cmd == "BLPOP" || cmd == "BRPOP" || cmd == "BZPOPMIN" || cmd == "BZPOPMAX" {
+        if args.len() >= 3u64 {
+            for i in 1u64..(args.len() - 1u64) { idxs.push(i) }
+        }
+        return idxs
+    }
+    if cmd == "LMPOP" || cmd == "ZMPOP" || cmd == "SINTERCARD"
+        || cmd == "ZUNION" || cmd == "ZINTER" || cmd == "ZINTERCARD" || cmd == "ZDIFF"
+    {
+        let nk = resp.parse_i64_strict(args[1].view_of()) ?? 0i64
+        if nk > 0i64 {
+            let end_i = if 2u64 + nk.to_u64() > args.len() { args.len() } else { 2u64 + nk.to_u64() }
+            for i in 2u64..end_i { idxs.push(i) }
+        }
+        return idxs
+    }
+    if cmd == "BLMPOP" || cmd == "BZMPOP" || cmd == "ZUNIONSTORE" || cmd == "ZINTERSTORE" || cmd == "ZDIFFSTORE" {
+        if cmd == "ZUNIONSTORE" || cmd == "ZINTERSTORE" || cmd == "ZDIFFSTORE" {
+            idxs.push(1u64)
+        }
+        if args.len() >= 3u64 {
+            let nk = resp.parse_i64_strict(args[2].view_of()) ?? 0i64
+            if nk > 0i64 {
+                let end_i = if 3u64 + nk.to_u64() > args.len() { args.len() } else { 3u64 + nk.to_u64() }
+                for i in 3u64..end_i { idxs.push(i) }
+            }
+        }
+        return idxs
+    }
+    if cmd == "EVAL" || cmd == "EVAL_RO" || cmd == "EVALSHA" || cmd == "EVALSHA_RO"
+        || cmd == "FCALL" || cmd == "FCALL_RO"
+    {
+        if args.len() >= 3u64 {
+            let nk = resp.parse_i64_strict(args[2].view_of()) ?? 0i64
+            if nk > 0i64 {
+                let end_i = if 3u64 + nk.to_u64() > args.len() { args.len() } else { 3u64 + nk.to_u64() }
+                for i in 3u64..end_i { idxs.push(i) }
+            }
+        }
+        return idxs
+    }
+    if cmd == "XREAD" || cmd == "XREADGROUP" {
+        let streams_pos: Option<u64> = for i in 1u64..args.len() {
+            if resp.bytes_eq_ascii_ci(args[i].view_of(), "STREAMS") { break .Some(i) }
+        } else {
+            .None
+        }
+        if streams_pos is .Some(sp) {
+            let rem = args.len() - (sp + 1u64)
+            let half = rem / 2u64
+            for i in 0u64..half { idxs.push(sp + 1u64 + i) }
+        }
+        return idxs
+    }
+    if cmd == "XGROUP" || cmd == "XINFO" || cmd == "PFDEBUG" || cmd == "OBJECT" || cmd == "MEMORY" {
+        if args.len() >= 3u64 { idxs.push(2u64) }
+        return idxs
+    }
+    idxs.push(1u64)
+    idxs
+}
+
 /// Validate ALL key arguments for single-key and multi-key commands against `u`'s key patterns.
 /// Returns `.Some(denied_key_str)` on the first disallowed key, or `.None` if all keys are permitted.
 priv fn acl_check_all_keys(u: AclUser, cmd: str, args: [std.bytes.Bytes]) -> Option<str> {

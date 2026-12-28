@@ -592,6 +592,78 @@ def run_probes(binary: str) -> int:
             repr((r_fo1, r_fo2, r_fo3)),
         )
 
+        # 14ab. Cluster security: protected CONFIG SET cluster-enabled & non-admin ACL gate
+        r_cfg_cl = send_raw(port, resp_cmd(b"CONFIG", b"SET", b"cluster-enabled", b"yes"))
+        with socket.create_connection(("127.0.0.1", auth_port), timeout=2.0) as s_ca:
+            s_ca.sendall(
+                resp_cmd(b"AUTH", b"repl_low", b"lowpw")
+                + resp_cmd(b"CLUSTER", b"RESET", b"HARD")
+                + resp_cmd(b"CLUSTER", b"MEET", b"127.0.0.1", b"6379")
+                + resp_cmd(b"CLUSTER", b"ADDSLOTS", b"0")
+            )
+            r_ca = b""
+            s_ca.settimeout(0.5)
+            try:
+                while True:
+                    ch = s_ca.recv(4096)
+                    if not ch:
+                        break
+                    r_ca += ch
+                    if r_ca.count(b"NOPERM") >= 3:
+                        break
+            except OSError:
+                pass
+        check(
+            "CONFIG SET cluster-enabled rejected and non-admin ACL blocked from CLUSTER",
+            r_cfg_cl.startswith(b"-ERR") and r_ca.count(b"-NOPERM") >= 3,
+            repr((r_cfg_cl, r_ca)),
+        )
+
+        # 14ac. Cluster mode hardening: invalid slots, CRLF MEET, CROSSSLOT, SELECT 1, malformed bus flood
+        cl_dir = tempfile.mkdtemp(prefix="bk_sec_cl_")
+        cl_port = 16505
+        cl_bus = 26505
+        cl_proc = subprocess.Popen(
+            [binary, "--port", str(cl_port), "--dir", cl_dir, "--cluster-enabled",
+             "--cluster-announce-ip", "127.0.0.1", "--cluster-announce-port", str(cl_port),
+             "--cluster-announce-bus-port", str(cl_bus)],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        try:
+            wait_port(cl_port)
+            r_bad_sl1 = send_raw(cl_port, resp_cmd(b"CLUSTER", b"ADDSLOTS", b"-1"))
+            r_bad_sl2 = send_raw(cl_port, resp_cmd(b"CLUSTER", b"ADDSLOTS", b"16384"))
+            r_bad_mt = send_raw(cl_port, resp_cmd(b"CLUSTER", b"MEET", b"127.0.0.1\r\n", b"6379"))
+            r_sel1 = send_raw(cl_port, resp_cmd(b"SELECT", b"1"))
+            r_xslot = send_raw(cl_port, resp_cmd(b"MGET", b"foo", b"bar"))
+            # Malformed & oversized frames on cluster bus port must not crash or inject fake peers
+            with socket.create_connection(("127.0.0.1", cl_bus), timeout=2.0) as sb:
+                sb.sendall(b"BKCL1 PING not_40_hex - 127.0.0.1 1 2 M - 999 999 0-16383\n" + b"X" * 70000 + b"\nEND\n")
+            with socket.create_connection(("127.0.0.1", cl_bus), timeout=2.0) as sb2:
+                sb2.sendall(b"GET / HTTP/1.1\r\nHost: evil\r\n\r\n")
+            r_cl_nodes = send_raw(cl_port, resp_cmd(b"CLUSTER", b"NODES"))
+            check(
+                "Cluster rejects bad slots, CRLF MEET, SELECT 1, CROSSSLOT & malformed bus frames",
+                r_bad_sl1.startswith(b"-ERR")
+                and r_bad_sl2.startswith(b"-ERR")
+                and r_bad_mt.startswith(b"-ERR")
+                and r_sel1.startswith(b"-ERR")
+                and b"CROSSSLOT" in r_xslot
+                and b"not_40_hex" not in r_cl_nodes
+                and cl_proc.poll() is None,
+                repr((r_bad_sl1, r_bad_sl2, r_bad_mt, r_sel1, r_xslot, cl_proc.poll())),
+            )
+        finally:
+            cl_proc.terminate()
+            try:
+                cl_proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                cl_proc.kill()
+            try:
+                os.rmdir(cl_dir)
+            except OSError:
+                pass
+
         # 15. Process health check (zero traps)
         check("Server alive after all probes", proc.poll() is None and auth_proc.poll() is None)
 

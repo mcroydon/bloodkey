@@ -306,6 +306,8 @@ priv fn handle_config(mut opts: RuntimeOptions, args: [std.bytes.Bytes], mut out
             ("replica-read-only", if opts.repl_read_only { "yes" } else { "no" })
             ("repl-backlog-size", "${opts.repl_backlog_size}")
             ("tls-replication", if opts.tls_replication { "yes" } else { "no" })
+            ("cluster-enabled", if opts.cluster_enabled { "yes" } else { "no" })
+            ("cluster-node-timeout", "${opts.cluster_node_timeout_ms}")
         ]
         let compat_keys: [str; 17] = [
             "save", "appendonly", "activerehashing",
@@ -531,6 +533,13 @@ priv fn handle_info(mut st: store.Store, opts: RuntimeOptions, mut out: std.byte
         body.push_str("repl_backlog_size:${opts.repl_backlog_size}\r\n")
         body.push_str("repl_backlog_first_byte_offset:${opts.repl_backlog_first_offset}\r\n")
         body.push_str("repl_backlog_histlen:${opts.repl_backlog_histlen}\r\n")
+    }
+    body.push_str("\r\n# Cluster\r\n")
+    body.push_str("cluster_enabled:${if opts.cluster_enabled { 1u8 } else { 0u8 }}\r\n")
+    if opts.cluster_enabled {
+        body.push_str("cluster_state:${opts.cluster_state}\r\n")
+        body.push_str("cluster_known_nodes:${opts.cluster_known_nodes}\r\n")
+        body.push_str("cluster_slots_assigned:${opts.cluster_slots_assigned}\r\n")
     }
     body.push_str("\r\n# Keyspace\r\n")
     for i in 0u64..st.dbs.len() {

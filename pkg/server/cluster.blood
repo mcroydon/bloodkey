@@ -1,0 +1,1601 @@
+/// Valkey Cluster engine: CRC16-XMODEM 16,384 hash-slot routing (`{hash_tag}`), `MOVED`/`ASK`
+/// redirects, `CROSSSLOT` validation, `CLUSTER` control plane (`SLOTS`/`SHARDS`/`NODES`/`INFO`/
+/// `MEET`/`REPLICATE`/`ADDSLOTS`/`SETSLOT`/`FAILOVER`), gossip bus heartbeats, failure detection,
+/// and automatic quorum replica failover.
+namespace server
+
+priv const TOKEN_CLUSTER_BUS: u64 = 5u64
+priv const CLUSTER_SLOTS_COUNT: u64 = 16_384u64
+priv const CLUSTER_GOSSIP_INTERVAL_MS: i64 = 200i64
+priv const CLUSTER_BUS_MAX_FRAME: u64 = 65_536u64
+priv const CLUSTER_MAX_PEERS: u64 = 256u64
+
+priv fn is_valid_cluster_id(s: str) -> bool {
+    if s.len() != 40u64 { return false }
+    for i in 0u64..40u64 {
+        let c = s.byte(i)
+        let ok = (c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8) || (c >= 65u8 && c <= 70u8)
+        if !ok { return false }
+    }
+    true
+}
+
+/// 256-entry CRC16-XMODEM lookup table (polynomial 0x1021) — 1 table lookup per byte (8x faster than bit loop).
+priv const CRC16_TAB: [u16; 256] = [
+    0x0000u16, 0x1021u16, 0x2042u16, 0x3063u16, 0x4084u16, 0x50a5u16, 0x60c6u16, 0x70e7u16,
+    0x8108u16, 0x9129u16, 0xa14au16, 0xb16bu16, 0xc18cu16, 0xd1adu16, 0xe1ceu16, 0xf1efu16,
+    0x1231u16, 0x0210u16, 0x3273u16, 0x2252u16, 0x52b5u16, 0x4294u16, 0x72f7u16, 0x62d6u16,
+    0x9339u16, 0x8318u16, 0xb37bu16, 0xa35au16, 0xd3bdu16, 0xc39cu16, 0xf3ffu16, 0xe3deu16,
+    0x2462u16, 0x3443u16, 0x0420u16, 0x1401u16, 0x64e6u16, 0x74c7u16, 0x44a4u16, 0x5485u16,
+    0xa56au16, 0xb54bu16, 0x8528u16, 0x9509u16, 0xe5eeu16, 0xf5cfu16, 0xc5acu16, 0xd58du16,
+    0x3653u16, 0x2672u16, 0x1611u16, 0x0630u16, 0x76d7u16, 0x66f6u16, 0x5695u16, 0x46b4u16,
+    0xb75bu16, 0xa77au16, 0x9719u16, 0x8738u16, 0xf7dfu16, 0xe7feu16, 0xd79du16, 0xc7bcu16,
+    0x48c4u16, 0x58e5u16, 0x6886u16, 0x78a7u16, 0x0840u16, 0x1861u16, 0x2802u16, 0x3823u16,
+    0xc9ccu16, 0xd9edu16, 0xe98eu16, 0xf9afu16, 0x8948u16, 0x9969u16, 0xa90au16, 0xb92bu16,
+    0x5af5u16, 0x4ad4u16, 0x7ab7u16, 0x6a96u16, 0x1a71u16, 0x0a50u16, 0x3a33u16, 0x2a12u16,
+    0xdbfdu16, 0xcbdcu16, 0xfbbfu16, 0xeb9eu16, 0x9b79u16, 0x8b58u16, 0xbb3bu16, 0xab1au16,
+    0x6ca6u16, 0x7c87u16, 0x4ce4u16, 0x5cc5u16, 0x2c22u16, 0x3c03u16, 0x0c60u16, 0x1c41u16,
+    0xedaeu16, 0xfd8fu16, 0xcdecu16, 0xddcdu16, 0xad2au16, 0xbd0bu16, 0x8d68u16, 0x9d49u16,
+    0x7e97u16, 0x6eb6u16, 0x5ed5u16, 0x4ef4u16, 0x3e13u16, 0x2e32u16, 0x1e51u16, 0x0e70u16,
+    0xff9fu16, 0xefbeu16, 0xdfddu16, 0xcffcu16, 0xbf1bu16, 0xaf3au16, 0x9f59u16, 0x8f78u16,
+    0x9188u16, 0x81a9u16, 0xb1cau16, 0xa1ebu16, 0xd10cu16, 0xc12du16, 0xf14eu16, 0xe16fu16,
+    0x1080u16, 0x00a1u16, 0x30c2u16, 0x20e3u16, 0x5004u16, 0x4025u16, 0x7046u16, 0x6067u16,
+    0x83b9u16, 0x9398u16, 0xa3fbu16, 0xb3dau16, 0xc33du16, 0xd31cu16, 0xe37fu16, 0xf35eu16,
+    0x02b1u16, 0x1290u16, 0x22f3u16, 0x32d2u16, 0x4235u16, 0x5214u16, 0x6277u16, 0x7256u16,
+    0xb5eau16, 0xa5cbu16, 0x95a8u16, 0x8589u16, 0xf56eu16, 0xe54fu16, 0xd52cu16, 0xc50du16,
+    0x34e2u16, 0x24c3u16, 0x14a0u16, 0x0481u16, 0x7466u16, 0x6447u16, 0x5424u16, 0x4405u16,
+    0xa7dbu16, 0xb7fau16, 0x8799u16, 0x97b8u16, 0xe75fu16, 0xf77eu16, 0xc71du16, 0xd73cu16,
+    0x26d3u16, 0x36f2u16, 0x0691u16, 0x16b0u16, 0x6657u16, 0x7676u16, 0x4615u16, 0x5634u16,
+    0xd94cu16, 0xc96du16, 0xf90eu16, 0xe92fu16, 0x99c8u16, 0x89e9u16, 0xb98au16, 0xa9abu16,
+    0x5844u16, 0x4865u16, 0x7806u16, 0x6827u16, 0x18c0u16, 0x08e1u16, 0x3882u16, 0x28a3u16,
+    0xcb7du16, 0xdb5cu16, 0xeb3fu16, 0xfb1eu16, 0x8bf9u16, 0x9bd8u16, 0xabbbu16, 0xbb9au16,
+    0x4a75u16, 0x5a54u16, 0x6a37u16, 0x7a16u16, 0x0af1u16, 0x1ad0u16, 0x2ab3u16, 0x3a92u16,
+    0xfd2eu16, 0xed0fu16, 0xdd6cu16, 0xcd4du16, 0xbdaau16, 0xad8bu16, 0x9de8u16, 0x8dc9u16,
+    0x7c26u16, 0x6c07u16, 0x5c64u16, 0x4c45u16, 0x3ca2u16, 0x2c83u16, 0x1ce0u16, 0x0cc1u16,
+    0xef1fu16, 0xff3eu16, 0xcf5du16, 0xdf7cu16, 0xaf9bu16, 0xbfbau16, 0x8fd9u16, 0x9ff8u16,
+    0x6e17u16, 0x7e36u16, 0x4e55u16, 0x5e74u16, 0x2e93u16, 0x3eb2u16, 0x0ed1u16, 0x1ef0u16,
+]
+
+/// CRC16-XMODEM (polynomial 0x1021, init 0x0000) matching Valkey's `crc16()`.
+pub fn crc16_xmodem(data: [u8]) -> u16 {
+    let crc: u16 = 0u16
+    for i in 0u64..data.len() {
+        let idx = (((crc >> 8u16) ^ data[i].to_u16()) & 0xFFu16).to_u64()
+        crc = ((crc << 8u16) ^ CRC16_TAB[idx]) & 0xFFFFu16
+    }
+    crc
+}
+
+/// Compute Valkey Cluster hash slot `0..=16383` with `{hash_tag}` extraction.
+pub fn cluster_key_slot(key: [u8]) -> u16 {
+    let n = key.len()
+    let s: u64 = 0u64
+    while s < n && key[s] != 123u8 { s = s + 1u64 } // '{'
+    if s < n {
+        let e = s + 1u64
+        while e < n && key[e] != 125u8 { e = e + 1u64 } // '}'
+        if e < n && e > s + 1u64 {
+            return crc16_xmodem(key[(s + 1u64)..e]) & 16_383u16
+        }
+    }
+    crc16_xmodem(key) & 16_383u16
+}
+
+priv struct ClusterPeer {
+    id: str
+    shard_id: str
+    ip: str
+    port: u16
+    bus_port: u16
+    is_master: bool
+    master_id: str
+    config_epoch: u64
+    ping_sent_ms: i64
+    pong_recv_ms: i64
+    pfail: bool
+    fail: bool
+    link_connected: bool
+}
+
+priv struct ClusterState {
+    enabled: bool
+    my_id: str
+    my_shard_id: str
+    my_ip: str
+    my_port: u16
+    my_bus_port: u16
+    bus_fd: i32
+    is_master: bool
+    master_id: str
+    current_epoch: u64
+    config_epoch: u64
+    node_timeout_ms: i64
+    peers: Vec<ClusterPeer>
+    // 16,384 slots: -1 = unassigned, 0 = self, k >= 1 => peers[k - 1]
+    slot_owner: Vec<i32>
+    migrating_to: std.Map<u64, str>
+    importing_from: std.Map<u64, str>
+    msgs_sent: u64
+    msgs_recv: u64
+    last_gossip_ms: i64
+    last_voted_epoch: u64
+    last_election_try_ms: i64
+    election_epoch: u64
+    election_votes: Vec<str>
+}
+
+priv fn cluster_state_new(
+    cfg: config.Config,
+    bound_plain_port: u16,
+    bound_tls_port: u16,
+    now_ms: i64,
+) -> ClusterState needs { std.sys.Random } {
+    let my_id = generate_replid()
+    let my_shard_id = generate_replid()
+    let adv_ip = match cfg.cluster_announce_ip {
+        .Some(ip) => ip.clone()
+        .None => if cfg.bind == "0.0.0.0" { "127.0.0.1" } else { cfg.bind.clone() }
+    }
+    let eff_port = if cfg.cluster_announce_port > 0u16 {
+        cfg.cluster_announce_port
+    } else if bound_plain_port > 0u16 {
+        bound_plain_port
+    } else {
+        bound_tls_port
+    }
+    let eff_bus: u16 = if cfg.cluster_announce_bus_port > 0u16 {
+        cfg.cluster_announce_bus_port
+    } else if eff_port.to_u64() + 10_000u64 <= 65_535u64 {
+        (eff_port.to_u64() + 10_000u64).to_u16()
+    } else {
+        0u16
+    }
+    let owners: Vec<i32> = if cfg.cluster_enabled {
+        let v = Vec.with_capacity<i32>(CLUSTER_SLOTS_COUNT)
+        for _ in 0u64..CLUSTER_SLOTS_COUNT { v.push(-1i32) }
+        v
+    } else {
+        []
+    }
+    ClusterState {
+        enabled: cfg.cluster_enabled
+        my_id
+        my_shard_id
+        my_ip: adv_ip
+        my_port: eff_port
+        my_bus_port: eff_bus
+        bus_fd: -1i32
+        is_master: true
+        master_id: "-"
+        current_epoch: 0u64
+        config_epoch: 0u64
+        node_timeout_ms: cfg.cluster_node_timeout_ms.to_i64()
+        peers: []
+        slot_owner: move owners
+        migrating_to: std.Map.new()
+        importing_from: std.Map.new()
+        msgs_sent: 0u64
+        msgs_recv: 0u64
+        last_gossip_ms: now_ms
+        last_voted_epoch: 0u64
+        last_election_try_ms: 0i64
+        election_epoch: 0u64
+        election_votes: []
+    }
+}
+
+priv fn cluster_find_peer_idx(c: ClusterState, id: str) -> Option<u64> {
+    for i in 0u64..c.peers.len() {
+        if c.peers[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn cluster_find_peer_by_addr(c: ClusterState, ip: str, port: u16) -> Option<u64> {
+    for i in 0u64..c.peers.len() {
+        if c.peers[i].ip == ip && c.peers[i].port == port { return .Some(i) }
+    }
+    .None
+}
+
+priv fn cluster_ensure_peer(
+    mut c: ClusterState,
+    id: str,
+    shard_id: str,
+    ip: str,
+    port: u16,
+    bus_port: u16,
+    is_master: bool,
+    master_id: str,
+    config_epoch: u64,
+    now_ms: i64,
+) -> Option<u64> {
+    if id == c.my_id || !is_valid_cluster_id(id) || port == 0u16 || !is_valid_host_token(resp.bytes_from_str(ip).view_of()) {
+        return .None
+    }
+    if cluster_find_peer_idx(c, id) is .Some(idx) {
+        c.peers[idx].ip = ip.clone()
+        c.peers[idx].port = port
+        if bus_port > 0u16 { c.peers[idx].bus_port = bus_port }
+        if shard_id.len() == 40u64 { c.peers[idx].shard_id = shard_id.clone() }
+        if config_epoch >= c.peers[idx].config_epoch {
+            c.peers[idx].is_master = is_master
+            c.peers[idx].master_id = master_id.clone()
+            c.peers[idx].config_epoch = config_epoch
+        }
+        return .Some(idx)
+    }
+    // Check if we had a placeholder entry with same ip:port
+    if cluster_find_peer_by_addr(c, ip, port) is .Some(idx) {
+        c.peers[idx].id = id.clone()
+        if shard_id.len() == 40u64 { c.peers[idx].shard_id = shard_id.clone() }
+        if bus_port > 0u16 { c.peers[idx].bus_port = bus_port }
+        c.peers[idx].is_master = is_master
+        c.peers[idx].master_id = master_id.clone()
+        c.peers[idx].config_epoch = config_epoch
+        return .Some(idx)
+    }
+    let bp = if bus_port > 0u16 {
+        bus_port
+    } else if port.to_u64() + 10_000u64 <= 65_535u64 {
+        (port.to_u64() + 10_000u64).to_u16()
+    } else {
+        0u16
+    }
+    if c.peers.len() >= CLUSTER_MAX_PEERS { return .None }
+    let ni = c.peers.len()
+    c.peers.push(ClusterPeer {
+        id: id.clone()
+        shard_id: if shard_id.len() == 40u64 { shard_id.clone() } else { id.clone() }
+        ip: ip.clone()
+        port
+        bus_port: bp
+        is_master
+        master_id: master_id.clone()
+        config_epoch
+        ping_sent_ms: 0i64
+        pong_recv_ms: now_ms
+        pfail: false
+        fail: false
+        link_connected: true
+    })
+    .Some(ni)
+}
+
+priv fn cluster_compact_ranges(c: ClusterState, owner_code: i32) -> Vec<(u16, u16)> {
+    let out: Vec<(u16, u16)> = []
+    if c.slot_owner.len() != CLUSTER_SLOTS_COUNT { return out }
+    let i: u64 = 0u64
+    while i < CLUSTER_SLOTS_COUNT {
+        if c.slot_owner[i] == owner_code {
+            let start = i
+            while i + 1u64 < CLUSTER_SLOTS_COUNT && c.slot_owner[i + 1u64] == owner_code {
+                i = i + 1u64
+            }
+            out.push((start.to_u16(), i.to_u16()))
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn cluster_format_slots_csv(ranges: [(u16, u16)]) -> str {
+    if ranges.len() == 0u64 { return "-" }
+    let b = std.bytes.Bytes.new()
+    for i in 0u64..ranges.len() {
+        if i > 0u64 { b.push_byte(44u8) } // ','
+        let (s, e) = ranges[i]
+        if s == e {
+            b.push_str("${s}")
+        } else {
+            b.push_str("${s}-${e}")
+        }
+    }
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn cluster_apply_slots_csv(mut c: ClusterState, owner_code: i32, peer_epoch: u64, csv: str) {
+    if !c.enabled || c.slot_owner.len() != CLUSTER_SLOTS_COUNT { return }
+    if csv == "-" || csv.len() == 0u64 { return }
+    let p: u64 = 0u64
+    let n = csv.len()
+    while p < n {
+        let q = p
+        while q < n && csv.byte(q) != 44u8 { q = q + 1u64 }
+        // Parse "s" or "s-e"
+        let dash: Option<u64> = .None
+        for k in p..q {
+            if csv.byte(k) == 45u8 { dash = .Some(k); break }
+        }
+        let (s_opt, e_opt) = match dash {
+            .Some(d) => {
+                let sb = std.bytes.Bytes.new()
+                for k in p..d { sb.push_byte(csv.byte(k)) }
+                let eb = std.bytes.Bytes.new()
+                for k in (d + 1u64)..q { eb.push_byte(csv.byte(k)) }
+                (resp.parse_i64_strict(sb.view_of()), resp.parse_i64_strict(eb.view_of()))
+            }
+            .None => {
+                let sb = std.bytes.Bytes.new()
+                for k in p..q { sb.push_byte(csv.byte(k)) }
+                let v = resp.parse_i64_strict(sb.view_of())
+                (v, v)
+            }
+        }
+        if s_opt is .Some(sv) {
+            if e_opt is .Some(ev) {
+                if sv >= 0i64 && ev >= sv && ev < CLUSTER_SLOTS_COUNT.to_i64() {
+                    for slot in sv.to_u64()..(ev.to_u64() + 1u64) {
+                        let cur = c.slot_owner[slot]
+                        let take = if cur == -1i32 || cur == owner_code {
+                            true
+                        } else if cur == 0i32 {
+                            peer_epoch > c.config_epoch
+                        } else {
+                            let cidx = (cur - 1i32).to_u64()
+                            cidx >= c.peers.len() || peer_epoch > c.peers[cidx].config_epoch || c.peers[cidx].fail
+                        }
+                        if take {
+                            c.slot_owner[slot] = owner_code
+                        }
+                    }
+                }
+            }
+        }
+        p = q + 1u64
+    }
+}
+
+priv fn cluster_slots_assigned_count(c: ClusterState) -> u64 {
+    let cnt: u64 = 0u64
+    for i in 0u64..c.slot_owner.len() {
+        if c.slot_owner[i] >= 0i32 { cnt = cnt + 1u64 }
+    }
+    cnt
+}
+
+priv fn cluster_slots_ok_count(c: ClusterState) -> (u64, u64, u64) {
+    let ok: u64 = 0u64
+    let pf: u64 = 0u64
+    let fl: u64 = 0u64
+    for i in 0u64..c.slot_owner.len() {
+        let ow = c.slot_owner[i]
+        if ow == 0i32 {
+            ok = ok + 1u64
+        } else if ow > 0i32 {
+            let pidx = (ow - 1i32).to_u64()
+            if pidx < c.peers.len() {
+                if c.peers[pidx].fail { fl = fl + 1u64 }
+                else if c.peers[pidx].pfail { pf = pf + 1u64 }
+                else { ok = ok + 1u64 }
+            }
+        }
+    }
+    (ok, pf, fl)
+}
+
+priv fn cluster_state_str(c: ClusterState) -> str {
+    if !c.enabled { return "fail" }
+    let (ok, _, fl) = cluster_slots_ok_count(c)
+    if ok == CLUSTER_SLOTS_COUNT && fl == 0u64 { "ok" } else { "fail" }
+}
+
+priv fn sync_cluster_runtime_opts(mut opts: dispatch.RuntimeOptions, c: ClusterState) {
+    opts.cluster_enabled = c.enabled
+    opts.cluster_node_timeout_ms = c.node_timeout_ms.to_u64()
+    if !c.enabled { return }
+    opts.cluster_state = cluster_state_str(c)
+    opts.cluster_known_nodes = 1u64 + c.peers.len()
+    opts.cluster_slots_assigned = cluster_slots_assigned_count(c)
+}
+
+// ---------------------------------------------------------------------------
+// Cluster Bus Wire Framing & Gossip Protocol
+// ---------------------------------------------------------------------------
+
+priv fn cluster_encode_gossip_frame(c: ClusterState, msg_type: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    let my_role = if c.is_master { "M" } else { "S" }
+    let my_slots = cluster_format_slots_csv(cluster_compact_ranges(c, 0i32).view_of())
+    out.push_str("BKCL1 ${msg_type} ${c.my_id} ${c.my_shard_id} ${c.my_ip} ${c.my_port} ${c.my_bus_port} ${my_role} ${c.master_id} ${c.current_epoch} ${c.config_epoch} ${my_slots}\n")
+    for pi in 0u64..c.peers.len() {
+        let p = c.peers[pi]
+        let prole = if p.is_master { "M" } else { "S" }
+        let pfail_i: u8 = if p.fail { 1u8 } else { 0u8 }
+        let pslots = cluster_format_slots_csv(cluster_compact_ranges(c, (pi + 1u64).to_i32()).view_of())
+        out.push_str("PEER ${p.id} ${p.shard_id} ${p.ip} ${p.port} ${p.bus_port} ${prole} ${p.master_id} ${p.config_epoch} ${pfail_i} ${pslots}\n")
+    }
+    out.push_str("END\n")
+    out
+}
+
+priv fn cluster_merge_gossip_frame(mut c: ClusterState, raw: str, now_ms: i64) -> Option<str> {
+    // Returns optional immediate reply frame (e.g. PONG or VOTE_ACK)
+    let lines = split_lines_str(raw)
+    if lines.len() == 0u64 || lines.len() > 264u64 { return .None }
+    let hdr = split_ws_str(lines[0])
+    if hdr.len() < 2u64 || hdr[0] != "BKCL1" { return .None }
+    let mtype = hdr[1]
+    c.msgs_recv = c.msgs_recv + 1u64
+
+    if mtype == "FAIL" && hdr.len() >= 3u64 {
+        if hdr[2] != c.my_id && is_valid_cluster_id(hdr[2]) {
+            if cluster_find_peer_idx(c, hdr[2]) is .Some(pidx) {
+                c.peers[pidx].pfail = true
+                c.peers[pidx].fail = true
+                c.peers[pidx].link_connected = false
+            }
+        }
+        return .None
+    }
+
+    if mtype == "VOTE_REQ" && hdr.len() >= 7u64 {
+        let cand_id = hdr[2]
+        let cand_ip = hdr[3]
+        let cand_bus = (resp.parse_i64_strict(resp.bytes_from_str(hdr[4]).view_of()) ?? 0i64).to_u16()
+        if !is_valid_cluster_id(cand_id) || !is_valid_host_token(resp.bytes_from_str(cand_ip).view_of()) || cand_bus == 0u16 {
+            return .None
+        }
+        let cand_epoch = (resp.parse_i64_strict(resp.bytes_from_str(hdr[5]).view_of()) ?? 0i64).to_u64()
+        let failed_master = hdr[6]
+        if cand_epoch > c.current_epoch { c.current_epoch = cand_epoch }
+        let grant = c.is_master && cand_epoch > c.last_voted_epoch
+            && match cluster_find_peer_idx(c, failed_master) {
+                .Some(midx) => c.peers[midx].pfail || c.peers[midx].fail || !c.peers[midx].link_connected
+                .None => true
+            }
+        let _ = cand_id
+        if grant {
+            c.last_voted_epoch = cand_epoch
+            return .Some("SEND ${cand_ip} ${cand_bus} BKCL1 VOTE_ACK ${c.my_id} ${cand_epoch}\nEND\n")
+        }
+        return .None
+    }
+
+    if mtype == "VOTE_ACK" && hdr.len() >= 4u64 {
+        let voter_id = hdr[2]
+        let ack_epoch = (resp.parse_i64_strict(resp.bytes_from_str(hdr[3]).view_of()) ?? 0i64).to_u64()
+        if !c.is_master && ack_epoch == c.election_epoch && ack_epoch > 0u64 {
+            let dup = for v in c.election_votes { if v == voter_id { break true } } else { false }
+            if !dup { c.election_votes.push(voter_id.clone()) }
+        }
+        return .None
+    }
+
+    let sender_ip = ""
+    let sender_bus: u16 = 0u16
+    if hdr.len() >= 12u64 {
+        let sid = hdr[2]
+        let sshard = hdr[3]
+        let sip = hdr[4]
+        let sport = (resp.parse_i64_strict(resp.bytes_from_str(hdr[5]).view_of()) ?? 0i64).to_u16()
+        let sbus = (resp.parse_i64_strict(resp.bytes_from_str(hdr[6]).view_of()) ?? 0i64).to_u16()
+        let sis_m = hdr[7] == "M"
+        let smid = hdr[8]
+        let scur_ep = (resp.parse_i64_strict(resp.bytes_from_str(hdr[9]).view_of()) ?? 0i64).to_u64()
+        let scfg_ep = (resp.parse_i64_strict(resp.bytes_from_str(hdr[10]).view_of()) ?? 0i64).to_u64()
+        let sslots = hdr[11]
+        sender_ip = sip.clone()
+        sender_bus = sbus
+        if scur_ep > c.current_epoch { c.current_epoch = scur_ep }
+        if cluster_ensure_peer(mut c, sid, sshard, sip, sport, sbus, sis_m, smid, scfg_ep, now_ms) is .Some(pidx) {
+            c.peers[pidx].pong_recv_ms = now_ms
+            c.peers[pidx].pfail = false
+            c.peers[pidx].fail = false
+            c.peers[pidx].link_connected = true
+            if sis_m {
+                cluster_apply_slots_csv(mut c, (pidx + 1u64).to_i32(), scfg_ep, sslots)
+            } else {
+                // If sender demoted itself to replica, release any slots it used to own
+                let code = (pidx + 1u64).to_i32()
+                for si in 0u64..c.slot_owner.len() {
+                    if c.slot_owner[si] == code { c.slot_owner[si] = -1i32 }
+                }
+            }
+        }
+    }
+
+    // Merge embedded PEER lines
+    for li in 1u64..lines.len() {
+        let ptoks = split_ws_str(lines[li])
+        if ptoks.len() >= 11u64 && ptoks[0] == "PEER" {
+            let pid = ptoks[1]
+            if pid == c.my_id { continue }
+            let pshard = ptoks[2]
+            let pip = ptoks[3]
+            let pport = (resp.parse_i64_strict(resp.bytes_from_str(ptoks[4]).view_of()) ?? 0i64).to_u16()
+            let pbus = (resp.parse_i64_strict(resp.bytes_from_str(ptoks[5]).view_of()) ?? 0i64).to_u16()
+            let pis_m = ptoks[6] == "M"
+            let pmid = ptoks[7]
+            let pcfg_ep = (resp.parse_i64_strict(resp.bytes_from_str(ptoks[8]).view_of()) ?? 0i64).to_u64()
+            let pfail_flag = ptoks[9] == "1"
+            let pslots = ptoks[10]
+            if cluster_ensure_peer(mut c, pid, pshard, pip, pport, pbus, pis_m, pmid, pcfg_ep, now_ms) is .Some(idx) {
+                if pfail_flag {
+                    c.peers[idx].pfail = true
+                    c.peers[idx].fail = true
+                }
+                if pis_m {
+                    cluster_apply_slots_csv(mut c, (idx + 1u64).to_i32(), pcfg_ep, pslots)
+                }
+            }
+        }
+    }
+
+    if (mtype == "MEET" || mtype == "PING") && sender_bus > 0u16 && sender_ip.len() > 0u64 {
+        c.msgs_sent = c.msgs_sent + 1u64
+        let pong = cluster_encode_gossip_frame(c, "PONG")
+        return .Some("SEND ${sender_ip} ${sender_bus} ${std.text.from_utf8_lossy(pong.view_of())}")
+    }
+    .None
+}
+
+priv fn split_lines_str(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n {
+        let start = i
+        while i < n && s.byte(i) != 10u8 { i = i + 1u64 }
+        let end = if i > start && s.byte(i - 1u64) == 13u8 { i - 1u64 } else { i }
+        if end > start {
+            let b = std.bytes.Bytes.with_capacity(end - start)
+            for k in start..end { b.push_byte(s.byte(k)) }
+            out.push(std.text.from_utf8_lossy(b.view_of()))
+        }
+        if i < n { i = i + 1u64 }
+    }
+    out
+}
+
+/// Fire-and-forget one-way send over the cluster bus (never blocks waiting for a reply -> zero deadlock).
+priv fn cluster_bus_send_oneway(
+    ip: str,
+    bus_port: u16,
+    payload: [u8],
+    timeout_ms: i64,
+) -> bool needs { std.sys.Fs, std.sys.Net } {
+    if bus_port == 0u16 { return false }
+    let connect_ip = if ip == "localhost" { "127.0.0.1" } else { ip.clone() }
+    let addr_res: Result<std.sys.SocketAddr, Error> = try { .Ok(parse_socket_addr(connect_ip, bus_port)?) } catch { e => .Err(e) }
+    let .Ok(addr) = addr_res else { return false }
+    let ts = std.os.Timespec {
+        sec: timeout_ms / 1000i64
+        nsec: (timeout_ms % 1000i64) * 1_000_000i64
+    }
+    let fd_res: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.Net.connect(addr, .Some(ts))?) } catch { e => .Err(e) }
+    let .Ok(fd) = fd_res else { return false }
+    let raw_fd = std.os.into_raw(move fd)
+    defer close_raw_fd(raw_fd)
+
+    let sf = std.os.from_raw(raw_fd)
+    let _ = try { std.sys.Net.set_nonblocking(sf, false)?; true } catch { std.sys.IoError { .. } => false }
+    let sent = send_all_blocking(sf, payload)
+    let _ = std.os.into_raw(move sf)
+    sent
+}
+
+priv fn cluster_broadcast_frame(mut c: ClusterState, msg_type: str) needs { std.sys.Fs, std.sys.Net } {
+    let frame = cluster_encode_gossip_frame(c, msg_type)
+    for i in 0u64..c.peers.len() {
+        let p = c.peers[i]
+        if p.bus_port > 0u16 && !p.fail {
+            c.msgs_sent = c.msgs_sent + 1u64
+            let _ = cluster_bus_send_oneway(p.ip, p.bus_port, frame.view_of(), 120i64)
+        }
+    }
+}
+
+priv fn cluster_broadcast_fail(mut c: ClusterState, failed_id: str) needs { std.sys.Fs, std.sys.Net } {
+    let frame = resp.bytes_from_str("BKCL1 FAIL ${failed_id}\nEND\n")
+    for i in 0u64..c.peers.len() {
+        let p = c.peers[i]
+        if p.id != failed_id && p.bus_port > 0u16 && !p.fail {
+            c.msgs_sent = c.msgs_sent + 1u64
+            let _ = cluster_bus_send_oneway(p.ip, p.bus_port, frame.view_of(), 120i64)
+        }
+    }
+}
+
+/// Dispatch an outbound one-way reply returned by `cluster_merge_gossip_frame` ("SEND <ip> <bus> <payload>").
+priv fn cluster_dispatch_reply(reply_cmd: str) needs { std.sys.Fs, std.sys.Net } {
+    if reply_cmd.len() < 6u64 { return }
+    // Parse "SEND <ip> <bus> <rest>"
+    let p1: u64 = 5u64
+    let p2 = p1
+    while p2 < reply_cmd.len() && reply_cmd.byte(p2) != 32u8 { p2 = p2 + 1u64 }
+    let p3 = p2 + 1u64
+    let p4 = p3
+    while p4 < reply_cmd.len() && reply_cmd.byte(p4) != 32u8 { p4 = p4 + 1u64 }
+    if p4 + 1u64 >= reply_cmd.len() { return }
+    let ip_b = std.bytes.Bytes.new()
+    for k in p1..p2 { ip_b.push_byte(reply_cmd.byte(k)) }
+    let bp_b = std.bytes.Bytes.new()
+    for k in p3..p4 { bp_b.push_byte(reply_cmd.byte(k)) }
+    let body_b = std.bytes.Bytes.with_capacity(reply_cmd.len() - p4 - 1u64)
+    for k in (p4 + 1u64)..reply_cmd.len() { body_b.push_byte(reply_cmd.byte(k)) }
+    let ip = std.text.from_utf8_lossy(ip_b.view_of())
+    let bp = (resp.parse_i64_strict(bp_b.view_of()) ?? 0i64).to_u16()
+    if bp > 0u16 {
+        let _ = cluster_bus_send_oneway(ip, bp, body_b.view_of(), 120i64)
+    }
+}
+
+/// Read one bounded cluster bus frame with a tight non-blocking Poll deadline (never blocks reactor).
+priv fn cluster_bus_read_frame_bounded(raw_fd: i32, max_wait_ms: i64) -> std.bytes.Bytes needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let rx = std.bytes.Bytes.with_capacity(512u64)
+    let end_needle = resp.bytes_from_str("END\n")
+    let deadline = store.now_wall_ms() + max_wait_ms
+    let p_res: Result<std.sys.Poller, std.sys.IoError> = try { .Ok(std.sys.Poll.open()?) } catch { e => .Err(e) }
+    let .Ok(lp) = p_res else { return rx }
+    let _ = try { std.sys.Poll.register(mut lp, raw_fd, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?; true } catch { std.sys.IoError { .. } => false }
+    let evs = Vec.with_capacity<std.sys.PollEvent>(4u64)
+    while rx.len() < CLUSTER_BUS_MAX_FRAME {
+        let f = std.os.from_raw(raw_fd)
+        let got: i64 = try {
+            let n = std.sys.Net.recv_upto(f, mut rx, 4096u64)?
+            n.to_i64()
+        } catch {
+            err => if is_would_block(err) { -2i64 } else { -1i64 }
+        }
+        let _ = std.os.into_raw(move f)
+        if got == 0i64 || got == -1i64 { break }
+        if got > 0i64 {
+            if find_subslice(rx.view_of(), 0u64, end_needle.view_of()) is .Some(_) { break }
+            continue
+        }
+        let now = store.now_wall_ms()
+        if now >= deadline { break }
+        let rem_ns = (deadline - now).to_u64() * 1_000_000u64
+        let _ = try { std.sys.Poll.wait(mut lp, mut evs, .Some(rem_ns))?; true } catch { std.sys.IoError { .. } => false }
+        if evs.len() == 0u64 { break }
+    }
+    let _ = try { std.sys.Poll.close(mut lp)?; true } catch { std.sys.IoError { .. } => false }
+    rx
+}
+
+/// Handle inbound connection(s) on `TOKEN_CLUSTER_BUS`.
+priv fn cluster_bus_on_accept(
+    mut c: ClusterState,
+    mut poller: std.sys.Poller,
+    mut link: ReplicaLink,
+    mut repl_tls: ClientTls,
+    mut primary: ReplPrimaryState,
+    now_ms: i64,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if !c.enabled || c.bus_fd < 0i32 { return }
+    let lfd = std.os.from_raw(c.bus_fd)
+    let replies: Vec<str> = []
+    for _ in 0u32..16u32 {
+        let cfd_opt: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.accept_nonblocking(lfd)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        let .Some(cfd) = cfd_opt else { break }
+        let raw_c = std.os.into_raw(move cfd)
+        let rx = cluster_bus_read_frame_bounded(raw_c, 40i64)
+        close_raw_fd(raw_c)
+        if rx.len() > 0u64 {
+            let text = std.text.from_utf8_lossy(rx.view_of())
+            if cluster_merge_gossip_frame(mut c, text, now_ms) is .Some(reply_cmd) {
+                replies.push(reply_cmd)
+            }
+        }
+    }
+    let _ = std.os.into_raw(move lfd)
+    for rc in replies {
+        cluster_dispatch_reply(rc)
+    }
+    // If we just received enough VOTE_ACKs for an in-progress replica election, promote immediately!
+    if !c.is_master && c.election_epoch > 0u64 {
+        let total_masters: u64 = 0u64
+        for p in c.peers {
+            if p.is_master { total_masters = total_masters + 1u64 }
+        }
+        let quorum = (total_masters / 2u64) + 1u64
+        if total_masters <= 1u64 || c.election_votes.len() >= quorum {
+            c.election_epoch = 0u64
+            c.election_votes = []
+            cluster_claim_master_slots_and_promote(mut c, mut poller, mut link, mut repl_tls, mut primary, now_ms)
+        }
+    }
+}
+
+/// Claim all slots currently owned by `old_master_id`, promote self to primary, and broadcast `UPDATE`.
+priv fn cluster_claim_master_slots_and_promote(
+    mut c: ClusterState,
+    mut poller: std.sys.Poller,
+    mut link: ReplicaLink,
+    mut repl_tls: ClientTls,
+    mut primary: ReplPrimaryState,
+    now_ms: i64,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let old_mid = c.master_id.clone()
+    let old_code: i32 = match cluster_find_peer_idx(c, old_mid) {
+        .Some(idx) => (idx + 1u64).to_i32()
+        .None => -2i32
+    }
+    c.current_epoch = c.current_epoch + 1u64
+    c.config_epoch = c.current_epoch
+    c.is_master = true
+    c.master_id = "-"
+    if old_code > 0i32 {
+        for si in 0u64..c.slot_owner.len() {
+            if c.slot_owner[si] == old_code {
+                c.slot_owner[si] = 0i32
+            }
+        }
+    }
+    promote_to_primary(mut poller, mut link, mut repl_tls, mut primary, now_ms)
+    cluster_broadcast_frame(mut c, "UPDATE")
+}
+
+/// Periodic gossip heartbeat, failure detection (`PFAIL`/`FAIL`), and automatic replica failover election.
+priv fn cluster_periodic_tick(
+    mut c: ClusterState,
+    mut poller: std.sys.Poller,
+    mut link: ReplicaLink,
+    mut repl_tls: ClientTls,
+    mut primary: ReplPrimaryState,
+    now_ms: i64,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if !c.enabled { return }
+    if (now_ms - c.last_gossip_ms) < CLUSTER_GOSSIP_INTERVAL_MS { return }
+    c.last_gossip_ms = now_ms
+
+    let frame = cluster_encode_gossip_frame(c, "PING")
+    for pi in 0u64..c.peers.len() {
+        let pip = c.peers[pi].ip.clone()
+        let pbus = c.peers[pi].bus_port
+        let pid = c.peers[pi].id.clone()
+        if pbus == 0u16 { continue }
+        c.peers[pi].ping_sent_ms = now_ms
+        c.msgs_sent = c.msgs_sent + 1u64
+        let ok = cluster_bus_send_oneway(pip, pbus, frame.view_of(), 80i64)
+        if !ok || (now_ms - c.peers[pi].pong_recv_ms) >= c.node_timeout_ms {
+            if !ok { c.peers[pi].link_connected = false }
+            if (now_ms - c.peers[pi].pong_recv_ms) >= c.node_timeout_ms {
+                let was_fail = c.peers[pi].fail
+                c.peers[pi].pfail = true
+                c.peers[pi].fail = true
+                if !was_fail {
+                    cluster_broadcast_fail(mut c, pid)
+                }
+            }
+        }
+    }
+
+    // Automatic replica election when our primary is marked FAIL (async one-way VOTE_REQ -> VOTE_ACK)
+    if !c.is_master && c.master_id != "-" && (now_ms - c.last_election_try_ms) >= 400i64 {
+        let master_failed = match cluster_find_peer_idx(c, c.master_id) {
+            .Some(midx) => c.peers[midx].fail
+            .None => false
+        }
+        if master_failed {
+            c.last_election_try_ms = now_ms
+            c.current_epoch = c.current_epoch + 1u64
+            c.election_epoch = c.current_epoch
+            c.election_votes = []
+            let total_masters: u64 = 0u64
+            for p in c.peers {
+                if p.is_master { total_masters = total_masters + 1u64 }
+            }
+            if total_masters <= 1u64 {
+                c.election_epoch = 0u64
+                cluster_claim_master_slots_and_promote(mut c, mut poller, mut link, mut repl_tls, mut primary, now_ms)
+            } else {
+                let req = resp.bytes_from_str("BKCL1 VOTE_REQ ${c.my_id} ${c.my_ip} ${c.my_bus_port} ${c.election_epoch} ${c.master_id}\nEND\n")
+                for pi in 0u64..c.peers.len() {
+                    if c.peers[pi].is_master && !c.peers[pi].fail && c.peers[pi].bus_port > 0u16 {
+                        c.msgs_sent = c.msgs_sent + 1u64
+                        let _ = cluster_bus_send_oneway(c.peers[pi].ip, c.peers[pi].bus_port, req.view_of(), 120i64)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cluster Request Routing Gate (`MOVED`, `ASK`, `CROSSSLOT`, `CLUSTERDOWN`)
+// ---------------------------------------------------------------------------
+
+/// Validate cluster slot ownership before dispatching a command.
+/// Returns `true` if the command was intercepted (error/redirect written to `slots[sidx].tx`).
+priv fn cluster_route_check(
+    c: ClusterState,
+    mut st: store.Store,
+    mut slots: Vec<ClientSlot>,
+    sidx: u64,
+    cmd: str,
+    args: [std.bytes.Bytes],
+    now_ms: i64,
+) -> bool {
+    if !c.enabled || !slots[sidx].session.authed || slots[sidx].is_replica {
+        return false
+    }
+    if cmd == "SELECT" && args.len() >= 2u64 {
+        let db_i = resp.parse_i64_strict(args[1].view_of()) ?? 0i64
+        if db_i != 0i64 {
+            resp.encode_error(mut slots[sidx].tx, "ERR SELECT is not allowed in cluster mode")
+            return true
+        }
+        return false
+    }
+    if cmd == "ASKING" || cmd == "CLUSTER" || cmd == "READONLY" || cmd == "READWRITE"
+        || cmd == "PING" || cmd == "ECHO" || cmd == "AUTH" || cmd == "HELLO" || cmd == "QUIT"
+        || cmd == "INFO" || cmd == "ROLE" || cmd == "CLIENT" || cmd == "CONFIG" || cmd == "COMMAND"
+        || cmd == "MULTI" || cmd == "EXEC" || cmd == "DISCARD" || cmd == "UNWATCH"
+        || cmd == "REPLICAOF" || cmd == "SLAVEOF" || cmd == "PSYNC" || cmd == "SYNC" || cmd == "REPLCONF"
+        || cmd == "WAIT" || cmd == "WAITAOF" || cmd == "FAILOVER" || cmd == "MIGRATE"
+        || cmd == "SHUTDOWN" || cmd == "DBSIZE" || cmd == "FLUSHDB" || cmd == "FLUSHALL"
+        || cmd == "KEYS" || cmd == "SCAN" || cmd == "TIME" || cmd == "SLOWLOG" || cmd == "LATENCY"
+        || cmd == "ACL" || cmd == "SCRIPT" || cmd == "FUNCTION" || cmd == "PUBLISH" || cmd == "SUBSCRIBE"
+        || cmd == "PSUBSCRIBE" || cmd == "UNSUBSCRIBE" || cmd == "PUNSUBSCRIBE" || cmd == "PUBSUB"
+        || cmd == "SPUBLISH" || cmd == "SSUBSCRIBE" || cmd == "SUNSUBSCRIBE" || cmd == "MONITOR"
+    {
+        return false
+    }
+
+    // Zero-alloc fast path for common single-key commands (avoids Vec<u64> heap allocation per command)
+    let is_single_key_fast = args.len() >= 2u64
+        && (cmd == "GET" || cmd == "SET" || cmd == "INCR" || cmd == "DECR" || cmd == "INCRBY" || cmd == "DECRBY"
+            || cmd == "HGET" || cmd == "HSET" || cmd == "HDEL" || cmd == "LPUSH" || cmd == "RPUSH"
+            || cmd == "LPOP" || cmd == "RPOP" || cmd == "SADD" || cmd == "SREM" || cmd == "ZADD"
+            || cmd == "ZSCORE" || cmd == "TTL" || cmd == "PTTL" || cmd == "EXPIRE" || cmd == "PEXPIRE")
+
+    let first_slot: u16 = if is_single_key_fast {
+        cluster_key_slot(args[1].view_of())
+    } else {
+        let key_idxs = dispatch.extract_command_key_indices(cmd, args)
+        if key_idxs.len() == 0u64 { return false }
+        let s0 = cluster_key_slot(args[key_idxs[0]].view_of())
+        for ki in 1u64..key_idxs.len() {
+            let s = cluster_key_slot(args[key_idxs[ki]].view_of())
+            if s != s0 {
+                resp.encode_error(mut slots[sidx].tx, "CROSSSLOT Keys in request don't hash to the same slot")
+                return true
+            }
+        }
+        s0
+    }
+
+    let slot_u64 = first_slot.to_u64()
+    let owner = c.slot_owner[slot_u64]
+    let asking_now = slots[sidx].session.asking || cmd == "RESTORE-ASKING"
+
+    if owner == -1i32 {
+        resp.encode_error(mut slots[sidx].tx, "CLUSTERDOWN Hash slot not served")
+        return true
+    }
+
+    if owner == 0i32 {
+        // Owned by self: if MIGRATING and any referenced key is missing locally, redirect with -ASK
+        if c.migrating_to.get_view(slot_u64) is .Some(target_id) {
+            let all_present = if is_single_key_fast {
+                st.exists_key(0u64, store.Key.from_slice(args[1].view_of()), now_ms)
+            } else {
+                let kidxs = dispatch.extract_command_key_indices(cmd, args)
+                for ki in kidxs {
+                    if !st.exists_key(0u64, store.Key.from_slice(args[ki].view_of()), now_ms) {
+                        break false
+                    }
+                } else {
+                    true
+                }
+            }
+            if !all_present {
+                if cluster_find_peer_idx(c, target_id) is .Some(tidx) {
+                    let tp = c.peers[tidx]
+                    resp.encode_error(mut slots[sidx].tx, "ASK ${first_slot} ${tp.ip}:${tp.port}")
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    // Owned by another node
+    let pidx = (owner - 1i32).to_u64()
+    if pidx >= c.peers.len() {
+        resp.encode_error(mut slots[sidx].tx, "CLUSTERDOWN Hash slot not served")
+        return true
+    }
+    let owner_peer = c.peers[pidx]
+
+    // Allow IMPORTING slot when client sent ASKING (or RESTORE-ASKING)
+    if asking_now && (c.importing_from.get_view(slot_u64) is .Some(_)) {
+        return false
+    }
+
+    // Allow read-only commands on replica when client enabled READONLY and slot belongs to our primary
+    if !c.is_master && owner_peer.id == c.master_id && slots[sidx].session.read_only && !is_repl_write_cmd(cmd) {
+        return false
+    }
+
+    resp.encode_error(mut slots[sidx].tx, "MOVED ${first_slot} ${owner_peer.ip}:${owner_peer.port}")
+    true
+}
+
+// ---------------------------------------------------------------------------
+// `CLUSTER` Command Suite & `ASKING` / `RESTORE-ASKING`
+// ---------------------------------------------------------------------------
+
+priv fn cluster_encode_nodes_text(c: ClusterState) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    let my_flags = if c.is_master { "myself,master" } else { "myself,slave" }
+    let my_ranges = cluster_compact_ranges(c, 0i32)
+    out.push_str("${c.my_id} ${c.my_ip}:${c.my_port}@${c.my_bus_port} ${my_flags} ${c.master_id} 0 0 ${c.config_epoch} connected")
+    for r in my_ranges {
+        if r.0 == r.1 { out.push_str(" ${r.0}") } else { out.push_str(" ${r.0}-${r.1}") }
+    }
+    out.push_str("\n")
+    for pi in 0u64..c.peers.len() {
+        let p = c.peers[pi]
+        let pflags = if p.fail {
+            if p.is_master { "master,fail" } else { "slave,fail" }
+        } else if p.pfail {
+            if p.is_master { "master,fail?" } else { "slave,fail?" }
+        } else if p.is_master {
+            "master"
+        } else {
+            "slave"
+        }
+        let lstate = if p.link_connected { "connected" } else { "disconnected" }
+        let pranges = cluster_compact_ranges(c, (pi + 1u64).to_i32())
+        out.push_str("${p.id} ${p.ip}:${p.port}@${p.bus_port} ${pflags} ${p.master_id} ${p.ping_sent_ms} ${p.pong_recv_ms} ${p.config_epoch} ${lstate}")
+        for r in pranges {
+            if r.0 == r.1 { out.push_str(" ${r.0}") } else { out.push_str(" ${r.0}-${r.1}") }
+        }
+        out.push_str("\n")
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn cluster_encode_slots_reply(c: ClusterState, mut out: std.bytes.Bytes) {
+    // Collect (start, end, owner_code) across all masters
+    let entries: Vec<(u16, u16, i32)> = []
+    if c.is_master {
+        for r in cluster_compact_ranges(c, 0i32) {
+            entries.push((r.0, r.1, 0i32))
+        }
+    }
+    for pi in 0u64..c.peers.len() {
+        if c.peers[pi].is_master {
+            let code = (pi + 1u64).to_i32()
+            for r in cluster_compact_ranges(c, code) {
+                entries.push((r.0, r.1, code))
+            }
+        }
+    }
+    resp.encode_array_header(mut out, entries.len())
+    for ent in entries {
+        let (s, e, owner_code) = ent
+        let (mip, mport, mid) = if owner_code == 0i32 {
+            (c.my_ip.clone(), c.my_port, c.my_id.clone())
+        } else {
+            let p = c.peers[(owner_code - 1i32).to_u64()]
+            (p.ip.clone(), p.port, p.id.clone())
+        }
+        // Gather replicas of `mid`
+        let reps: Vec<(str, u16, str)> = []
+        if !c.is_master && c.master_id == mid {
+            reps.push((c.my_ip.clone(), c.my_port, c.my_id.clone()))
+        }
+        for p in c.peers {
+            if !p.is_master && p.master_id == mid && !p.fail {
+                reps.push((p.ip.clone(), p.port, p.id.clone()))
+            }
+        }
+        resp.encode_array_header(mut out, 3u64 + reps.len())
+        resp.encode_int(mut out, s.to_i64())
+        resp.encode_int(mut out, e.to_i64())
+        resp.encode_array_header(mut out, 3u64)
+        resp.encode_bulk_str(mut out, mip)
+        resp.encode_int(mut out, mport.to_i64())
+        resp.encode_bulk_str(mut out, mid)
+        for rep in reps {
+            resp.encode_array_header(mut out, 3u64)
+            resp.encode_bulk_str(mut out, rep.0)
+            resp.encode_int(mut out, rep.1.to_i64())
+            resp.encode_bulk_str(mut out, rep.2)
+        }
+    }
+}
+
+priv fn encode_cluster_map_hdr(mut out: std.bytes.Bytes, pairs: u64, proto: resp.Protocol) {
+    if proto is .Resp3 {
+        resp.encode_map_header(mut out, pairs)
+    } else {
+        resp.encode_array_header(mut out, pairs * 2u64)
+    }
+}
+
+priv fn cluster_encode_shards_reply(c: ClusterState, proto: resp.Protocol, mut out: std.bytes.Bytes) {
+    // One shard per master that owns >= 1 slot (or all masters)
+    let master_codes: Vec<i32> = []
+    if c.is_master { master_codes.push(0i32) }
+    for pi in 0u64..c.peers.len() {
+        if c.peers[pi].is_master { master_codes.push((pi + 1u64).to_i32()) }
+    }
+    resp.encode_array_header(mut out, master_codes.len())
+    for mcode in master_codes {
+        let ranges = cluster_compact_ranges(c, mcode)
+        let (mip, mport, mid, mhealth) = if mcode == 0i32 {
+            (c.my_ip.clone(), c.my_port, c.my_id.clone(), "online")
+        } else {
+            let p = c.peers[(mcode - 1i32).to_u64()]
+            (p.ip.clone(), p.port, p.id.clone(), if p.fail { "failed" } else { "online" })
+        }
+        let reps: Vec<(str, u16, str, str)> = []
+        if !c.is_master && c.master_id == mid {
+            reps.push((c.my_ip.clone(), c.my_port, c.my_id.clone(), "online"))
+        }
+        for p in c.peers {
+            if !p.is_master && p.master_id == mid {
+                reps.push((p.ip.clone(), p.port, p.id.clone(), if p.fail { "failed" } else { "online" }))
+            }
+        }
+        encode_cluster_map_hdr(mut out, 2u64, proto)
+        resp.encode_bulk_str(mut out, "slots")
+        resp.encode_array_header(mut out, ranges.len() * 2u64)
+        for r in ranges {
+            resp.encode_int(mut out, r.0.to_i64())
+            resp.encode_int(mut out, r.1.to_i64())
+        }
+        resp.encode_bulk_str(mut out, "nodes")
+        resp.encode_array_header(mut out, 1u64 + reps.len())
+        // Primary node map
+        encode_cluster_map_hdr(mut out, 6u64, proto)
+        resp.encode_bulk_str(mut out, "id"); resp.encode_bulk_str(mut out, mid)
+        resp.encode_bulk_str(mut out, "port"); resp.encode_int(mut out, mport.to_i64())
+        resp.encode_bulk_str(mut out, "ip"); resp.encode_bulk_str(mut out, mip)
+        resp.encode_bulk_str(mut out, "endpoint"); resp.encode_bulk_str(mut out, mip)
+        resp.encode_bulk_str(mut out, "role"); resp.encode_bulk_str(mut out, "master")
+        resp.encode_bulk_str(mut out, "health"); resp.encode_bulk_str(mut out, mhealth)
+        // Replica node maps
+        for rep in reps {
+            encode_cluster_map_hdr(mut out, 6u64, proto)
+            resp.encode_bulk_str(mut out, "id"); resp.encode_bulk_str(mut out, rep.2)
+            resp.encode_bulk_str(mut out, "port"); resp.encode_int(mut out, rep.1.to_i64())
+            resp.encode_bulk_str(mut out, "ip"); resp.encode_bulk_str(mut out, rep.0)
+            resp.encode_bulk_str(mut out, "endpoint"); resp.encode_bulk_str(mut out, rep.0)
+            resp.encode_bulk_str(mut out, "role"); resp.encode_bulk_str(mut out, "replica")
+            resp.encode_bulk_str(mut out, "health"); resp.encode_bulk_str(mut out, rep.3)
+        }
+    }
+}
+
+/// Returns `true` if `cmd` was handled as `ASKING` or `CLUSTER ...`.
+priv fn try_handle_cluster_cmd(
+    mut st: store.Store,
+    mut opts: dispatch.RuntimeOptions,
+    mut c: ClusterState,
+    mut primary: ReplPrimaryState,
+    mut link: ReplicaLink,
+    mut repl_tls: ClientTls,
+    mut slots: Vec<ClientSlot>,
+    sidx: u64,
+    mut poller: std.sys.Poller,
+    cmd: str,
+    args: [std.bytes.Bytes],
+    now_ms: i64,
+) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    if !slots[sidx].session.authed || slots[sidx].session.in_multi || slots[sidx].session.is_subscribed() {
+        return false
+    }
+
+    if cmd == "ASKING" {
+        if args.len() != 1u64 {
+            resp.encode_error(mut slots[sidx].tx, "ERR wrong number of arguments for 'asking' command")
+            return true
+        }
+        if !c.enabled {
+            resp.encode_error(mut slots[sidx].tx, "ERR This instance has cluster support disabled")
+            return true
+        }
+        slots[sidx].session.asking = true
+        resp.encode_ok(mut slots[sidx].tx)
+        return true
+    }
+
+    if cmd != "CLUSTER" { return false }
+    if args.len() < 2u64 {
+        resp.encode_error(mut slots[sidx].tx, "ERR wrong number of arguments for 'cluster' command")
+        return true
+    }
+    let sub = resp.bytes_to_ascii_upper(args[1].view_of())
+
+    // CLUSTER KEYSLOT works even when cluster mode is disabled
+    if sub == "KEYSLOT" {
+        if args.len() != 3u64 {
+            resp.encode_error(mut slots[sidx].tx, "ERR wrong number of arguments for 'cluster|keyslot' command")
+            return true
+        }
+        let slot = cluster_key_slot(args[2].view_of())
+        resp.encode_int(mut slots[sidx].tx, slot.to_i64())
+        return true
+    }
+
+    if !c.enabled {
+        resp.encode_error(mut slots[sidx].tx, "ERR This instance has cluster support disabled")
+        return true
+    }
+
+    if sub == "MYID" {
+        resp.encode_bulk_str(mut slots[sidx].tx, c.my_id)
+    } else if sub == "MYSHARDID" {
+        resp.encode_bulk_str(mut slots[sidx].tx, c.my_shard_id)
+    } else if sub == "INFO" {
+        let assigned = cluster_slots_assigned_count(c)
+        let (ok_cnt, pf_cnt, fl_cnt) = cluster_slots_ok_count(c)
+        let csize: u64 = 0u64
+        if c.is_master && cluster_compact_ranges(c, 0i32).len() > 0u64 { csize = csize + 1u64 }
+        for pi in 0u64..c.peers.len() {
+            if c.peers[pi].is_master && cluster_compact_ranges(c, (pi + 1u64).to_i32()).len() > 0u64 {
+                csize = csize + 1u64
+            }
+        }
+        let known = 1u64 + c.peers.len()
+        let b = std.bytes.Bytes.with_capacity(384u64)
+        b.push_str("cluster_state:${cluster_state_str(c)}\r\n")
+        b.push_str("cluster_slots_assigned:${assigned}\r\n")
+        b.push_str("cluster_slots_ok:${ok_cnt}\r\n")
+        b.push_str("cluster_slots_pfail:${pf_cnt}\r\n")
+        b.push_str("cluster_slots_fail:${fl_cnt}\r\n")
+        b.push_str("cluster_known_nodes:${known}\r\n")
+        b.push_str("cluster_size:${csize}\r\n")
+        b.push_str("cluster_current_epoch:${c.current_epoch}\r\n")
+        b.push_str("cluster_my_epoch:${c.config_epoch}\r\n")
+        b.push_str("cluster_stats_messages_sent:${c.msgs_sent}\r\n")
+        b.push_str("cluster_stats_messages_received:${c.msgs_recv}\r\n")
+        resp.encode_bulk_slice(mut slots[sidx].tx, b.view_of())
+    } else if sub == "NODES" {
+        resp.encode_bulk_str(mut slots[sidx].tx, cluster_encode_nodes_text(c))
+    } else if sub == "SLOTS" {
+        cluster_encode_slots_reply(c, mut slots[sidx].tx)
+    } else if sub == "SHARDS" {
+        let p = slots[sidx].session.proto
+        cluster_encode_shards_reply(c, p, mut slots[sidx].tx)
+    } else if sub == "ADDSLOTS" {
+        if args.len() < 3u64 {
+            resp.encode_error(mut slots[sidx].tx, "ERR wrong number of arguments for 'cluster|addslots' command")
+            return true
+        }
+        if !c.is_master {
+            resp.encode_error(mut slots[sidx].tx, "ERR ADDSLOTS can't be called on a replica node")
+            return true
+        }
+        let parsed_slots: Vec<u64> = []
+        for i in 2u64..args.len() {
+            let .Some(sv) = resp.parse_i64_strict(args[i].view_of()) else {
+                resp.encode_error(mut slots[sidx].tx, "ERR Invalid or out of range slot")
+                return true
+            }
+            if sv < 0i64 || sv >= CLUSTER_SLOTS_COUNT.to_i64() {
+                resp.encode_error(mut slots[sidx].tx, "ERR Invalid or out of range slot")
+                return true
+            }
+            if c.slot_owner[sv.to_u64()] != -1i32 {
+                resp.encode_error(mut slots[sidx].tx, "ERR Slot ${sv} is already busy")
+                return true
+            }
+            parsed_slots.push(sv.to_u64())
+        }
+        if c.config_epoch == 0u64 {
+            c.current_epoch = c.current_epoch + 1u64
+            c.config_epoch = c.current_epoch
+        }
+        for sl in parsed_slots { c.slot_owner[sl] = 0i32 }
+        sync_cluster_runtime_opts(mut opts, c)
+        cluster_broadcast_frame(mut c, "UPDATE")
+        resp.encode_ok(mut slots[sidx].tx)
+    } else if sub == "ADDSLOTSRANGE" {
+        if args.len() < 4u64 || (args.len() % 2u64) != 0u64 {
+            resp.encode_error(mut slots[sidx].tx, "ERR wrong number of arguments for 'cluster|addslotsrange' command")
+            return true
+        }
+        if !c.is_master {
+            resp.encode_error(mut slots[sidx].tx, "ERR ADDSLOTSRANGE can't be called on a replica node")
+            return true
+        }
+        let ranges: Vec<(u64, u64)> = []
+        let i: u64 = 2u64
+        while i + 1u64 < args.len() {
+            let .Some(s) = resp.parse_i64_strict(args[i].view_of()) else {
+                resp.encode_error(mut slots[sidx].tx, "ERR Invalid or out of range slot")
+                return true
+            }
+            let .Some(e) = resp.parse_i64_strict(args[i + 1u64].view_of()) else {
+                resp.encode_error(mut slots[sidx].tx, "ERR Invalid or out of range slot")
+                return true
+            }
+            if s < 0i64 || e < s || e >= CLUSTER_SLOTS_COUNT.to_i64() {
+                resp.encode_error(mut slots[sidx].tx, "ERR Invalid or out of range slot")
+                return true
+            }
+            for sl in s.to_u64()..(e.to_u64() + 1u64) {
+                if c.slot_owner[sl] != -1i32 {
+                    resp.encode_error(mut slots[sidx].tx, "ERR Slot ${sl} is already busy")
+                    return true
+                }
+            }
+            ranges.push((s.to_u64(), e.to_u64()))
+            i = i + 2u64
+        }
+        if c.config_epoch == 0u64 {
+            c.current_epoch = c.current_epoch + 1u64
+            c.config_epoch = c.current_epoch
+        }
+        for r in ranges {
+            for sl in r.0..(r.1 + 1u64) { c.slot_owner[sl] = 0i32 }
+        }
+        sync_cluster_runtime_opts(mut opts, c)
+        cluster_broadcast_frame(mut c, "UPDATE")
+        resp.encode_ok(mut slots[sidx].tx)
+    } else if sub == "DELSLOTS" {
+        if args.len() < 3u64 {
+            resp.encode_error(mut slots[sidx].tx, "ERR wrong number of arguments for 'cluster|delslots' command")
+            return true
+        }
+        for i in 2u64..args.len() {
+            let .Some(sv) = resp.parse_i64_strict(args[i].view_of()) else {
+                resp.encode_error(mut slots[sidx].tx, "ERR Invalid or out of range slot")
+                return true
+            }
+            if sv < 0i64 || sv >= CLUSTER_SLOTS_COUNT.to_i64() {
+                resp.encode_error(mut slots[sidx].tx, "ERR Invalid or out of range slot")
+                return true
+            }
+            if c.slot_owner[sv.to_u64()] == 0i32 {
+                c.slot_owner[sv.to_u64()] = -1i32
+            }
+        }
+        sync_cluster_runtime_opts(mut opts, c)
+        resp.encode_ok(mut slots[sidx].tx)
+    } else if sub == "DELSLOTSRANGE" {
+        if args.len() < 4u64 || (args.len() % 2u64) != 0u64 {
+            resp.encode_error(mut slots[sidx].tx, "ERR wrong number of arguments for 'cluster|delslotsrange' command")
+            return true
+        }
+        let i: u64 = 2u64
+        while i + 1u64 < args.len() {
+            let .Some(s) = resp.parse_i64_strict(args[i].view_of()) else {
+                resp.encode_error(mut slots[sidx].tx, "ERR Invalid or out of range slot")
+                return true
+            }
+            let .Some(e) = resp.parse_i64_strict(args[i + 1u64].view_of()) else {
+                resp.encode_error(mut slots[sidx].tx, "ERR Invalid or out of range slot")
+                return true
+            }
+            if s < 0i64 || e < s || e >= CLUSTER_SLOTS_COUNT.to_i64() {
+                resp.encode_error(mut slots[sidx].tx, "ERR Invalid or out of range slot")
+                return true
+            }
+            for sl in s.to_u64()..(e.to_u64() + 1u64) {
+                if c.slot_owner[sl] == 0i32 { c.slot_owner[sl] = -1i32 }
+            }
+            i = i + 2u64
+        }
+        sync_cluster_runtime_opts(mut opts, c)
+        resp.encode_ok(mut slots[sidx].tx)
+    } else if sub == "SETSLOT" {
+        if args.len() < 4u64 {
+            resp.encode_error(mut slots[sidx].tx, "ERR wrong number of arguments for 'cluster|setslot' command")
+            return true
+        }
+        let .Some(sv) = resp.parse_i64_strict(args[2].view_of()) else {
+            resp.encode_error(mut slots[sidx].tx, "ERR Invalid or out of range slot")
+            return true
+        }
+        if sv < 0i64 || sv >= CLUSTER_SLOTS_COUNT.to_i64() {
+            resp.encode_error(mut slots[sidx].tx, "ERR Invalid or out of range slot")
+            return true
+        }
+        let sl = sv.to_u64()
+        let action = resp.bytes_to_ascii_upper(args[3].view_of())
+        if action == "STABLE" {
+            let _ = c.migrating_to.remove(sl)
+            let _ = c.importing_from.remove(sl)
+            resp.encode_ok(mut slots[sidx].tx)
+        } else if action == "MIGRATING" {
+            if args.len() != 5u64 {
+                resp.encode_error(mut slots[sidx].tx, "ERR wrong number of arguments for 'cluster|setslot' command")
+                return true
+            }
+            let target_id = resp.bytes_to_str_lossy(args[4].view_of())
+            if c.slot_owner[sl] != 0i32 {
+                resp.encode_error(mut slots[sidx].tx, "ERR I'm not the owner of hash slot ${sv}")
+                return true
+            }
+            if cluster_find_peer_idx(c, target_id) is .None {
+                resp.encode_error(mut slots[sidx].tx, "ERR I don't know about node ${target_id}")
+                return true
+            }
+            let _ = c.migrating_to.insert(sl, target_id)
+            resp.encode_ok(mut slots[sidx].tx)
+        } else if action == "IMPORTING" {
+            if args.len() != 5u64 {
+                resp.encode_error(mut slots[sidx].tx, "ERR wrong number of arguments for 'cluster|setslot' command")
+                return true
+            }
+            let src_id = resp.bytes_to_str_lossy(args[4].view_of())
+            if c.slot_owner[sl] == 0i32 {
+                resp.encode_error(mut slots[sidx].tx, "ERR This is already my hash slot ${sv}")
+                return true
+            }
+            if cluster_find_peer_idx(c, src_id) is .None {
+                resp.encode_error(mut slots[sidx].tx, "ERR I don't know about node ${src_id}")
+                return true
+            }
+            let _ = c.importing_from.insert(sl, src_id)
+            resp.encode_ok(mut slots[sidx].tx)
+        } else if action == "NODE" {
+            if args.len() != 5u64 {
+                resp.encode_error(mut slots[sidx].tx, "ERR wrong number of arguments for 'cluster|setslot' command")
+                return true
+            }
+            let nid = resp.bytes_to_str_lossy(args[4].view_of())
+            if nid == c.my_id {
+                c.current_epoch = c.current_epoch + 1u64
+                c.config_epoch = c.current_epoch
+                c.slot_owner[sl] = 0i32
+                let _ = c.importing_from.remove(sl)
+                let _ = c.migrating_to.remove(sl)
+                sync_cluster_runtime_opts(mut opts, c)
+                cluster_broadcast_frame(mut c, "UPDATE")
+                resp.encode_ok(mut slots[sidx].tx)
+            } else if cluster_find_peer_idx(c, nid) is .Some(pidx) {
+                c.slot_owner[sl] = (pidx + 1u64).to_i32()
+                let _ = c.importing_from.remove(sl)
+                let _ = c.migrating_to.remove(sl)
+                sync_cluster_runtime_opts(mut opts, c)
+                resp.encode_ok(mut slots[sidx].tx)
+            } else {
+                resp.encode_error(mut slots[sidx].tx, "ERR Unknown node ${nid}")
+            }
+        } else {
+            resp.encode_error(mut slots[sidx].tx, "ERR Invalid CLUSTER SETSLOT action '${action}'")
+        }
+    } else if sub == "COUNTKEYSINSLOT" {
+        if args.len() != 3u64 {
+            resp.encode_error(mut slots[sidx].tx, "ERR wrong number of arguments for 'cluster|countkeysinslot' command")
+            return true
+        }
+        let .Some(sv) = resp.parse_i64_strict(args[2].view_of()) else {
+            resp.encode_error(mut slots[sidx].tx, "ERR Invalid or out of range slot")
+            return true
+        }
+        if sv < 0i64 || sv >= CLUSTER_SLOTS_COUNT.to_i64() {
+            resp.encode_error(mut slots[sidx].tx, "ERR Invalid or out of range slot")
+            return true
+        }
+        let target_sl = sv.to_u16()
+        let entries = st.export_db(0u64, now_ms)
+        let cnt: i64 = 0i64
+        for e in entries {
+            if cluster_key_slot(e.key.view_of()) == target_sl { cnt = cnt + 1i64 }
+        }
+        resp.encode_int(mut slots[sidx].tx, cnt)
+    } else if sub == "GETKEYSINSLOT" {
+        if args.len() != 4u64 {
+            resp.encode_error(mut slots[sidx].tx, "ERR wrong number of arguments for 'cluster|getkeysinslot' command")
+            return true
+        }
+        let .Some(sv) = resp.parse_i64_strict(args[2].view_of()) else {
+            resp.encode_error(mut slots[sidx].tx, "ERR Invalid or out of range slot")
+            return true
+        }
+        let .Some(lim) = resp.parse_i64_strict(args[3].view_of()) else {
+            resp.encode_error(mut slots[sidx].tx, "ERR value is not an integer or out of range")
+            return true
+        }
+        if sv < 0i64 || sv >= CLUSTER_SLOTS_COUNT.to_i64() || lim < 0i64 {
+            resp.encode_error(mut slots[sidx].tx, "ERR Invalid slot or count")
+            return true
+        }
+        let target_sl = sv.to_u16()
+        let entries = st.export_db(0u64, now_ms)
+        let matched: Vec<std.bytes.Bytes> = []
+        for e in entries {
+            if matched.len() >= lim.to_u64() { break }
+            if cluster_key_slot(e.key.view_of()) == target_sl {
+                matched.push(e.key.clone())
+            }
+        }
+        resp.encode_array_header(mut slots[sidx].tx, matched.len())
+        for mk in matched { resp.encode_bulk_slice(mut slots[sidx].tx, mk.view_of()) }
+    } else if sub == "MEET" {
+        if args.len() < 4u64 || args.len() > 5u64 {
+            resp.encode_error(mut slots[sidx].tx, "ERR wrong number of arguments for 'cluster|meet' command")
+            return true
+        }
+        let ip_raw = args[2].view_of()
+        if !is_valid_host_token(ip_raw) {
+            resp.encode_error(mut slots[sidx].tx, "ERR Invalid node address specified")
+            return true
+        }
+        let ip = resp.bytes_to_str_lossy(ip_raw)
+        let .Some(pv) = resp.parse_i64_strict(args[3].view_of()) else {
+            resp.encode_error(mut slots[sidx].tx, "ERR Invalid node address specified")
+            return true
+        }
+        if pv <= 0i64 || pv > 65535i64 {
+            resp.encode_error(mut slots[sidx].tx, "ERR Invalid node address specified")
+            return true
+        }
+        let bus_p: u16 = if args.len() == 5u64 {
+            let .Some(bv) = resp.parse_i64_strict(args[4].view_of()) else {
+                resp.encode_error(mut slots[sidx].tx, "ERR Invalid cluster bus port")
+                return true
+            }
+            if bv <= 0i64 || bv > 65535i64 {
+                resp.encode_error(mut slots[sidx].tx, "ERR Invalid cluster bus port")
+                return true
+            }
+            bv.to_u16()
+        } else if pv + 10_000i64 <= 65_535i64 {
+            (pv + 10_000i64).to_u16()
+        } else {
+            0u16
+        }
+        let meet_frame = cluster_encode_gossip_frame(c, "MEET")
+        c.msgs_sent = c.msgs_sent + 1u64
+        if cluster_bus_send_oneway(ip, bus_p, meet_frame.view_of(), 500i64) {
+            resp.encode_ok(mut slots[sidx].tx)
+        } else {
+            resp.encode_error(mut slots[sidx].tx, "ERR Could not contact node ${ip}:${pv}@${bus_p}")
+        }
+    } else if sub == "REPLICATE" {
+        if args.len() != 3u64 {
+            resp.encode_error(mut slots[sidx].tx, "ERR wrong number of arguments for 'cluster|replicate' command")
+            return true
+        }
+        let mid = resp.bytes_to_str_lossy(args[2].view_of())
+        let .Some(pidx) = cluster_find_peer_idx(c, mid) else {
+            resp.encode_error(mut slots[sidx].tx, "ERR Unknown node ${mid}")
+            return true
+        }
+        if !c.peers[pidx].is_master {
+            resp.encode_error(mut slots[sidx].tx, "ERR To set a master the node must be a master")
+            return true
+        }
+        if cluster_compact_ranges(c, 0i32).len() > 0u64 {
+            resp.encode_error(mut slots[sidx].tx, "ERR To set a master the node must be empty and without assigned slots")
+            return true
+        }
+        let m_ip = c.peers[pidx].ip.clone()
+        let m_port = c.peers[pidx].port
+        c.is_master = false
+        c.master_id = mid.clone()
+        c.my_shard_id = c.peers[pidx].shard_id.clone()
+        // Wire live replication to master via v0.7.0 ReplicaLink
+        repl_link_disconnect(mut poller, mut link, mut repl_tls, now_ms)
+        link.enabled = true
+        link.master_host = m_ip
+        link.master_port = m_port
+        link.master_replid = "?"
+        link.master_repl_offset = -1i64
+        link.master_auth = opts.repl_master_auth.clone()
+        link.next_reconnect_ms = now_ms
+        repl_link_start_connect(mut poller, mut link, mut repl_tls, now_ms)
+        sync_repl_runtime_opts(mut opts, primary, link, slots.view_of(), now_ms)
+        sync_cluster_runtime_opts(mut opts, c)
+        cluster_broadcast_frame(mut c, "UPDATE")
+        resp.encode_ok(mut slots[sidx].tx)
+    } else if sub == "FAILOVER" {
+        if c.is_master {
+            resp.encode_error(mut slots[sidx].tx, "ERR You should send CLUSTER FAILOVER to a replica")
+            return true
+        }
+        cluster_claim_master_slots_and_promote(mut c, mut poller, mut link, mut repl_tls, mut primary, now_ms)
+        sync_repl_runtime_opts(mut opts, primary, link, slots.view_of(), now_ms)
+        sync_cluster_runtime_opts(mut opts, c)
+        resp.encode_ok(mut slots[sidx].tx)
+    } else if sub == "BUMPEPOCH" {
+        c.current_epoch = c.current_epoch + 1u64
+        c.config_epoch = c.current_epoch
+        cluster_broadcast_frame(mut c, "UPDATE")
+        resp.encode_simple(mut slots[sidx].tx, "BUMPED ${c.current_epoch}")
+    } else if sub == "FORGET" {
+        if args.len() != 3u64 {
+            resp.encode_error(mut slots[sidx].tx, "ERR wrong number of arguments for 'cluster|forget' command")
+            return true
+        }
+        let target = resp.bytes_to_str_lossy(args[2].view_of())
+        if target == c.my_id {
+            resp.encode_error(mut slots[sidx].tx, "ERR I tried hard but I can't forget myself...")
+            return true
+        }
+        let .Some(pidx) = cluster_find_peer_idx(c, target) else {
+            resp.encode_error(mut slots[sidx].tx, "ERR Unknown node ${target}")
+            return true
+        }
+        let dead_code = (pidx + 1u64).to_i32()
+        let kept: Vec<ClusterPeer> = []
+        for i in 0u64..c.peers.len() {
+            if i != pidx {
+                let p = c.peers[i]
+                kept.push(ClusterPeer {
+                    id: p.id.clone()
+                    shard_id: p.shard_id.clone()
+                    ip: p.ip.clone()
+                    port: p.port
+                    bus_port: p.bus_port
+                    is_master: p.is_master
+                    master_id: p.master_id.clone()
+                    config_epoch: p.config_epoch
+                    ping_sent_ms: p.ping_sent_ms
+                    pong_recv_ms: p.pong_recv_ms
+                    pfail: p.pfail
+                    fail: p.fail
+                    link_connected: p.link_connected
+                })
+            }
+        }
+        c.peers = move kept
+        for si in 0u64..c.slot_owner.len() {
+            let ow = c.slot_owner[si]
+            if ow == dead_code { c.slot_owner[si] = -1i32 }
+            else if ow > dead_code { c.slot_owner[si] = ow - 1i32 }
+        }
+        sync_cluster_runtime_opts(mut opts, c)
+        resp.encode_ok(mut slots[sidx].tx)
+    } else if sub == "RESET" {
+        let is_hard = args.len() >= 3u64 && resp.bytes_eq_ascii_ci(args[2].view_of(), "HARD")
+        c.peers = []
+        for si in 0u64..c.slot_owner.len() { c.slot_owner[si] = -1i32 }
+        c.migrating_to = std.Map.new()
+        c.importing_from = std.Map.new()
+        c.is_master = true
+        c.master_id = "-"
+        if is_hard {
+            c.my_id = generate_replid()
+            c.my_shard_id = generate_replid()
+            c.current_epoch = 0u64
+            c.config_epoch = 0u64
+        }
+        promote_to_primary(mut poller, mut link, mut repl_tls, mut primary, now_ms)
+        st.flush_all()
+        sync_repl_runtime_opts(mut opts, primary, link, slots.view_of(), now_ms)
+        sync_cluster_runtime_opts(mut opts, c)
+        resp.encode_ok(mut slots[sidx].tx)
+    } else if sub == "REPLICAS" || sub == "SLAVES" {
+        if args.len() != 3u64 {
+            resp.encode_error(mut slots[sidx].tx, "ERR wrong number of arguments for 'cluster|replicas' command")
+            return true
+        }
+        let mid = resp.bytes_to_str_lossy(args[2].view_of())
+        let rows: Vec<str> = []
+        if !c.is_master && c.master_id == mid {
+            rows.push("${c.my_id} ${c.my_ip}:${c.my_port}@${c.my_bus_port} myself,slave ${mid} 0 0 ${c.config_epoch} connected")
+        }
+        for p in c.peers {
+            if !p.is_master && p.master_id == mid {
+                let lstate = if p.link_connected { "connected" } else { "disconnected" }
+                rows.push("${p.id} ${p.ip}:${p.port}@${p.bus_port} slave ${mid} ${p.ping_sent_ms} ${p.pong_recv_ms} ${p.config_epoch} ${lstate}")
+            }
+        }
+        resp.encode_array_header(mut slots[sidx].tx, rows.len())
+        for r in rows { resp.encode_bulk_str(mut slots[sidx].tx, r) }
+    } else if sub == "COUNT-FAILURE-REPORTS" {
+        if args.len() != 3u64 {
+            resp.encode_error(mut slots[sidx].tx, "ERR wrong number of arguments")
+            return true
+        }
+        let nid = resp.bytes_to_str_lossy(args[2].view_of())
+        let cnt: i64 = match cluster_find_peer_idx(c, nid) {
+            .Some(idx) => if c.peers[idx].pfail || c.peers[idx].fail { 1i64 } else { 0i64 }
+            .None => 0i64
+        }
+        resp.encode_int(mut slots[sidx].tx, cnt)
+    } else if sub == "LINKS" {
+        resp.encode_array_header(mut slots[sidx].tx, 0u64)
+    } else if sub == "SAVECONFIG" {
+        resp.encode_ok(mut slots[sidx].tx)
+    } else {
+        resp.encode_error(mut slots[sidx].tx, "ERR Unknown CLUSTER subcommand '${sub}'")
+    }
+    true
+}

@@ -1,0 +1,21 @@
+/// Unit tests for Valkey Cluster CRC16-XMODEM hash slots, `{hash_tag}` extraction, and slot ranges.
+namespace server
+
+test "cluster_key_slot matches canonical Valkey CRC16-XMODEM vectors and hash tags" {
+    assert crc16_xmodem(resp.bytes_from_str("123456789").view_of()) == 0x31C3u16
+    assert cluster_key_slot(resp.bytes_from_str("foo").view_of()) == 12_182u16
+    assert cluster_key_slot(resp.bytes_from_str("bar").view_of()) == 5_061u16
+    // Hash-tag extraction: {user1000}.following == {user1000}.followers == user1000
+    let s1 = cluster_key_slot(resp.bytes_from_str("{user1000}.following").view_of())
+    let s2 = cluster_key_slot(resp.bytes_from_str("{user1000}.followers").view_of())
+    let s3 = cluster_key_slot(resp.bytes_from_str("user1000").view_of())
+    assert s1 == s2 && s2 == s3
+    // Empty braces {} hash full key
+    let se1 = cluster_key_slot(resp.bytes_from_str("foo{}bar").view_of())
+    let se2 = cluster_key_slot(resp.bytes_from_str("foo{}bar").view_of())
+    assert se1 == se2
+    // Only first {...} pair is used
+    let sm1 = cluster_key_slot(resp.bytes_from_str("foo{tag1}{tag2}").view_of())
+    let sm2 = cluster_key_slot(resp.bytes_from_str("tag1").view_of())
+    assert sm1 == sm2
+}

@@ -1832,8 +1832,9 @@ priv fn handle_migrate_cmd(
                     .None => 0i64
                 }
                 let dumped = persist.dump_encode(ent)
+                let restore_cmd = if opts.cluster_enabled { "RESTORE-ASKING" } else { "RESTORE" }
                 let rc: Vec<std.bytes.Bytes> = [
-                    resp.bytes_from_str("RESTORE"),
+                    resp.bytes_from_str(restore_cmd),
                     kb.clone(),
                     resp.bytes_from_str("${pttl_ms}"),
                     move dumped,

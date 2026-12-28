@@ -36,16 +36,23 @@
 - **v0.5.2**: **100% single-node Valkey 8.1 parity (`228 / 243` = 93.8%, 13 command groups at 100%)** — Valkey Functions (`FUNCTION LOAD/LIST/STATS/DUMP/RESTORE/DELETE`, `FCALL`/`FCALL_RO`), `PFDEBUG`/`PFSELFTEST`, `MOVE`, `ROLE`, `WAIT`/`WAITAOF`, `SHUTDOWN`, `LATENCY`, `COMMANDLOG`, and `LOLWUT`.
 - **v0.5.3**: Live end-to-end compatibility test suite against Blood's built-in `pkg/redis` client (RESP2 + RESP3 + ACL v2).
 
-## v0.6.0 — Pure-Blood Sans-IO TLS 1.3, Hardening & Zero-Alloc HSET/ZADD ✅ (Current)
+## v0.6.0 — Pure-Blood Sans-IO TLS 1.3, Hardening & Zero-Alloc HSET/ZADD ✅
 - Pure-Blood, zero-FFI sans-IO **TLS 1.3 (`rediss://`)** across both single-core (`--shards 1`) and multi-core sharded (`--shards N|auto`) reactors (`--tls-port`, `--tls-cert-file`, `--tls-key-file`, dual-port or TLS-only `--port 0`, auto-SAN SNI matching, PEM key zeroization, `bloodkey-cli --tls/--cacert/--uri`), reaching **2.48M ops/sec over TLS 1.3**.
 - Adversarial security hardening (**48/48** security probes: pre-handshake 256 KB TLS cap, 64-record per-wake decrypt budget, in-loop amplification caps, structural plaintext-leak guard, `FUNCTION LOAD` duplicate/>256 caps, atomic `FUNCTION RESTORE FLUSH`).
 - Zero-alloc `Map.find` + `with_value_mut` large-hash `HSET`/`HGET` (**+36%** to **2.95M ops/sec**) and `ZADD` (**5.00M ops/sec**).
 
-## v0.7.0 — Multi-Node Replication, FAILOVER, MIGRATE, TLS 1.3 Replication & Multi-Node TUI ✅ (Current)
+## v0.7.0 — Multi-Node Replication, FAILOVER, MIGRATE, TLS 1.3 Replication & Multi-Node TUI ✅
 - Full Primary ↔ Replica replication (`REPLICAOF`/`SLAVEOF`, `PSYNC`/`SYNC`, `REPLCONF`, circular backlog partial resync, `replid2` promotion, real blocking `WAIT`, live `ROLE` & `INFO replication`, `READONLY`/`READWRITE`)
 - Coordinated `FAILOVER`, live `MIGRATE` (`COPY`/`REPLACE`/`AUTH`/`KEYS`), and pure-Blood **TLS 1.3 encrypted replication** (`--tls-replication`, `--tls-ca-cert-file`, `--tls-ciphersuites`, `--tls-alpn`)
 - Bidirectional live replication interop with real `valkey-server 8.1.0` (LZF/Intset/Listpack/Quicklist2 RDB v11/v12 decode)
 - Multi-node `TOPOLOGY` panel in `bloodkey --tui` and live multi-node CI test suite (`tools/conformance/multinode_suite.py`)
 
-## v0.8.0 — Valkey Cluster (Next)
-- Valkey Cluster 16,384 hash-slot routing (`CLUSTER`, `ASKING`, `RESTORE-ASKING`, `MOVED`/`ASK`, `CROSSSLOT`, gossip heartbeats, automatic replica election, and 6-node `ValkeyCluster` suite)
+## v0.8.0 — Valkey Cluster, Async Gossip, Quorum Failover & Cluster TUI ✅ (Current)
+- Full 16,384 hash-slot Valkey Cluster (`CLUSTER`, `ASKING`, `RESTORE-ASKING`, CRC16-XMODEM `{hash_tag}`, `MOVED`/`ASK`/`CROSSSLOT`, `READONLY` replica reads, live zero-downtime slot migration)
+- Deadlock-free one-way async Cluster Bus gossip protocol (`port + 10000`), automatic `PFAIL`/`FAIL` detection, and quorum replica election & slot takeover
+- Cluster-aware `bloodkey --tui` (`CLUSTER PRIMARY`/`CLUSTER REPLICA` badges + live slot health) and 6-node `ValkeyCluster` CI suite (`tools/conformance/cluster_suite.py`)
+- Security & performance pass (**53/53** security probes, **11.93M** standalone `PING_INLINE`, **2.76M** TLS 1.3 `GET`, **7.40M** 3-primary `CLUSTER GET`)
+
+## Next
+- mTLS client-certificate authentication (`--tls-auth-clients`) once Blood's `pkg/tls` exposes server-side `CertificateRequest` verification
+- Valkey Sentinel (`SENTINEL`) / Cluster TLS bus & multi-shard cluster mode

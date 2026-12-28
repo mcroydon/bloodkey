@@ -78,3 +78,14 @@ test "replication and TLS hardening config options parse across all four formats
     assert c.replicaof_host == .Some("127.0.0.1") && c.replicaof_port == 6379u16 && !c.replica_read_only && c.tls_replication
     assert d.replicaof_host == .Some("127.0.0.1") && d.replicaof_port == 6379u16 && !d.replica_read_only && d.tls_replication
 }
+
+test "Valkey Cluster config options parse across all four formats" {
+    let toml_src = "cluster_enabled = true\ncluster_node_timeout_ms = 5000\ncluster_announce_ip = \"127.0.0.1\"\ncluster_announce_port = 7001\ncluster_announce_bus_port = 17001\n"
+    let yaml_src = "cluster_enabled: true\ncluster_node_timeout_ms: 5000\ncluster_announce_ip: 127.0.0.1\ncluster_announce_port: 7001\ncluster_announce_bus_port: 17001\n"
+    let json_src = "{\"cluster_enabled\":true,\"cluster_node_timeout_ms\":5000,\"cluster_announce_ip\":\"127.0.0.1\",\"cluster_announce_port\":7001,\"cluster_announce_bus_port\":17001}"
+    let conf_src = "cluster-enabled yes\ncluster-node-timeout 5000\ncluster-announce-ip 127.0.0.1\ncluster-announce-port 7001\ncluster-announce-bus-port 17001\n"
+    for cfg in [parse_str(toml_src, .Toml)?, parse_str(yaml_src, .Yaml)?, parse_str(json_src, .Json)?, parse_str(conf_src, .Conf)?] {
+        assert cfg.cluster_enabled && cfg.cluster_node_timeout_ms == 5000u64
+        assert cfg.cluster_announce_ip == .Some("127.0.0.1") && cfg.cluster_announce_port == 7001u16 && cfg.cluster_announce_bus_port == 17001u16
+    }
+}
