@@ -1,16 +1,37 @@
 /// Binary-safe Hash object with Valkey 8/9 per-field millisecond expiration (`HEXPIRE`/`HTTL`).
 namespace store
 
+priv const HASH_SMALL_MAX: u64 = 16u64
+
 pub struct HashObj {
+    pub small: Vec<(std.bytes.Bytes, std.bytes.Bytes)>
     pub fields: std.Map<Key, std.bytes.Bytes>
     pub expires: std.Map<Key, i64>
 }
 
 pub fn HashObj.new() -> HashObj {
     HashObj {
+        small: []
         fields: std.Map.new<Key, std.bytes.Bytes>()
         expires: std.Map.new<Key, i64>()
     }
+}
+
+priv fn hash_promote(mut h: HashObj) {
+    if h.small.len() == 0u64 { return }
+    let old_small = std.mem.replace(mut h.small, [])
+    for pair in old_small {
+        let _ = h.fields.insert(Key { raw: pair.0.clone() }, pair.1.clone())
+    }
+}
+
+priv fn hash_take_promoted(move old: Value) -> HashObj {
+    let h = match move old {
+        .Hash { obj } => move obj
+        _ => HashObj.new()
+    }
+    hash_promote(mut h)
+    h
 }
 
 priv fn hash_is_field_expired(h: HashObj, field: Key, now_ms: i64) -> bool {
@@ -97,10 +118,7 @@ pub fn Store.hset(
         let is_hash = s.dbs[db_idx].slots[idx].val is .Hash { .. }
         if !is_hash { return .WrongType }
         let old = std.mem.replace(mut s.dbs[db_idx].slots[idx].val, .String { data: std.bytes.Bytes.new() })
-        let h = match move old {
-            .Hash { obj } => move obj
-            _ => HashObj.new()
-        }
+        let h = hash_take_promoted(move old)
         let has_exp = h.expires.len() > 0u64
         for pair in pairs {
             let fk = Key.from_slice(pair.0.view_of())
@@ -141,10 +159,7 @@ pub fn Store.hsetnx(
     if lookup_live(mut s, db_idx, key, now_ms) is .Some(idx) {
         if !(s.dbs[db_idx].slots[idx].val is .Hash { .. }) { return .WrongType }
         let old = std.mem.replace(mut s.dbs[db_idx].slots[idx].val, .String { data: std.bytes.Bytes.new() })
-        let h = match move old {
-            .Hash { obj } => move obj
-            _ => HashObj.new()
-        }
+        let h = hash_take_promoted(move old)
         let _ = hash_prune_field(mut h, fk, now_ms)
         let inserted: i64 = if h.fields.contains(fk) {
             0i64
@@ -173,10 +188,7 @@ pub fn Store.hget(mut s: Store, db_idx: u64, key: Key, field: [u8], now_ms: i64)
     if !(s.dbs[db_idx].slots[idx].val is .Hash { .. }) { return .WrongType }
     let fk = Key.from_slice(field)
     let old = std.mem.replace(mut s.dbs[db_idx].slots[idx].val, .String { data: std.bytes.Bytes.new() })
-    let h = match move old {
-        .Hash { obj } => move obj
-        _ => HashObj.new()
-    }
+    let h = hash_take_promoted(move old)
     let _ = hash_prune_field(mut h, fk, now_ms)
     let res = h.fields.get_cloned(fk)
     let empty = h.fields.len() == 0u64
@@ -198,10 +210,7 @@ pub fn Store.hdel(mut s: Store, db_idx: u64, key: Key, fields: [std.bytes.Bytes]
     }
     if !(s.dbs[db_idx].slots[idx].val is .Hash { .. }) { return .WrongType }
     let old = std.mem.replace(mut s.dbs[db_idx].slots[idx].val, .String { data: std.bytes.Bytes.new() })
-    let h = match move old {
-        .Hash { obj } => move obj
-        _ => HashObj.new()
-    }
+    let h = hash_take_promoted(move old)
     let removed: i64 = 0i64
     for f in fields {
         let fk = Key.from_slice(f.view_of())
@@ -238,10 +247,7 @@ pub fn Store.hlen(mut s: Store, db_idx: u64, key: Key, now_ms: i64) -> HashIntOu
     }
     if !(s.dbs[db_idx].slots[idx].val is .Hash { .. }) { return .WrongType }
     let old = std.mem.replace(mut s.dbs[db_idx].slots[idx].val, .String { data: std.bytes.Bytes.new() })
-    let h = match move old {
-        .Hash { obj } => move obj
-        _ => HashObj.new()
-    }
+    let h = hash_take_promoted(move old)
     hash_prune_all(mut h, now_ms)
     let n = h.fields.len().to_i64()
     s.dbs[db_idx].slots[idx].val = .Hash { obj: move h }
@@ -257,10 +263,7 @@ pub fn Store.hgetall(mut s: Store, db_idx: u64, key: Key, now_ms: i64) -> HashPa
     }
     if !(s.dbs[db_idx].slots[idx].val is .Hash { .. }) { return .WrongType }
     let old = std.mem.replace(mut s.dbs[db_idx].slots[idx].val, .String { data: std.bytes.Bytes.new() })
-    let h = match move old {
-        .Hash { obj } => move obj
-        _ => HashObj.new()
-    }
+    let h = hash_take_promoted(move old)
     hash_prune_all(mut h, now_ms)
     let raw = h.fields.entries()
     let out = Vec.with_capacity<(std.bytes.Bytes, std.bytes.Bytes)>(raw.len())
@@ -289,10 +292,7 @@ pub fn Store.hincrby(
     if lookup_live(mut s, db_idx, key, now_ms) is .Some(idx) {
         if !(s.dbs[db_idx].slots[idx].val is .Hash { .. }) { return .WrongType }
         let old = std.mem.replace(mut s.dbs[db_idx].slots[idx].val, .String { data: std.bytes.Bytes.new() })
-        let h = match move old {
-            .Hash { obj } => move obj
-            _ => HashObj.new()
-        }
+        let h = hash_take_promoted(move old)
         let _ = hash_prune_field(mut h, fk, now_ms)
         let cur: i64 = if h.fields.get_cloned(fk) is .Some(b) {
             let .Some(iv) = parse_i64_strict(b.view_of()) else {
@@ -339,10 +339,7 @@ pub fn Store.hincrbyfloat(
     if lookup_live(mut s, db_idx, key, now_ms) is .Some(idx) {
         if !(s.dbs[db_idx].slots[idx].val is .Hash { .. }) { return .WrongType }
         let old = std.mem.replace(mut s.dbs[db_idx].slots[idx].val, .String { data: std.bytes.Bytes.new() })
-        let h = match move old {
-            .Hash { obj } => move obj
-            _ => HashObj.new()
-        }
+        let h = hash_take_promoted(move old)
         let _ = hash_prune_field(mut h, fk, now_ms)
         let cur: f64 = if h.fields.get_cloned(fk) is .Some(b) {
             let bv = b.view_of()
@@ -493,10 +490,7 @@ pub fn Store.hexpire_fields(
     }
     if !(s.dbs[db_idx].slots[idx].val is .Hash { .. }) { return .WrongType }
     let old = std.mem.replace(mut s.dbs[db_idx].slots[idx].val, .String { data: std.bytes.Bytes.new() })
-    let h = match move old {
-        .Hash { obj } => move obj
-        _ => HashObj.new()
-    }
+    let h = hash_take_promoted(move old)
     let mutated = false
     for f in fields {
         let fk = Key.from_slice(f.view_of())
@@ -554,10 +548,7 @@ pub fn Store.hfield_ttl_op(
     }
     if !(s.dbs[db_idx].slots[idx].val is .Hash { .. }) { return .WrongType }
     let old = std.mem.replace(mut s.dbs[db_idx].slots[idx].val, .String { data: std.bytes.Bytes.new() })
-    let h = match move old {
-        .Hash { obj } => move obj
-        _ => HashObj.new()
-    }
+    let h = hash_take_promoted(move old)
     for f in fields {
         let fk = Key.from_slice(f.view_of())
         let _ = hash_prune_field(mut h, fk, now_ms)

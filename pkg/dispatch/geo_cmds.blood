@@ -368,7 +368,7 @@ priv fn handle_geosearch(
                 resp.encode_error(mut out, "ERR unsupported unit provided. please use M, KM, FT, MI")
                 return
             }
-            if r < 0.0 { resp.encode_error(mut out, "ERR radius cannot be negative"); return }
+            if r != r || r < 0.0 || r == 1.0 / 0.0 { resp.encode_error(mut out, "ERR radius cannot be negative"); return }
             unit = u
             is_box = false
             radius_or_w_m = r * store.geo_unit_to_meters(u)
@@ -382,7 +382,7 @@ priv fn handle_geosearch(
                 resp.encode_error(mut out, "ERR unsupported unit provided. please use M, KM, FT, MI")
                 return
             }
-            if w < 0.0 || h < 0.0 { resp.encode_error(mut out, "ERR height or width cannot be negative"); return }
+            if w != w || h != h || w < 0.0 || h < 0.0 || w == 1.0 / 0.0 || h == 1.0 / 0.0 { resp.encode_error(mut out, "ERR height or width cannot be negative"); return }
             unit = u
             is_box = true
             radius_or_w_m = w * store.geo_unit_to_meters(u)
@@ -470,6 +470,7 @@ priv fn handle_georadius_legacy(
         idx = 4u64
     }
     let .Some(rad) = resp.parse_f64_valkey(args[idx].view_of()) else { err_syntax(mut out); return }
+    if rad != rad || rad < 0.0 || rad == 1.0 / 0.0 { resp.encode_error(mut out, "ERR radius cannot be negative"); return }
     let .Some(unit) = parse_geo_unit(args[idx + 1u64].view_of()) else {
         resp.encode_error(mut out, "ERR unsupported unit provided. please use M, KM, FT, MI")
         return

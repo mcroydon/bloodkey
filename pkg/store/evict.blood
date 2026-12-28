@@ -47,6 +47,9 @@ priv fn slot_approx_bytes(slot: EntrySlot) -> u64 {
         .String { data } => total + data.len() + 16u64
         .Hash { obj } => {
             let htot = total + 64u64
+            for p in obj.small {
+                htot = htot + p.0.len() + p.1.len() + 24u64
+            }
             for e in obj.fields.entries() {
                 htot = htot + e.0.raw.len() + e.1.len() + 32u64
             }
@@ -203,7 +206,10 @@ pub fn Store.export_key(mut s: Store, db_idx: u64, key: Key, now_ms: i64) -> Opt
             .ZSet { items: move items }
         }
         .Hash { obj } => {
-            let entries = Vec.with_capacity<(std.bytes.Bytes, std.bytes.Bytes, Option<i64>)>(obj.fields.len())
+            let entries = Vec.with_capacity<(std.bytes.Bytes, std.bytes.Bytes, Option<i64>)>(obj.small.len() + obj.fields.len())
+            for p in obj.small {
+                entries.push((p.0.clone(), p.1.clone(), .None))
+            }
             for e in obj.fields.entries() {
                 let fexp = obj.expires.get_cloned(e.0)
                 if fexp is .Some(at_ms) {

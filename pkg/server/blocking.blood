@@ -36,7 +36,8 @@ priv fn parse_block_timeout_ms(raw: [u8], now_ms: i64) -> Option<(bool, i64)> {
     if secs == 0.0 {
         .Some((false, 0i64))
     } else {
-        let add_ms = (secs * 1000.0).to_i64()
+        let clamped_secs = if secs > 315_360_000.0 { 315_360_000.0 } else { secs }
+        let add_ms = (clamped_secs * 1000.0).to_i64()
         let clamped = if add_ms <= 0i64 { 1i64 } else { add_ms }
         .Some((true, now_ms + clamped))
     }
@@ -466,7 +467,8 @@ priv fn try_handle_blocking(
             }
         }
         let has_dl = block_ms > 0i64
-        let dl_ms = if has_dl { now_ms + block_ms } else { 0i64 }
+        let clamped_bms = if block_ms > 315_360_000_000i64 { 315_360_000_000i64 } else { block_ms }
+        let dl_ms = if has_dl { now_ms + clamped_bms } else { 0i64 }
         block_seq = block_seq + 1u64
         waiter_opt = .Some(BlockedWaiter {
             seq: block_seq

@@ -1,7 +1,7 @@
 /// Command metadata, client session state, and runtime options for bloodkey dispatch.
 namespace dispatch
 
-pub const SERVER_VERSION: str = "0.5.0"
+pub const SERVER_VERSION: str = "0.5.1"
 pub const VALKEY_COMPAT_VERSION: str = "8.1.0"
 
 /// Watched key snapshot recorded by `WATCH` for optimistic CAS on `EXEC`.
@@ -107,6 +107,7 @@ pub struct RuntimeOptions {
     pub acl_log: Vec<AclLogEntry> = []
     pub acl_genpass_seq: u64 = 0u64
     pub scripts: std.Map<str, str> = std.Map.new()
+    pub script_chunks: std.Map<str, lua.Chunk> = std.Map.new()
 }
 
 pub fn RuntimeOptions.record_slowlog(

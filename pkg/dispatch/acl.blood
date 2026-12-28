@@ -261,6 +261,180 @@ priv fn acl_user_allows_key(u: AclUser, key_bytes: [u8]) -> bool {
     false
 }
 
+priv fn acl_user_allows_channel(u: AclUser, chan_bytes: [u8]) -> bool {
+    if u.all_channels { return true }
+    for pat in u.channel_patterns {
+        let pb = std.bytes.Bytes.with_capacity(pat.len())
+        pb.push_str(pat)
+        if store.glob_match(pb.view_of(), chan_bytes) { return true }
+    }
+    false
+}
+
+/// Validate ALL key arguments for single-key and multi-key commands against `u`'s key patterns.
+/// Returns `.Some(denied_key_str)` on the first disallowed key, or `.None` if all keys are permitted.
+priv fn acl_check_all_keys(u: AclUser, cmd: str, args: [std.bytes.Bytes]) -> Option<str> {
+    if u.all_keys || args.len() < 2u64 { return .None }
+    if !acl_command_has_key_arg1(cmd)
+        && cmd != "EVAL" && cmd != "EVAL_RO" && cmd != "EVALSHA" && cmd != "EVALSHA_RO"
+        && cmd != "XREAD" && cmd != "XREADGROUP"
+    {
+        return .None
+    }
+
+    // Commands where every arg from index 1.. is a key
+    if cmd == "MGET" || cmd == "DEL" || cmd == "UNLINK" || cmd == "EXISTS" || cmd == "TOUCH"
+        || cmd == "PFCOUNT" || cmd == "PFMERGE"
+        || cmd == "SINTER" || cmd == "SUNION" || cmd == "SDIFF"
+        || cmd == "SINTERSTORE" || cmd == "SUNIONSTORE" || cmd == "SDIFFSTORE"
+        || cmd == "WATCH"
+    {
+        for i in 1u64..args.len() {
+            if !acl_user_allows_key(u, args[i].view_of()) {
+                return .Some(resp.bytes_to_str_lossy(args[i].view_of()))
+            }
+        }
+        return .None
+    }
+
+    // MSET / MSETNX: keys at odd positions 1, 3, 5...
+    if cmd == "MSET" || cmd == "MSETNX" {
+        let i: u64 = 1u64
+        while i < args.len() {
+            if !acl_user_allows_key(u, args[i].view_of()) {
+                return .Some(resp.bytes_to_str_lossy(args[i].view_of()))
+            }
+            i = i + 2u64
+        }
+        return .None
+    }
+
+    // Two-key commands: args[1] and args[2]
+    if cmd == "RENAME" || cmd == "RENAMENX" || cmd == "COPY" || cmd == "SMOVE"
+        || cmd == "LMOVE" || cmd == "RPOPLPUSH" || cmd == "BLMOVE" || cmd == "BRPOPLPUSH"
+        || cmd == "GEOSEARCHSTORE" || cmd == "ZRANGESTORE" || cmd == "LCS"
+    {
+        let lim = if args.len() < 3u64 { args.len() } else { 3u64 }
+        for i in 1u64..lim {
+            if !acl_user_allows_key(u, args[i].view_of()) {
+                return .Some(resp.bytes_to_str_lossy(args[i].view_of()))
+            }
+        }
+        return .None
+    }
+
+    // BITOP op dest src1 [src2 ...]: keys at 2..
+    if cmd == "BITOP" {
+        for i in 2u64..args.len() {
+            if !acl_user_allows_key(u, args[i].view_of()) {
+                return .Some(resp.bytes_to_str_lossy(args[i].view_of()))
+            }
+        }
+        return .None
+    }
+
+    // Blocking pop with trailing timeout: keys at 1..len-1
+    if cmd == "BLPOP" || cmd == "BRPOP" || cmd == "BZPOPMIN" || cmd == "BZPOPMAX" {
+        if args.len() >= 3u64 {
+            for i in 1u64..(args.len() - 1u64) {
+                if !acl_user_allows_key(u, args[i].view_of()) {
+                    return .Some(resp.bytes_to_str_lossy(args[i].view_of()))
+                }
+            }
+        }
+        return .None
+    }
+
+    // numkeys-prefixed commands:
+    // LMPOP/ZMPOP/SINTERCARD/ZUNION/ZINTER/ZINTERCARD/ZDIFF: numkeys at args[1], keys at 2..2+nk
+    // BLMPOP/BZMPOP: numkeys at args[2], keys at 3..3+nk
+    // ZUNIONSTORE/ZINTERSTORE/ZDIFFSTORE: dest at args[1], numkeys at args[2], keys at 3..3+nk
+    if cmd == "LMPOP" || cmd == "ZMPOP" || cmd == "SINTERCARD"
+        || cmd == "ZUNION" || cmd == "ZINTER" || cmd == "ZINTERCARD" || cmd == "ZDIFF"
+    {
+        let nk = resp.parse_i64_strict(args[1].view_of()) ?? 0i64
+        if nk > 0i64 {
+            let end_i = if 2u64 + nk.to_u64() > args.len() { args.len() } else { 2u64 + nk.to_u64() }
+            for i in 2u64..end_i {
+                if !acl_user_allows_key(u, args[i].view_of()) {
+                    return .Some(resp.bytes_to_str_lossy(args[i].view_of()))
+                }
+            }
+        }
+        return .None
+    }
+    if cmd == "BLMPOP" || cmd == "BZMPOP" || cmd == "ZUNIONSTORE" || cmd == "ZINTERSTORE" || cmd == "ZDIFFSTORE" {
+        if (cmd == "ZUNIONSTORE" || cmd == "ZINTERSTORE" || cmd == "ZDIFFSTORE")
+            && !acl_user_allows_key(u, args[1].view_of())
+        {
+            return .Some(resp.bytes_to_str_lossy(args[1].view_of()))
+        }
+        if args.len() >= 3u64 {
+            let nk = resp.parse_i64_strict(args[2].view_of()) ?? 0i64
+            if nk > 0i64 {
+                let end_i = if 3u64 + nk.to_u64() > args.len() { args.len() } else { 3u64 + nk.to_u64() }
+                for i in 3u64..end_i {
+                    if !acl_user_allows_key(u, args[i].view_of()) {
+                        return .Some(resp.bytes_to_str_lossy(args[i].view_of()))
+                    }
+                }
+            }
+        }
+        return .None
+    }
+
+    // EVAL / EVAL_RO / EVALSHA / EVALSHA_RO: numkeys at args[2], keys at 3..3+nk
+    if cmd == "EVAL" || cmd == "EVAL_RO" || cmd == "EVALSHA" || cmd == "EVALSHA_RO" {
+        if args.len() >= 3u64 {
+            let nk = resp.parse_i64_strict(args[2].view_of()) ?? 0i64
+            if nk > 0i64 {
+                let nku = nk.to_u64()
+                let lim = if nku > args.len() - 3u64 { args.len() } else { 3u64 + nku }
+                for i in 3u64..lim {
+                    if !acl_user_allows_key(u, args[i].view_of()) {
+                        return .Some(resp.bytes_to_str_lossy(args[i].view_of()))
+                    }
+                }
+            }
+        }
+        return .None
+    }
+
+    // XREAD / XREADGROUP: keys are first half after STREAMS token
+    if cmd == "XREAD" || cmd == "XREADGROUP" {
+        let si: Option<u64> = .None
+        for i in 1u64..args.len() {
+            if resp.bytes_eq_ascii_ci(args[i].view_of(), "STREAMS") {
+                si = .Some(i + 1u64)
+                break
+            }
+        }
+        if si is .Some(start) {
+            if start < args.len() {
+                let rem = args.len() - start
+                let half = rem / 2u64
+                for k in 0u64..half {
+                    if !acl_user_allows_key(u, args[start + k].view_of()) {
+                        return .Some(resp.bytes_to_str_lossy(args[start + k].view_of()))
+                    }
+                }
+            }
+        }
+        return .None
+    }
+
+    // Default single-key command (args[2] for XINFO/XGROUP, args[1] for all others)
+    let key_idx: u64 = if cmd == "XINFO" || cmd == "XGROUP" {
+        if args.len() >= 3u64 { 2u64 } else { 1u64 }
+    } else {
+        1u64
+    }
+    if !acl_user_allows_key(u, args[key_idx].view_of()) {
+        return .Some(resp.bytes_to_str_lossy(args[key_idx].view_of()))
+    }
+    .None
+}
+
 priv fn acl_command_has_key_arg1(cmd: str) -> bool {
     cmd != "PING" && cmd != "ECHO" && cmd != "AUTH" && cmd != "HELLO" && cmd != "SELECT"
         && cmd != "QUIT" && cmd != "RESET" && cmd != "CLIENT" && cmd != "INFO" && cmd != "CONFIG"
@@ -322,18 +496,24 @@ pub fn acl_check_permission(
         }
         return .Some("NOPERM this user has no permissions to run the '${lcmd}' command")
     }
-    if !options.acl_users[ui].all_keys && args.len() >= 2u64 && acl_command_has_key_arg1(cmd) {
-        let key_idx: u64 = if cmd == "XINFO" || cmd == "XGROUP" {
-            if args.len() >= 3u64 { 2u64 } else { 1u64 }
-        } else {
-            1u64
+    if acl_check_all_keys(options.acl_users[ui], cmd, args) is .Some(denied_key) {
+        if record_log {
+            acl_record_log(mut options, AclLogEntry { count: 1u64, reason: "key", context: "toplevel", object: denied_key, username: username.clone(), timestamp_ms: now_ms })
         }
-        if !acl_user_allows_key(options.acl_users[ui], args[key_idx].view_of()) {
-            let kstr = resp.bytes_to_str_lossy(args[key_idx].view_of())
-            if record_log {
-                acl_record_log(mut options, AclLogEntry { count: 1u64, reason: "key", context: "toplevel", object: kstr, username: username.clone(), timestamp_ms: now_ms })
+        return .Some("NOPERM this user has no permissions to access one of the keys used as arguments")
+    }
+    if !options.acl_users[ui].all_channels && args.len() >= 2u64
+        && (cmd == "PUBLISH" || cmd == "SPUBLISH" || cmd == "SUBSCRIBE" || cmd == "SSUBSCRIBE" || cmd == "PSUBSCRIBE")
+    {
+        let end_c: u64 = if cmd == "PUBLISH" || cmd == "SPUBLISH" { 2u64 } else { args.len() }
+        for ci in 1u64..end_c {
+            if !acl_user_allows_channel(options.acl_users[ui], args[ci].view_of()) {
+                let cstr = resp.bytes_to_str_lossy(args[ci].view_of())
+                if record_log {
+                    acl_record_log(mut options, AclLogEntry { count: 1u64, reason: "channel", context: "toplevel", object: cstr, username: username.clone(), timestamp_ms: now_ms })
+                }
+                return .Some("NOPERM this user has no permissions to access one of the channels used as arguments")
             }
-            return .Some("NOPERM this user has no permissions to access one of the keys used as arguments")
         }
     }
     .None
@@ -602,7 +782,13 @@ priv fn handle_acl(
         }
         match existing {
             .Some(ui) => { opts.acl_users[ui] = move working }
-            .None => { opts.acl_users.push(move working) }
+            .None => {
+                if opts.acl_users.len() >= 1024u64 {
+                    resp.encode_error(mut out, "ERR ACL user limit (1024) reached")
+                    return
+                }
+                opts.acl_users.push(move working)
+            }
         }
         resp.encode_ok(mut out)
     } else if sub == "DELUSER" {

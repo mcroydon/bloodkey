@@ -2,6 +2,29 @@
 /// powered by Blood's first-party zero-FFI `lua` package.
 namespace dispatch
 
+priv const MAX_SCRIPT_BYTES: u64 = 1_048_576u64 // 1 MB max Lua script source
+priv const MAX_CACHED_SCRIPTS: u64 = 4096u64
+
+priv fn lua_vm_limits() -> lua.Limits {
+    lua.Limits {
+        max_steps: 5_000_000u64
+        max_depth: 64u64
+        max_tables: 4096u64
+        max_mem_bytes: 16_777_216u64
+    }
+}
+
+priv fn lua_cmd_allowed_readonly(cmd: str) -> bool {
+    acl_cmd_in_category(cmd, "read")
+        || cmd == "PING" || cmd == "ECHO" || cmd == "TIME" || cmd == "RANDOMKEY"
+        || cmd == "HRANDFIELD" || cmd == "SRANDMEMBER" || cmd == "ZRANDMEMBER"
+        || cmd == "HSTRLEN" || cmd == "SINTERCARD" || cmd == "ZINTERCARD"
+        || cmd == "ZRANGEBYSCORE" || cmd == "ZREVRANGEBYSCORE" || cmd == "ZRANGEBYLEX"
+        || cmd == "ZREVRANGEBYLEX" || cmd == "ZLEXCOUNT" || cmd == "ZUNION" || cmd == "ZINTER" || cmd == "ZDIFF"
+        || cmd == "OBJECT" || cmd == "MEMORY" || cmd == "DUMP" || cmd == "EXPIRETIME" || cmd == "PEXPIRETIME"
+        || cmd == "HEXPIRETIME" || cmd == "HPEXPIRETIME" || cmd == "SUBSTR"
+}
+
 priv struct LuaExecCtx {
     st: store.Store
     sess: Session
@@ -233,12 +256,18 @@ priv layer ValkeyLuaHost(ctx: std.sync.Mutex<LuaExecCtx>): lua.Host needs { std.
 
         let reply_buf = std.bytes.Bytes.with_capacity(128u64)
         let blocked_err: Option<str> = ctx.with { mut c =>
-            if c.read_only && acl_cmd_in_category(cmd, "write") {
+            if c.read_only && !lua_cmd_allowed_readonly(cmd) {
                 return .Some("ERR Write commands are not allowed from read-only scripts.")
             }
             if c.options.acl_users.len() > 0u64 || c.sess.username != "default" {
                 if acl_check_permission(mut c.options, c.sess.username, cmd, cmd_args.view_of(), c.now_ms, true) is .Some(np) {
                     return .Some(np)
+                }
+            }
+            if c.options.maxmemory > 0u64 && is_memory_growing_command(cmd) {
+                let pol = store.parse_eviction_policy(c.options.maxmemory_policy) ?? store.EvictionPolicy.NoEviction
+                if !c.st.enforce_maxmemory(c.options.maxmemory, pol, c.now_ms) {
+                    return .Some("OOM command not allowed when used memory > 'maxmemory'.")
                 }
             }
             let saved_proto = c.sess.proto
@@ -264,16 +293,16 @@ priv layer ValkeyLuaHost(ctx: std.sync.Mutex<LuaExecCtx>): lua.Host needs { std.
 
 priv const LUA_VALKEY_PREAMBLE: str = "redis = { call = function(...) return __bk_call(...) end, pcall = function(...) return __bk_pcall(...) end, status_reply = function(m) return { ok = tostring(m) } end, error_reply = function(m) return { err = tostring(m) } end, sha1hex = function(s) return __bk_sha1hex(tostring(s)) end }; server = redis"
 
-priv fn eval_vm_under_host(
+priv fn eval_chunk_under_host(
     ctx: std.sync.Mutex<LuaExecCtx>,
     mut vm: lua.Vm,
     preamble: [u8],
-    src_bytes: [u8],
+    chunk: lua.Chunk,
 ) -> Result<lua.Value, str> needs { std.sys.Clock } {
     provide { ValkeyLuaHost(ctx) } {
         try {
             let _ = vm.eval_with_host(preamble)?
-            let res = vm.eval_with_host(src_bytes)?
+            let res = vm.run_with_host(chunk)?
             .Ok(move res)
         } catch {
             e => .Err("ERR Error running script: ${e}")
@@ -281,23 +310,18 @@ priv fn eval_vm_under_host(
     }
 }
 
-priv fn run_lua_script(
+priv fn run_lua_chunk(
     mut st: store.Store,
     mut sess: Session,
     mut opts: RuntimeOptions,
-    src_bytes: [u8],
+    chunk: lua.Chunk,
     keys: [std.bytes.Bytes],
     argv: [std.bytes.Bytes],
     read_only: bool,
     now_ms: i64,
     mut out: std.bytes.Bytes,
 ) needs { std.sys.Clock } {
-    let lim = lua.Limits {
-        max_steps: 5_000_000u64
-        max_depth: 64u64
-        max_tables: 4096u64
-        max_mem_bytes: 16_777_216u64
-    }
+    let lim = lua_vm_limits()
     let vm = try { lua.Vm.with_limits(lim)? } catch {
         e => { resp.encode_error(mut out, "ERR Error initializing Lua VM: ${e}"); return }
     }
@@ -348,7 +372,7 @@ priv fn run_lua_script(
     let preamble_b = std.bytes.Bytes.with_capacity(LUA_VALKEY_PREAMBLE.len())
     preamble_b.push_str(LUA_VALKEY_PREAMBLE)
 
-    let exec_res = eval_vm_under_host(ctx, mut vm, preamble_b.view_of(), src_bytes)
+    let exec_res = eval_chunk_under_host(ctx, mut vm, preamble_b.view_of(), chunk)
 
     let inner = std.sync.Mutex.into_inner(move ctx)
     st = move inner.st
@@ -381,7 +405,7 @@ priv fn handle_eval(
         return
     }
     let nk = nk_i.to_u64()
-    if 3u64 + nk > args.len() {
+    if nk > args.len() - 3u64 {
         resp.encode_error(mut out, "ERR Number of keys can't be greater than number of args")
         return
     }
@@ -390,19 +414,40 @@ priv fn handle_eval(
 
     if is_sha {
         let sha = ascii_lower_str(resp.bytes_to_str_lossy(args[1].view_of()))
+        if opts.script_chunks.get_cloned(sha.clone()) is .Some(chunk) {
+            run_lua_chunk(mut st, mut sess, mut opts, chunk, keys, argv, read_only, now_ms, mut out)
+            return
+        }
         let .Some(src_str) = opts.scripts.get_cloned(sha) else {
             resp.encode_error(mut out, "NOSCRIPT No matching script. Please use EVAL.")
             return
         }
         let sb = std.bytes.Bytes.with_capacity(src_str.len())
         sb.push_str(src_str)
-        run_lua_script(mut st, mut sess, mut opts, sb.view_of(), keys, argv, read_only, now_ms, mut out)
+        let chunk = try { lua.compile(sb.view_of(), lua_vm_limits())? } catch {
+            e => { resp.encode_error(mut out, "ERR Error compiling script: ${e}"); return }
+        }
+        run_lua_chunk(mut st, mut sess, mut opts, chunk, keys, argv, read_only, now_ms, mut out)
     } else {
-        // Cache script by SHA-1 automatically (matching Valkey EVAL behavior)
-        let sha = sha1_hex(args[1].view_of())
-        let src_str = resp.bytes_to_str_lossy(args[1].view_of())
-        let _ = opts.scripts.insert(move sha, move src_str)
-        run_lua_script(mut st, mut sess, mut opts, args[1].view_of(), keys, argv, read_only, now_ms, mut out)
+        let src_v = args[1].view_of()
+        if src_v.len() > MAX_SCRIPT_BYTES {
+            resp.encode_error(mut out, "ERR Lua script exceeds maximum size (1048576 bytes)")
+            return
+        }
+        let sha = sha1_hex(src_v)
+        if opts.script_chunks.get_cloned(sha.clone()) is .Some(cached_chunk) {
+            run_lua_chunk(mut st, mut sess, mut opts, cached_chunk, keys, argv, read_only, now_ms, mut out)
+            return
+        }
+        let chunk = try { lua.compile(src_v, lua_vm_limits())? } catch {
+            e => { resp.encode_error(mut out, "ERR Error compiling script: ${e}"); return }
+        }
+        if opts.scripts.len() < MAX_CACHED_SCRIPTS {
+            let src_str = resp.bytes_to_str_lossy(src_v)
+            let _ = opts.scripts.insert(sha.clone(), move src_str)
+            let _ = opts.script_chunks.insert(move sha, chunk.clone())
+        }
+        run_lua_chunk(mut st, mut sess, mut opts, chunk, keys, argv, read_only, now_ms, mut out)
     }
 }
 
@@ -415,17 +460,22 @@ priv fn handle_script(
     let sub = resp.bytes_to_ascii_upper(args[1].view_of())
     if sub == "LOAD" {
         if args.len() != 3u64 { err_arity(mut out, "script|load"); return }
-        // Validate syntax by compiling with lua.compile
-        let compiled_ok = try {
-            let _ = lua.compile(args[2].view_of())?
-            true
-        } catch {
-            e => { resp.encode_error(mut out, "ERR Error compiling script: ${e}"); false }
+        let src_v = args[2].view_of()
+        if src_v.len() > MAX_SCRIPT_BYTES {
+            resp.encode_error(mut out, "ERR Lua script exceeds maximum size (1048576 bytes)")
+            return
         }
-        if !compiled_ok { return }
-        let sha = sha1_hex(args[2].view_of())
-        let src_str = resp.bytes_to_str_lossy(args[2].view_of())
+        let chunk = try { lua.compile(src_v, lua_vm_limits())? } catch {
+            e => { resp.encode_error(mut out, "ERR Error compiling script: ${e}"); return }
+        }
+        let sha = sha1_hex(src_v)
+        if !opts.scripts.contains(sha) && opts.scripts.len() >= MAX_CACHED_SCRIPTS {
+            resp.encode_error(mut out, "ERR Script cache limit reached; run SCRIPT FLUSH")
+            return
+        }
+        let src_str = resp.bytes_to_str_lossy(src_v)
         let _ = opts.scripts.insert(sha.clone(), move src_str)
+        let _ = opts.script_chunks.insert(sha.clone(), move chunk)
         resp.encode_bulk_str(mut out, sha)
     } else if sub == "EXISTS" {
         if args.len() < 3u64 { err_arity(mut out, "script|exists"); return }
@@ -436,6 +486,7 @@ priv fn handle_script(
         }
     } else if sub == "FLUSH" {
         opts.scripts = std.Map.new()
+        opts.script_chunks = std.Map.new()
         resp.encode_ok(mut out)
     } else if sub == "DEBUG" {
         if args.len() != 3u64 { err_arity(mut out, "script|debug"); return }

@@ -94,21 +94,22 @@ Head-to-head single-core comparison against **Valkey 8.1.0** (`-O3 -flto`, `mall
 
 ### Multi-Core Scaling (`4` parallel `valkey-benchmark` processes × `16` conns = `64` conns, `P=64`, `16B`)
 
-| Workload | Valkey 8.1.0 (1t) | Valkey 8.1.0 (`--io-threads 4`) | `bloodkey 0.4.3` (`--shards 1`) | `bloodkey 0.4.3` (`--shards 4`) | `4s` vs Valkey 1t | `4s` vs Valkey 4io |
+| Workload | Valkey 8.1.0 (1t) | Valkey 8.1.0 (`--io-threads 4`) | `bloodkey 0.5.1` (`--shards 1`) | `bloodkey 0.5.1` (`--shards 4`) | Best vs Valkey 1t | Best vs Valkey 4io |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `PING_INLINE` | 2,375,451 | 2,362,184 | 10,946,824 | **11,552,399** | **4.86x** | **4.89x** |
-| `GET` (`r=100k`) | 2,158,247 | 2,172,751 | 3,000,313 | **5,828,653** | **2.70x** | **2.68x** |
-| `SET` (`r=100k`) | 1,519,178 | 1,415,429 | 2,663,721 | **5,231,805** | **3.44x** | **3.70x** |
-| `INCR` (`r=100k`) | 2,092,033 | 2,372,363 | 2,499,316 | **5,116,356** | **2.45x** | **2.16x** |
-| `SET` (hot key) | 1,651,174 | 1,917,090 | **7,142,611** | 6,627,659 | **4.01x** | **3.46x** |
-| `LPUSH` | 1,696,812 | 2,042,079 | **5,798,850** | 4,932,267 | **2.91x** | **2.42x** |
-| `ZADD` | 1,540,863 | 1,770,190 | **4,672,313** | 3,993,049 | **2.59x** | **2.26x** |
+| `PING_INLINE` | 2,345,426 | 2,646,387 | 11,315,199 | **11,597,356** | **4.94x** | **4.38x** |
+| `SET` (hot key) | 1,792,601 | 1,941,521 | **7,215,772** | 6,732,915 | **4.03x** | **3.72x** |
+| `GET` (`r=100k`) | 2,320,070 | 2,597,312 | 3,362,889 | **6,503,945** | **2.80x** | **2.50x** |
+| `SET` (`r=100k`) | 1,568,783 | 1,782,362 | 3,063,604 | **6,080,781** | **3.88x** | **3.41x** |
+| `LPUSH` | 1,691,246 | 2,066,393 | **6,035,607** | 5,053,141 | **3.57x** | **2.92x** |
+| `INCR` (`r=100k`) | 2,266,769 | 2,589,590 | 2,684,549 | **5,309,041** | **2.34x** | **2.05x** |
+| `ZADD` | 1,534,684 | 1,901,558 | **4,765,514** | 4,005,543 | **3.11x** | **2.51x** |
+| `HSET` (`r=100k`) | 1,484,119 | 1,847,185 | **3,041,321** | 2,224,001 | **2.05x** | **1.65x** |
 
 ## Conformance & Security Testing
 
 - **Blood unit & integration suite:** `blood test` (35 workspace test suites, `0` lint findings via `blood lint`).
 - **Multi-core concurrency stress suite:** `tools/conformance/sharded_suite.py` (4/4 suites on `--shards 8`: 16-client cross-worker visibility, cross-bucket `MGET`/`MSET`/`DEL`/`KEYS`/`FLUSHDB`, 16-thread atomic pipelined `INCR`, and 12-thread mixed data-structure pipelines).
-- **Security & protocol probes:** `python3 tools/conformance/security_probe.py ./target/bloodkey` (28/28 probes: pipelining, 1-byte split-TCP framing, HTTP `POST`/`Host:` rejection, bulk/multibulk pre-auth DoS bounds, `NOAUTH`/`WRONGPASS`, `CONFIG SET dbfilename` traversal block, `i64::MAX` TTL & `SCAN COUNT` overflow guards, untrusted `RESTORE` OOM & huge-TTL rejection, linear glob ReDoS guard, `LCS` DP OOM guard, and `HELLO SETNAME` control-char validation).
+- **Security & protocol probes:** `python3 tools/conformance/security_probe.py ./target/bloodkey` (36/36 probes: pipelining, 1-byte split-TCP framing, HTTP `POST`/`Host:` rejection, bulk/multibulk pre-auth DoS bounds, `NOAUTH`/`WRONGPASS`, `CONFIG SET dbfilename` traversal block, `i64::MAX` TTL/`SCAN COUNT`/`XREAD BLOCK`/`XCLAIM IDLE` overflow guards, untrusted `RESTORE` OOM & huge-TTL rejection, linear glob ReDoS guard, `LCS` DP OOM guard, `HELLO SETNAME` control-char validation, ACL v2 multi-key/blocking/Pub/Sub enforcement, Lua 5.1 infinite-loop step budget & `EVAL_RO` fail-closed write guard, `GEOSEARCH` NaN/Inf rejection, and malformed `HYLL` rejection).
 - **`valkey-py` RESP2 & RESP3 suite (MIT):** `tools/conformance/valkey_py_suite.py` (38/38 suites covering all core types, Valkey 8/9 `HEXPIRE`, HyperLogLog, Geospatial, Streams & Consumer Groups + `XREAD BLOCK`, ACL v2, Sandboxed Lua 5.1 Scripting, Pub/Sub, Transactions, Blocking ops, `SLOWLOG`/`MONITOR`, `DUMP`/`RESTORE`, `maxmemory` eviction, `SIGHUP` reload, RDB v11, native BKDB0001, and AOF + `BGREWRITEAOF`).
 - **Upstream Valkey 8.1.0 Tcl suites (BSD-3-Clause, fetched out-of-tree):** `bash tools/conformance/run_valkey_tcl.sh ./target/bloodkey unit/bitfield unit/type/string unit/type/zset ...` (`unit/bitfield` 18/18, `unit/type/zset` 96/97 non-blocking, `unit/type/string` 83/85).
 

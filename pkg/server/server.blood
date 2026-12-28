@@ -325,6 +325,18 @@ priv fn process_slot_rx(
                     broadcast_monitor(mut slots, sidx, db_num, args.view_of(), mut poller)
                 }
 
+                // Unified ACL v2 enforcement gate covering MONITOR, Pub/Sub, Blocking ops, Persistence, and standard dispatch
+                if slots[sidx].session.authed
+                    && (opts.acl_users.len() > 0u64 || slots[sidx].session.username != "default")
+                    && cmd != "AUTH" && cmd != "HELLO" && cmd != "QUIT" && cmd != "RESET"
+                {
+                    if dispatch.acl_check_permission(mut opts, slots[sidx].session.username, cmd, args.view_of(), now_ms, true) is .Some(noperm) {
+                        resp.encode_error(mut slots[sidx].tx, noperm)
+                        processed = processed + 1u32
+                        continue
+                    }
+                }
+
                 // MONITOR command
                 if cmd == "MONITOR" && slots[sidx].session.authed && !slots[sidx].session.in_multi && !slots[sidx].session.is_subscribed() {
                     if args.len() != 1u64 {

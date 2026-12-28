@@ -528,7 +528,7 @@ priv fn handle_xpending(mut st: store.Store, sess: Session, args: [std.bytes.Byt
     let .Some(sb) = store.parse_stream_bound(args[i].view_of(), false) else { err_syntax(mut out); return }
     let .Some(eb) = store.parse_stream_bound(args[i + 1u64].view_of(), true) else { err_syntax(mut out); return }
     let .Some(cv) = resp.parse_i64_strict(args[i + 2u64].view_of()) else { err_not_int(mut out); return }
-    let count: u64 = if cv <= 0i64 { 0u64 } else { cv.to_u64() }
+    let count: u64 = if cv <= 0i64 { 0u64 } else if cv > 100_000i64 { 100_000u64 } else { cv.to_u64() }
     let cfilter: Option<std.bytes.Bytes> = if i + 3u64 < args.len() { .Some(args[i + 3u64].clone()) } else { .None }
     match st.xpending_range(sess.db, key, group_name, sb, eb, count, min_idle_ms, cfilter, now_ms) {
         .WrongType => err_wrongtype(mut out)
@@ -562,10 +562,13 @@ priv fn handle_xclaim(mut st: store.Store, sess: Session, args: [std.bytes.Bytes
         else if resp.bytes_eq_ascii_ci(tok, "FORCE") { force = true; i = i + 1u64 }
         else if resp.bytes_eq_ascii_ci(tok, "IDLE") && i + 1u64 < args.len() {
             let .Some(v) = resp.parse_i64_strict(args[i + 1u64].view_of()) else { err_not_int(mut out); return }
-            ov_deliv = .Some(now_ms - v)
+            if v < 0i64 { resp.encode_error(mut out, "ERR IDLE option value must be >= 0"); return }
+            let clamped = if v > now_ms { now_ms } else { v }
+            ov_deliv = .Some(now_ms - clamped)
             i = i + 2u64
         } else if resp.bytes_eq_ascii_ci(tok, "TIME") && i + 1u64 < args.len() {
             let .Some(v) = resp.parse_i64_strict(args[i + 1u64].view_of()) else { err_not_int(mut out); return }
+            if v < 0i64 { resp.encode_error(mut out, "ERR TIME option value must be >= 0"); return }
             ov_deliv = .Some(v)
             i = i + 2u64
         } else if resp.bytes_eq_ascii_ci(tok, "RETRYCOUNT") && i + 1u64 < args.len() {
@@ -620,7 +623,7 @@ priv fn handle_xautoclaim(mut st: store.Store, sess: Session, args: [std.bytes.B
         if resp.bytes_eq_ascii_ci(args[i].view_of(), "COUNT") && i + 1u64 < args.len() {
             let .Some(cv) = resp.parse_i64_strict(args[i + 1u64].view_of()) else { err_not_int(mut out); return }
             if cv <= 0i64 { resp.encode_error(mut out, "ERR COUNT must be > 0"); return }
-            count = cv.to_u64()
+            count = if cv > 100_000i64 { 100_000u64 } else { cv.to_u64() }
             i = i + 2u64
         } else if resp.bytes_eq_ascii_ci(args[i].view_of(), "JUSTID") {
             justid = true

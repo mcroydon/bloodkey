@@ -721,7 +721,7 @@ pub fn Store.object_encoding(mut s: Store, db_idx: u64, key: Key, now_ms: i64) -
             }
         }
         .Hash { obj } => {
-            if obj.fields.len() <= 128u64 { .Some("listpack") } else { .Some("hashtable") }
+            if (obj.small.len() + obj.fields.len()) <= 128u64 { .Some("listpack") } else { .Some("hashtable") }
         }
         .List { obj } => {
             if obj.items.len() <= 128u64 { .Some("listpack") } else { .Some("quicklist") }
@@ -747,6 +747,9 @@ pub fn Store.memory_usage(mut s: Store, db_idx: u64, key: Key, now_ms: i64) -> O
         }
         .Hash { obj } => {
             total = total + 64u64
+            for p in obj.small {
+                total = total + p.0.len() + p.1.len() + 24u64
+            }
             for e in obj.fields.entries() {
                 total = total + e.0.raw.len() + e.1.len() + 32u64
             }

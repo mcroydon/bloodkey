@@ -240,6 +240,64 @@ def run_probes(binary: str) -> int:
         r_badname = send_raw(port, resp_cmd(b"HELLO", b"3", b"SETNAME", b"bad name\r\n"))
         check("HELLO 3 SETNAME rejects whitespace/control chars", r_badname.startswith(b"-ERR"), repr(r_badname))
 
+        # 14i. ACL v2 multi-key bypass blocked (MGET/MSET/DEL/RENAME/XREAD)
+        send_raw(port, resp_cmd(b"SET", b"secret:k", b"topsecret") + resp_cmd(b"SET", b"bob:k", b"ok"))
+        send_raw(port, resp_cmd(b"ACL", b"SETUSER", b"bob", b"on", b">pw", b"~bob:*", b"&bob:*", b"+@all"))
+        r_mk = send_raw(
+            port,
+            resp_cmd(b"AUTH", b"bob", b"pw")
+            + resp_cmd(b"MGET", b"bob:k", b"secret:k")
+            + resp_cmd(b"MSET", b"bob:k", b"1", b"secret:k", b"pwn")
+            + resp_cmd(b"DEL", b"bob:k", b"secret:k")
+            + resp_cmd(b"RENAME", b"bob:k", b"secret:k")
+            + resp_cmd(b"XREAD", b"STREAMS", b"bob:s", b"secret:s", b"0", b"0"),
+        )
+        check("ACL v2 multi-key bypass blocked (MGET/MSET/DEL/RENAME/XREAD)", r_mk.count(b"-NOPERM") == 5, repr(r_mk))
+
+        # 14j. ACL v2 blocking & Pub/Sub channel bypass blocked
+        r_bp = send_raw(
+            port,
+            resp_cmd(b"AUTH", b"bob", b"pw")
+            + resp_cmd(b"BLPOP", b"secret:q", b"1")
+            + resp_cmd(b"XREAD", b"BLOCK", b"100", b"STREAMS", b"secret:s", b"$")
+            + resp_cmd(b"PUBLISH", b"secret:ch", b"hi"),
+        )
+        check("ACL v2 blocking & Pub/Sub bypass blocked", r_bp.count(b"-NOPERM") == 3, repr(r_bp))
+        send_raw(port, resp_cmd(b"ACL", b"DELUSER", b"bob"))
+
+        # 14k. Lua 5.1 infinite loop terminated cleanly by VM step budget
+        r_loop = send_raw(port, resp_cmd(b"EVAL", b"while true do end", b"0"))
+        check("Lua 5.1 infinite loop killed by VM step budget", r_loop.startswith(b"-ERR"), repr(r_loop))
+
+        # 14l. Lua 5.1 EVAL_RO fail-closed write/admin guard
+        r_ro1 = send_raw(port, resp_cmd(b"EVAL_RO", b"return redis.call('GETDEL', 'secret:k')", b"0"))
+        r_ro2 = send_raw(port, resp_cmd(b"EVAL_RO", b"return redis.call('ACL', 'USERS')", b"0"))
+        check("Lua 5.1 EVAL_RO blocks GETDEL & ACL", r_ro1.startswith(b"-ERR") and r_ro2.startswith(b"-ERR"), repr((r_ro1, r_ro2)))
+
+        # 14m. Lua 5.1 oversized script (>1MB) & huge numkeys rejected
+        r_bigs = send_raw(port, resp_cmd(b"EVAL", b"return 1 --" + b"a" * 1_100_000, b"0"))
+        r_nk = send_raw(port, resp_cmd(b"EVAL", b"return 1", i64_max))
+        check("Lua 5.1 oversized script & huge numkeys rejected", r_bigs.startswith(b"-ERR") and r_nk.startswith(b"-ERR"), repr((r_bigs, r_nk)))
+
+        # 14n. XREAD BLOCK i64::MAX & XCLAIM IDLE i64::MIN overflow guarded
+        send_raw(port, resp_cmd(b"XADD", b"s:ov", b"1-1", b"a", b"1") + resp_cmd(b"XGROUP", b"CREATE", b"s:ov", b"g", b"0"))
+        r_xov1 = send_raw(port, resp_cmd(b"XCLAIM", b"s:ov", b"g", b"c1", b"0", b"1-1", b"IDLE", b"-9223372036854775808"))
+        with socket.create_connection(("127.0.0.1", port), timeout=1.0) as s:
+            s.sendall(resp_cmd(b"XREAD", b"BLOCK", i64_max, b"STREAMS", b"s:ov", b"$"))
+            time.sleep(0.03)
+        check("XREAD BLOCK i64::MAX & XCLAIM IDLE overflow guarded", r_xov1.startswith(b"-ERR") and send_raw(port, resp_cmd(b"PING")) == b"+PONG\r\n", repr(r_xov1))
+
+        # 14o. GEOSEARCH BYRADIUS NaN/Inf & BYBOX NaN rejected
+        r_g1 = send_raw(port, resp_cmd(b"GEOSEARCH", b"geo:x", b"FROMLONLAT", b"0", b"0", b"BYRADIUS", b"nan", b"km"))
+        r_g2 = send_raw(port, resp_cmd(b"GEOSEARCH", b"geo:x", b"FROMLONLAT", b"0", b"0", b"BYRADIUS", b"inf", b"km"))
+        r_g3 = send_raw(port, resp_cmd(b"GEOSEARCH", b"geo:x", b"FROMLONLAT", b"0", b"0", b"BYBOX", b"nan", b"10", b"km"))
+        check("GEOSEARCH NaN/Inf radius & box rejected", r_g1.startswith(b"-ERR") and r_g2.startswith(b"-ERR") and r_g3.startswith(b"-ERR"), repr((r_g1, r_g2, r_g3)))
+
+        # 14p. Malformed HYLL payload rejected cleanly
+        send_raw(port, resp_cmd(b"SET", b"bad:hll", b"HYLL\x00short"))
+        r_hll = send_raw(port, resp_cmd(b"PFCOUNT", b"bad:hll"))
+        check("Malformed HYLL string rejected cleanly", r_hll.startswith(b"-WRONGTYPE"), repr(r_hll))
+
         # 15. Process health check (zero traps)
         check("Server alive after all probes", proc.poll() is None and auth_proc.poll() is None)
 

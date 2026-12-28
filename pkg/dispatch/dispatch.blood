@@ -120,6 +120,10 @@ pub fn execute_with_mutation(
                 let qname = resp.bytes_to_ascii_upper(qcmd[0].view_of())
                 if qname == "UNWATCH" {
                     resp.encode_ok(mut out)
+                } else if (options.acl_users.len() > 0u64 || sess.username != "default")
+                    && (acl_check_permission(mut options, sess.username, qname, qcmd.view_of(), now_ms, true) is .Some(np))
+                {
+                    resp.encode_error(mut out, np)
                 } else {
                     execute_direct(mut st, mut sess, mut options, qname, qcmd.view_of(), now_ms, mut out)
                     if is_waking_command(qname) {

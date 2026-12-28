@@ -171,7 +171,8 @@ pub fn Store.fast_push_one(
     }
 }
 
-/// Fast single-field `HSET key field val` (1 hash probe instead of 3, skips empty expires map!).
+/// Zero-alloc single-field `HSET key field val` using inline small-hash buffer (`<= 16` fields)
+/// for zero `malloc`/`free` overwrites under both single-core and multi-core workloads!
 pub fn Store.fast_hset_one(
     mut s: Store,
     db_idx: u64,
@@ -181,8 +182,6 @@ pub fn Store.fast_hset_one(
     now_ms: i64,
 ) -> HashIntOutcome {
     let existing = lookup_live_bytes(mut s, db_idx, key_bytes, now_ms)
-    let val = std.bytes.Bytes.with_capacity(val_bytes.len())
-    val.push_bytes(val_bytes)
     if existing is .Some(idx) {
         if !(s.dbs[db_idx].slots[idx].val is .Hash { .. }) { return .WrongType }
         let old = std.mem.replace(mut s.dbs[db_idx].slots[idx].val, .String { data: std.bytes.Bytes.new() })
@@ -190,24 +189,59 @@ pub fn Store.fast_hset_one(
             .Hash { obj } => move obj
             _ => HashObj.new()
         }
-        let fk = Key.from_slice(field_bytes)
-        let expired = if h.expires.len() > 0u64 { hash_prune_field(mut h, fk, now_ms) } else { false }
-        let len_before = h.fields.len()
-        let _ = h.fields.insert(move fk, move val)
-        let added: i64 = if expired || h.fields.len() > len_before { 1i64 } else { 0i64 }
+        let added: i64 = if h.fields.len() == 0u64 && h.expires.len() == 0u64 {
+            // Inline small-hash fast path: linear scan in L1 cache, in-place Bytes reuse (ZERO alloc on overwrite!)
+            let found_i: Option<u64> = for si in 0u64..h.small.len() {
+                if bytes_eq_slice(h.small[si].0.view_of(), field_bytes) {
+                    break .Some(si)
+                }
+            } else {
+                .None
+            }
+            if found_i is .Some(si) {
+                h.small[si].1.clear()
+                h.small[si].1.push_bytes(val_bytes)
+                0i64
+            } else if h.small.len() < HASH_SMALL_MAX {
+                let fb = std.bytes.Bytes.with_capacity(field_bytes.len())
+                fb.push_bytes(field_bytes)
+                let vb = std.bytes.Bytes.with_capacity(val_bytes.len())
+                vb.push_bytes(val_bytes)
+                h.small.push((move fb, move vb))
+                1i64
+            } else {
+                hash_promote(mut h)
+                let val = std.bytes.Bytes.with_capacity(val_bytes.len())
+                val.push_bytes(val_bytes)
+                let _ = h.fields.insert(Key.from_slice(field_bytes), move val)
+                1i64
+            }
+        } else {
+            let val = std.bytes.Bytes.with_capacity(val_bytes.len())
+            val.push_bytes(val_bytes)
+            let fk = Key.from_slice(field_bytes)
+            let expired = if h.expires.len() > 0u64 { hash_prune_field(mut h, fk, now_ms) } else { false }
+            let len_before = h.fields.len()
+            let _ = h.fields.insert(move fk, move val)
+            if expired || h.fields.len() > len_before { 1i64 } else { 0i64 }
+        }
         s.dbs[db_idx].slots[idx].val = .Hash { obj: move h }
         s.dbs[db_idx].slots[idx].version = next_version(mut s)
         s.dbs[db_idx].slots[idx].lru_ms = now_ms
         .Ok { value: added }
     } else {
         let h = HashObj.new()
-        let _ = h.fields.insert(Key.from_slice(field_bytes), move val)
+        let fb = std.bytes.Bytes.with_capacity(field_bytes.len())
+        fb.push_bytes(field_bytes)
+        let vb = std.bytes.Bytes.with_capacity(val_bytes.len())
+        vb.push_bytes(val_bytes)
+        h.small.push((move fb, move vb))
         let _ = insert_new_slot(mut s, db_idx, Key.from_slice(key_bytes), .Hash { obj: move h }, false, 0i64, now_ms)
         .Ok { value: 1i64 }
     }
 }
 
-/// Fast single-field `HGET key field` writing RESP bulk string directly into `out`.
+/// Zero-alloc single-field `HGET key field` writing RESP bulk string directly into `out`.
 /// Returns `0` = Miss, `1` = Hit, `2` = WrongType.
 pub fn Store.fast_hget_into(
     mut s: Store,
@@ -221,7 +255,6 @@ pub fn Store.fast_hget_into(
         return 0u8
     }
     if !(s.dbs[db_idx].slots[idx].val is .Hash { .. }) { return 2u8 }
-    let fk = Key.from_slice(field_bytes)
     let has_exp = match s.dbs[db_idx].slots[idx].val {
         .Hash { obj } => obj.expires.len() > 0u64
         _ => false
@@ -243,6 +276,21 @@ pub fn Store.fast_hget_into(
     }
     match s.dbs[db_idx].slots[idx].val {
         .Hash { obj } => {
+            if obj.small.len() > 0u64 {
+                for pair in obj.small {
+                    if bytes_eq_slice(pair.0.view_of(), field_bytes) {
+                        let v = pair.1.view_of()
+                        out.push_byte(36u8)
+                        out.push_u64(v.len())
+                        out.push_str("\r\n")
+                        out.push_bytes(v)
+                        out.push_str("\r\n")
+                        return 1u8
+                    }
+                }
+                return 0u8
+            }
+            let fk = Key.from_slice(field_bytes)
             if obj.fields.get_cloned(fk) is .Some(b) {
                 let v = b.view_of()
                 out.push_byte(36u8)

@@ -5,6 +5,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.5.1] — 2026-12-27
+
+Post-`v0.5.0` deep security & performance hardening release across the full 215-command API surface.
+
+### Security
+- **ACL v2 multi-key, channel, blocking, & `EXEC` enforcement (`pkg/dispatch/acl.blood`, `pkg/dispatch/dispatch.blood`, `pkg/server/server.blood`)**:
+  - Added full multi-key extraction (`acl_check_all_keys`) covering `MGET`, `MSET`/`MSETNX`, `DEL`/`UNLINK`/`EXISTS`/`TOUCH`, `RENAME`/`COPY`, `LMOVE`/`BLMOVE`/`BRPOPLPUSH`, `BLPOP`/`BRPOP`/`BZPOP*`/`BLMPOP`/`BZMPOP`, `SMOVE`/`SINTER*`/`SUNION*`/`SDIFF*`, `ZUNION*`/`ZINTER*`/`ZDIFF*`/`ZRANGESTORE`, `BITOP`, `PFCOUNT`/`PFMERGE`, `GEOSEARCHSTORE`, `XREAD`/`XREADGROUP`, `EVAL*`, and `WATCH`.
+  - Added unified server-level ACL gate covering `MONITOR`, Pub/Sub (`&channel` pattern enforcement on `PUBLISH`/`SUBSCRIBE`/`PSUBSCRIBE`), blocking ops, and persistence commands, plus `EXEC`-time re-verification to prevent TOCTOU bypasses and a `1024` user cap on `ACL SETUSER`.
+- **Lua 5.1 sandbox hardening (`pkg/dispatch/script_cmds.blood`)**: Replaced `EVAL_RO`/`EVALSHA_RO` denylist with a fail-closed read-only command allowlist (blocking `GETDEL`, `ACL`, `CONFIG`, `SCRIPT`, etc.), enforced `maxmemory` inside `redis.call`, capped script size at `1 MB` and cached scripts at `4096`, and guarded `numkeys` arithmetic against wrap.
+- **Streams & Geospatial bounds (`pkg/server/blocking.blood`, `pkg/dispatch/stream_cmds.blood`, `pkg/dispatch/geo_cmds.blood`)**: Clamped `XREAD BLOCK` / `BLPOP` deadlines against `i64` overflow, guarded `XCLAIM IDLE` against `i64::MIN` subtraction traps, capped `XPENDING`/`XAUTOCLAIM` `COUNT <= 100_000`, and rejected `NaN`/`Inf` radius & box dimensions in `GEOSEARCH`/`GEORADIUS*`.
+- **Security Probe Suite (`tools/conformance/security_probe.py`)**: Expanded from 28 to **36/36** passing adversarial probes.
+
+### Performance
+- **Zero-alloc inline small-hash buffer (`pkg/store/hash.blood`, `pkg/store/fast_ops.blood`)**: Added a Valkey-style inline `HashObj.small` (`<= 16` fields) buffer enabling zero-allocation in-place `HSET` overwrites and `HGET` lookups, pushing `HSET` (`-r 100000`) to **3.04M ops/sec** (**2.05x** Valkey 8.1.0), `PING_INLINE` to **11.60M ops/sec** (**4.94x** Valkey 8.1.0), `GET` (`r=100k`) to **6.50M ops/sec** (**2.80x** Valkey), and `SET` (`r=100k`) to **6.08M ops/sec** (**3.88x** Valkey).
+- **Pre-compiled Lua 5.1 bytecode cache (`pkg/dispatch/meta.blood`, `pkg/dispatch/script_cmds.blood`)**: Cached compiled `lua.Chunk` objects in `RuntimeOptions.script_chunks` so `EVALSHA` executes directly via `vm.run_with_host` without re-lexing or re-parsing.
+
 ## [0.5.0] — 2026-12-27
 
 Phase 5 release: Extended Valkey API Surface — **HyperLogLog**, **Geospatial (10/10, 100%)**, **Streams & Consumer Groups (15/15, 100%)**, **ACL v2**, and **Sandboxed Lua 5.1 Scripting** powered by Blood's first-party zero-FFI `lua` package, reaching **`215 / 243` (88.5%) top-level Valkey 8.1 parity** with **11 command groups at 100%**.
