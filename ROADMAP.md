@@ -67,3 +67,9 @@
 - Production soak testing & 1.0 stability guarantee
 - mTLS client-certificate authentication (`--tls-auth-clients`) once Blood's `pkg/tls` exposes server-side `CertificateRequest` verification
 - Cluster TLS bus & multi-shard cluster mode
+
+## Blood Edge Workers State Layer (`bloodkey` + `petard` + `bloodbal`)
+`bloodkey` is planned as the high-speed state, KV, cache, and event layer for a lightweight, pure-Blood **Cloudflare Workers-style** platform:
+- **Workers KV & Cache backend for [`petard`](https://github.com/mcroydon/petard)**: First-class RESP2/3 backing for `petard`'s capability-gated `KV_GET` / `KV_SET` hypercalls, with per-worker namespace prefixes, ACL v2 key-pattern isolation, and millisecond TTLs.
+- **Event & Stream triggers**: Fan out `bloodkey` Streams (`XADD`/`XREADGROUP`) and Pub/Sub messages directly into sub-millisecond `petard` Blood/Wasm/Lua worker invocations.
+- **Distributed edge counters for [`bloodbal`](https://github.com/mcroydon/bloodbal)**: Atomic rate-limit buckets, sliding-window quotas, and live routing metadata shared across `bloodbal` ingress workers.
