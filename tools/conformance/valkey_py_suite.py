@@ -618,8 +618,10 @@ def make_ephemeral_tls_certs(tmpdir: str) -> tuple[str, str, str]:
         )
     subprocess.check_call(
         [
-            "openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
-            "-nodes", "-keyout", ca_key, "-out", ca_crt, "-days", "2",
+            "openssl", "req", "-x509", "-newkey", "ec",
+            "-pkeyopt", "ec_paramgen_curve:prime256v1",
+            "-pkeyopt", "ec_param_enc:named_curve",
+            "-sha256", "-nodes", "-keyout", ca_key, "-out", ca_crt, "-days", "2",
             "-subj", "/CN=bloodkey-test-ca",
             "-addext", "basicConstraints=critical,CA:TRUE",
             "-addext", "keyUsage=critical,keyCertSign,cRLSign",
@@ -629,15 +631,17 @@ def make_ephemeral_tls_certs(tmpdir: str) -> tuple[str, str, str]:
     )
     subprocess.check_call(
         [
-            "openssl", "req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
-            "-nodes", "-keyout", srv_key, "-out", srv_csr,
+            "openssl", "req", "-newkey", "ec",
+            "-pkeyopt", "ec_paramgen_curve:prime256v1",
+            "-pkeyopt", "ec_param_enc:named_curve",
+            "-sha256", "-nodes", "-keyout", srv_key, "-out", srv_csr,
             "-subj", "/CN=localhost",
         ],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
     subprocess.check_call(
         [
-            "openssl", "x509", "-req", "-in", srv_csr, "-CA", ca_crt, "-CAkey", ca_key,
+            "openssl", "x509", "-req", "-sha256", "-in", srv_csr, "-CA", ca_crt, "-CAkey", ca_key,
             "-CAcreateserial", "-out", srv_crt, "-days", "2", "-extfile", ext_cfg,
         ],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,

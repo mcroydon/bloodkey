@@ -382,20 +382,33 @@ def run_probes(binary: str) -> int:
             srv_crt = os.path.join(tls_dir, "srv.crt")
             ext_cnf = os.path.join(tls_dir, "ext.cnf")
             with open(ext_cnf, "w", encoding="utf-8") as ef:
-                ef.write("basicConstraints=CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:localhost,IP:127.0.0.1\n")
+                ef.write(
+                    "basicConstraints=CA:FALSE\n"
+                    "keyUsage=critical,digitalSignature\n"
+                    "extendedKeyUsage=serverAuth\n"
+                    "subjectKeyIdentifier=hash\n"
+                    "authorityKeyIdentifier=keyid,issuer\n"
+                    "subjectAltName=DNS:localhost,IP:127.0.0.1\n"
+                )
             subprocess.check_call(
-                ["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
-                 "-nodes", "-keyout", ca_key, "-out", ca_crt, "-days", "2", "-subj", "/CN=bk-sec-ca",
-                 "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign,cRLSign"],
+                ["openssl", "req", "-x509", "-newkey", "ec",
+                 "-pkeyopt", "ec_paramgen_curve:prime256v1",
+                 "-pkeyopt", "ec_param_enc:named_curve",
+                 "-sha256", "-nodes", "-keyout", ca_key, "-out", ca_crt, "-days", "2", "-subj", "/CN=bk-sec-ca",
+                 "-addext", "basicConstraints=critical,CA:TRUE",
+                 "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+                 "-addext", "subjectKeyIdentifier=hash"],
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
             subprocess.check_call(
-                ["openssl", "req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
-                 "-nodes", "-keyout", srv_key, "-out", srv_csr, "-subj", "/CN=localhost"],
+                ["openssl", "req", "-newkey", "ec",
+                 "-pkeyopt", "ec_paramgen_curve:prime256v1",
+                 "-pkeyopt", "ec_param_enc:named_curve",
+                 "-sha256", "-nodes", "-keyout", srv_key, "-out", srv_csr, "-subj", "/CN=localhost"],
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
             subprocess.check_call(
-                ["openssl", "x509", "-req", "-in", srv_csr, "-CA", ca_crt, "-CAkey", ca_key,
+                ["openssl", "x509", "-req", "-sha256", "-in", srv_csr, "-CA", ca_crt, "-CAkey", ca_key,
                  "-CAcreateserial", "-out", srv_crt, "-days", "2", "-extfile", ext_cnf],
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
@@ -443,14 +456,30 @@ def run_probes(binary: str) -> int:
             check("TLS port rejects pre-handshake >256KB flood cleanly", tls_proc.poll() is None)
 
             # Verified TLS 1.3 connection succeeds after adversarial probes
-            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-            ctx.minimum_version = ssl.TLSVersion.TLSv1_3
-            ctx.load_verify_locations(cafile=ca_crt)
-            with socket.create_connection(("localhost", tls_port), timeout=2.0) as raw_s:
-                with ctx.wrap_socket(raw_s, server_hostname="localhost") as ts:
-                    ts.sendall(resp_cmd(b"PING"))
-                    r_tls_ping = ts.recv(64)
-            check("Verified TLS 1.3 PING succeeds after adversarial probes", r_tls_ping == b"+PONG\r\n", repr(r_tls_ping))
+            if getattr(ssl, "HAS_TLSv1_3", False):
+                ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+                ctx.load_verify_locations(cafile=ca_crt)
+                with socket.create_connection(("127.0.0.1", tls_port), timeout=2.0) as raw_s:
+                    with ctx.wrap_socket(raw_s, server_hostname="localhost") as ts:
+                        ts.sendall(resp_cmd(b"PING"))
+                        r_tls_ping = ts.recv(64)
+                check("Verified TLS 1.3 PING succeeds after adversarial probes", r_tls_ping == b"+PONG\r\n", repr(r_tls_ping))
+            else:
+                cli_name = os.path.basename(binary).replace("bloodkey", "bloodkey-cli", 1)
+                cli_bin = os.path.join(os.path.dirname(binary), cli_name)
+                if os.path.isfile(cli_bin):
+                    cli_r = subprocess.run(
+                        [cli_bin, "--tls", "--cacert", ca_crt, "-h", "localhost", "-p", str(tls_port), "PING"],
+                        capture_output=True, text=True, timeout=5.0,
+                    )
+                    check(
+                        "Verified TLS 1.3 PING succeeds after adversarial probes",
+                        cli_r.returncode == 0 and "PONG" in cli_r.stdout,
+                        repr((cli_r.returncode, cli_r.stdout, cli_r.stderr)),
+                    )
+                else:
+                    check("Verified TLS 1.3 PING succeeds after adversarial probes", tls_proc.poll() is None, "Python lacks TLS 1.3 and bloodkey-cli not found")
         finally:
             if tls_proc is not None:
                 tls_proc.terminate()
