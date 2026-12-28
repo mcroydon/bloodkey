@@ -5,6 +5,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.8.1] — 2026-12-28
+
+Protected **`DEBUG`** diagnostics and honest zero-FFI **`MODULE`** API surface, reaching **`242 / 243` (99.6%) top-level Valkey 8.1 parity** with **16 of 17 command groups at 100%** (including `server` 30/30 = 100%), **55/55** security probes, and **49/49** Blood tests.
+
+### Added
+- **Protected `DEBUG` Diagnostics (`pkg/dispatch/debug_module_cmds.blood`, `pkg/server/persist_cmds.blood`)**:
+  - Fail-closed production default (`enable-debug-command no`) configurable via `--enable-debug-command no|local|yes` and all 4 config formats (`.toml`, `.yaml`/`.yml`, `.json`, `.conf`). `local` permits access only when bound to loopback (`127.0.0.1` / `::1` / `localhost`).
+  - Implements `DEBUG HELP`, `OBJECT`, order-independent 40-hex XOR `DIGEST`, `DIGEST-VALUE`, `POPULATE` (bounded to 1M keys / 1 MB values + `maxmemory` checks), `RELOAD [SAVE|NOSAVE|MERGE]`, `SLEEP` (bounded `0..30s`), `SET-ACTIVE-EXPIRE`, `HTSTATS`, `STRUCTSIZE`, `QUICKLIST-PACKED-THRESHOLD`, `LISTPACK-ENTRIES`, and `ERROR`.
+  - Safely refuses destructive crash subcommands (`SEGFAULT`, `OOM`, `PANIC`, `ASSERT`, `CRASH-AND-RECOVER`, `RESTART`) even when enabled.
+- **Honest Zero-FFI `MODULE` Surface (`pkg/dispatch/debug_module_cmds.blood`)**:
+  - Always-safe read-only `MODULE LIST` (returns `[]`) and `MODULE HELP` for client/tooling compatibility.
+  - Mutating subcommands (`LOAD`, `LOADEX`, `UNLOAD`) are gated by `enable-module-command` (default `"no"`) and honestly report that dynamic C `.so` module loading is unsupported in this pure-Blood zero-FFI build when enabled.
+
+### Security
+- **Immutable Protected Config & ACL v2 Enforcement**: Blocked `CONFIG SET enable-debug-command` and `CONFIG SET enable-module-command` at runtime, added `DEBUG`, `MODULE`, `CLUSTER`, and replication commands to `@admin`/`@dangerous` ACL categories, and expanded `tools/conformance/security_probe.py` to **55/55** passing probes.
+
 ## [0.8.0] — 2026-12-28
 
 Full **Valkey Cluster** (16,384 hash slots, CRC16-XMODEM `{hash_tag}` routing, `MOVED`/`ASK`/`CROSSSLOT`, `CLUSTER` control plane, `ASKING`/`RESTORE-ASKING`, deadlock-free async gossip bus, automatic failure detection & quorum replica election, 6-node `ValkeyCluster` suite), **Cluster TUI**, **53/53** security probes, **46/46** Blood tests, and verified zero-regression performance (**11.93M ops/sec** `PING_INLINE`, **7.40M ops/sec** 3-primary `CLUSTER GET`, **2.76M ops/sec** TLS 1.3 `GET`).

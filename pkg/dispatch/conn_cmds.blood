@@ -308,6 +308,8 @@ priv fn handle_config(mut opts: RuntimeOptions, args: [std.bytes.Bytes], mut out
             ("tls-replication", if opts.tls_replication { "yes" } else { "no" })
             ("cluster-enabled", if opts.cluster_enabled { "yes" } else { "no" })
             ("cluster-node-timeout", "${opts.cluster_node_timeout_ms}")
+            ("enable-debug-command", opts.enable_debug_command.clone())
+            ("enable-module-command", opts.enable_module_command.clone())
         ]
         let compat_keys: [str; 17] = [
             "save", "appendonly", "activerehashing",
@@ -419,6 +421,10 @@ priv fn handle_config(mut opts: RuntimeOptions, args: [std.bytes.Bytes], mut out
                 opts.snapshot_format = sf
             } else if resp.bytes_eq_ascii_ci(k, "dbfilename") {
                 resp.encode_error(mut out, "ERR CONFIG SET 'dbfilename' is disabled (protected config)")
+                return
+            } else if resp.bytes_eq_ascii_ci(k, "enable-debug-command") || resp.bytes_eq_ascii_ci(k, "enable-module-command") {
+                let kn = resp.bytes_to_str_lossy(k)
+                resp.encode_error(mut out, "ERR CONFIG SET '${kn}' is disabled (immutable protected config)")
                 return
             } else if resp.bytes_eq_ascii_ci(k, "appendfsync") {
                 let fs = resp.bytes_to_str_lossy(v)

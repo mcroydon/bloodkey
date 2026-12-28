@@ -829,6 +829,10 @@ priv fn execute_extended(
         handle_commandlog(mut options, args, mut out)
     } else if cmd == "LOLWUT" {
         handle_lolwut(args, mut out)
+    } else if cmd == "DEBUG" {
+        handle_debug(mut st, mut options, sess, args, now_ms, mut out)
+    } else if cmd == "MODULE" {
+        handle_module(options, args, mut out)
     } else {
         return false
     }

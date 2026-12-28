@@ -47,12 +47,20 @@
 - Bidirectional live replication interop with real `valkey-server 8.1.0` (LZF/Intset/Listpack/Quicklist2 RDB v11/v12 decode)
 - Multi-node `TOPOLOGY` panel in `bloodkey --tui` and live multi-node CI test suite (`tools/conformance/multinode_suite.py`)
 
-## v0.8.0 — Valkey Cluster, Async Gossip, Quorum Failover & Cluster TUI ✅ (Current)
+## v0.8.0 — Valkey Cluster, Async Gossip, Quorum Failover & Cluster TUI ✅
 - Full 16,384 hash-slot Valkey Cluster (`CLUSTER`, `ASKING`, `RESTORE-ASKING`, CRC16-XMODEM `{hash_tag}`, `MOVED`/`ASK`/`CROSSSLOT`, `READONLY` replica reads, live zero-downtime slot migration)
 - Deadlock-free one-way async Cluster Bus gossip protocol (`port + 10000`), automatic `PFAIL`/`FAIL` detection, and quorum replica election & slot takeover
 - Cluster-aware `bloodkey --tui` (`CLUSTER PRIMARY`/`CLUSTER REPLICA` badges + live slot health) and 6-node `ValkeyCluster` CI suite (`tools/conformance/cluster_suite.py`)
 - Security & performance pass (**53/53** security probes, **11.93M** standalone `PING_INLINE`, **2.76M** TLS 1.3 `GET`, **7.40M** 3-primary `CLUSTER GET`)
 
-## Next
+## v0.8.1 — Protected `DEBUG` & Honest Zero-FFI `MODULE` (`242 / 243` = 99.6%) ✅ (Current)
+- Fail-closed `DEBUG` diagnostics (`enable-debug-command no|local|yes`, default `no`; `OBJECT`, order-independent `DIGEST`/`DIGEST-VALUE`, bounded `POPULATE`/`SLEEP`, `RELOAD`, `SET-ACTIVE-EXPIRE`, `HTSTATS`, `STRUCTSIZE`; crash triggers safely refused)
+- Honest zero-FFI `MODULE` API surface (`MODULE LIST` → `[]`, `MODULE HELP`, gated `LOAD`/`LOADEX`/`UNLOAD` via `enable-module-command`)
+- **16 of 17 Valkey 8.1 command groups at 100%** (`server` 30/30 = 100%), **55/55** security probes, **49/49** Blood tests
+
+## v0.9.0 — Valkey Sentinel (Next — 243 / 243 = 100% Valkey 8.1 Parity!)
+- Standalone `--sentinel` HA daemon (`SENTINEL` 25 subcommands, `__sentinel__:hello` Pub/Sub peer discovery, `SDOWN` → `ODOWN` quorum consensus, Raft-like leader election, automatic `REPLICAOF NO ONE` promotion & replica reconfiguration, `+switch-master` Pub/Sub notifications, `valkey-py` `Sentinel` client & 3-Sentinel failover CI suite)
+
+## Future
 - mTLS client-certificate authentication (`--tls-auth-clients`) once Blood's `pkg/tls` exposes server-side `CertificateRequest` verification
-- Valkey Sentinel (`SENTINEL`) / Cluster TLS bus & multi-shard cluster mode
+- Cluster TLS bus & multi-shard cluster mode

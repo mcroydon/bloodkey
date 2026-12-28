@@ -146,6 +146,8 @@ priv fn runtime_opts_from_config(cfg: config.Config) -> dispatch.RuntimeOptions 
         tls_ca_cert_file: cfg.tls_ca_cert_file.clone()
         cluster_enabled: cfg.cluster_enabled
         cluster_node_timeout_ms: cfg.cluster_node_timeout_ms
+        enable_debug_command: cfg.enable_debug_command.clone()
+        enable_module_command: cfg.enable_module_command.clone()
     }
 }
 
@@ -1310,7 +1312,9 @@ pub fn serve_bounded_with_ports(
             last_expire_ms = now_ms
             aof.fsync_policy = opts.appendfsync.clone()
             aof.maybe_tick_flush(now_ms)
-            let _ = st.active_expire_cycle(now_ms, 20u64)
+            if opts.debug_active_expire {
+                let _ = st.active_expire_cycle(now_ms, 20u64)
+            }
             let timeout_ms = (opts.timeout_secs * 1000u64).to_i64()
             for sidx in 0u64..slots.len() {
                 if !slots[sidx].active { continue }

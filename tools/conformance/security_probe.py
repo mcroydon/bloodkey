@@ -664,6 +664,94 @@ def run_probes(binary: str) -> int:
             except OSError:
                 pass
 
+        # 14ad. DEBUG & MODULE default-off in prod, immutable CONFIG SET, and ACL non-admin denial
+        r_dbg_off = send_raw(port, resp_cmd(b"DEBUG", b"HELP"))
+        r_mod_list = send_raw(port, resp_cmd(b"MODULE", b"LIST"))
+        r_mod_load_off = send_raw(port, resp_cmd(b"MODULE", b"LOAD", b"/tmp/fake.so"))
+        r_cfg_dbg = send_raw(port, resp_cmd(b"CONFIG", b"SET", b"enable-debug-command", b"yes"))
+        r_cfg_mod = send_raw(port, resp_cmd(b"CONFIG", b"SET", b"enable-module-command", b"yes"))
+        check(
+            "DEBUG & MODULE LOAD off by default, MODULE LIST works, and CONFIG SET escalation blocked",
+            r_dbg_off.startswith(b"-ERR DEBUG command not allowed")
+            and r_mod_list == b"*0\r\n"
+            and r_mod_load_off.startswith(b"-ERR MODULE LOAD/UNLOAD command not allowed")
+            and r_cfg_dbg.startswith(b"-ERR")
+            and r_cfg_mod.startswith(b"-ERR"),
+            repr((r_dbg_off, r_mod_list, r_mod_load_off, r_cfg_dbg, r_cfg_mod)),
+        )
+
+        # 14ae. Enabled DEBUG & MODULE hardening: crash commands refused, POPULATE/SLEEP bounded, RELOAD & ACL gated
+        dbg_dir = tempfile.mkdtemp(prefix="bk_sec_dbg_")
+        dbg_port = 16506
+        dbg_proc = subprocess.Popen(
+            [binary, "--port", str(dbg_port), "--dir", dbg_dir,
+             "--enable-debug-command", "local", "--enable-module-command", "yes"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        try:
+            wait_port(dbg_port)
+            r_sf = send_raw(dbg_port, resp_cmd(b"DEBUG", b"SEGFAULT"))
+            r_oom = send_raw(dbg_port, resp_cmd(b"DEBUG", b"OOM"))
+            r_pop_big = send_raw(dbg_port, resp_cmd(b"DEBUG", b"POPULATE", b"1000001"))
+            r_slp_big = send_raw(dbg_port, resp_cmd(b"DEBUG", b"SLEEP", b"999"))
+            r_slp_neg = send_raw(dbg_port, resp_cmd(b"DEBUG", b"SLEEP", b"-1"))
+            r_pop_ok = send_raw(dbg_port, resp_cmd(b"DEBUG", b"POPULATE", b"3", b"sec"))
+            r_dig1 = send_raw(dbg_port, resp_cmd(b"DEBUG", b"DIGEST"))
+            r_rel = send_raw(dbg_port, resp_cmd(b"DEBUG", b"RELOAD", b"SAVE"))
+            r_dig2 = send_raw(dbg_port, resp_cmd(b"DEBUG", b"DIGEST"))
+            r_ml_honest = send_raw(dbg_port, resp_cmd(b"MODULE", b"LOAD", b"test.so"))
+            # Non-admin ACL user must be denied DEBUG & MODULE even when enabled
+            r_acl_set = send_raw(dbg_port, resp_cmd(b"ACL", b"SETUSER", b"dbgreader", b"on", b">pw", b"+get", b"~*"))
+            with socket.create_connection(("127.0.0.1", dbg_port), timeout=2.0) as sd:
+                sd.sendall(
+                    resp_cmd(b"AUTH", b"dbgreader", b"pw")
+                    + resp_cmd(b"DEBUG", b"DIGEST")
+                    + resp_cmd(b"MODULE", b"LIST")
+                )
+                sd.settimeout(0.5)
+                r_acl_dm = b""
+                try:
+                    while True:
+                        ch = sd.recv(4096)
+                        if not ch:
+                            break
+                        r_acl_dm += ch
+                        if r_acl_dm.count(b"NOPERM") >= 2:
+                            break
+                except OSError:
+                    pass
+            check(
+                "DEBUG refuses crash triggers, bounds POPULATE/SLEEP, preserves RELOAD digest, honors ACL & MODULE zero-FFI",
+                r_sf.startswith(b"-ERR")
+                and r_oom.startswith(b"-ERR")
+                and r_pop_big.startswith(b"-ERR")
+                and r_slp_big.startswith(b"-ERR")
+                and r_slp_neg.startswith(b"-ERR")
+                and r_pop_ok == b"+OK\r\n"
+                and r_rel == b"+OK\r\n"
+                and r_dig1 == r_dig2 and len(r_dig1) == 43
+                and b"not supported in bloodkey" in r_ml_honest
+                and r_acl_set == b"+OK\r\n"
+                and r_acl_dm.count(b"-NOPERM") >= 2
+                and dbg_proc.poll() is None,
+                repr((r_sf, r_oom, r_pop_big, r_slp_big, r_pop_ok, r_rel, r_dig1, r_dig2, r_ml_honest, r_acl_dm)),
+            )
+        finally:
+            dbg_proc.terminate()
+            try:
+                dbg_proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                dbg_proc.kill()
+            for fn in os.listdir(dbg_dir):
+                try:
+                    os.remove(os.path.join(dbg_dir, fn))
+                except OSError:
+                    pass
+            try:
+                os.rmdir(dbg_dir)
+            except OSError:
+                pass
+
         # 15. Process health check (zero traps)
         check("Server alive after all probes", proc.poll() is None and auth_proc.poll() is None)
 

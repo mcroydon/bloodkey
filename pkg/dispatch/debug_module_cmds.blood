@@ -1,0 +1,398 @@
+/// Protected server diagnostics (`DEBUG`) and honest zero-FFI `MODULE` API surface.
+///
+/// Both commands follow Valkey's fail-closed production security defaults:
+/// - `enable-debug-command` defaults to `"no"` (off in production); `"local"` allows access
+///   only when bound to a loopback interface (`127.0.0.1`, `::1`, `localhost`); `"yes"` enables globally.
+/// - `MODULE LIST` and `MODULE HELP` are always safe read-only commands; mutating subcommands
+///   (`LOAD`, `LOADEX`, `UNLOAD`) are gated by `enable-module-command` (default `"no"`) and
+///   honestly report that dynamic C shared-library loading is unsupported in this pure-Blood zero-FFI build.
+namespace dispatch
+
+priv const DEBUG_POPULATE_MAX_COUNT: u64 = 1_000_000u64
+priv const DEBUG_POPULATE_MAX_SIZE: u64 = 1_048_576u64
+priv const DEBUG_SLEEP_MAX_SECS: f64 = 30.0
+
+/// Check whether a protected administrative command (`DEBUG` or `MODULE LOAD/UNLOAD`)
+/// is permitted under `setting` (`"no"` | `"local"` | `"yes"`) and server `bind_addr`.
+pub fn is_protected_cmd_allowed(setting: str, bind_addr: str) -> bool {
+    if setting == "yes" { return true }
+    if setting == "local" {
+        return bind_addr == "127.0.0.1" || bind_addr == "::1" || bind_addr == "localhost"
+    }
+    false
+}
+
+priv fn hex_val(c: u8) -> u8 {
+    if c >= 48u8 && c <= 57u8 { c - 48u8 }
+    else if c >= 97u8 && c <= 102u8 { c - 87u8 }
+    else if c >= 65u8 && c <= 70u8 { c - 55u8 }
+    else { 0u8 }
+}
+
+priv fn sha1_bytes20(data: [u8]) -> [u8; 20] {
+    let hex = sha1_hex(data)
+    let out: [u8; 20] = [0u8; 20]
+    for i in 0u64..20u64 {
+        let hi = hex_val(hex.byte(i * 2u64))
+        let lo = hex_val(hex.byte(i * 2u64 + 1u64))
+        out[i] = (hi << 4u8) | lo
+    }
+    out
+}
+
+priv fn xor_digest20(mut acc: [u8; 20], d: [u8; 20]) {
+    for i in 0u64..20u64 {
+        acc[i] = acc[i] ^ d[i]
+    }
+}
+
+priv fn digest20_to_hex(d: [u8; 20]) -> str {
+    let out = std.bytes.Bytes.with_capacity(40u64)
+    for i in 0u64..20u64 {
+        let b = d[i]
+        out.push_byte(hex_nibble((b >> 4u8) & 15u8))
+        out.push_byte(hex_nibble(b & 15u8))
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn push_len_prefixed(mut buf: std.bytes.Bytes, data: [u8]) {
+    buf.push_str("${data.len()}:")
+    buf.push_bytes(data)
+    buf.push_byte(59u8) // ';'
+}
+
+/// Deterministic, order-independent 20-byte digest of a single `SnapshotEntry`.
+priv fn digest_snapshot_entry(db_idx: u64, ent: store.SnapshotEntry) -> [u8; 20] {
+    let buf = std.bytes.Bytes.with_capacity(128u64)
+    buf.push_str("db:${db_idx};k:")
+    push_len_prefixed(mut buf, ent.key.view_of())
+    match ent.payload {
+        .String { data } => {
+            buf.push_str("t:str;")
+            push_len_prefixed(mut buf, data.view_of())
+            sha1_bytes20(buf.view_of())
+        }
+        .List { items } => {
+            buf.push_str("t:list;n:${items.len()};")
+            for item in items {
+                push_len_prefixed(mut buf, item.view_of())
+            }
+            sha1_bytes20(buf.view_of())
+        }
+        .Set { members } => {
+            let elem_xor: [u8; 20] = [0u8; 20]
+            for m in members {
+                let mb = std.bytes.Bytes.with_capacity(m.len() + 8u64)
+                mb.push_str("sm:")
+                push_len_prefixed(mut mb, m.view_of())
+                xor_digest20(mut elem_xor, sha1_bytes20(mb.view_of()))
+            }
+            buf.push_str("t:set;n:${members.len()};")
+            buf.push_bytes(elem_xor)
+            sha1_bytes20(buf.view_of())
+        }
+        .Hash { entries } => {
+            let elem_xor: [u8; 20] = [0u8; 20]
+            for e in entries {
+                let hb = std.bytes.Bytes.with_capacity(e.0.len() + e.1.len() + 16u64)
+                hb.push_str("hf:")
+                push_len_prefixed(mut hb, e.0.view_of())
+                push_len_prefixed(mut hb, e.1.view_of())
+                xor_digest20(mut elem_xor, sha1_bytes20(hb.view_of()))
+            }
+            buf.push_str("t:hash;n:${entries.len()};")
+            buf.push_bytes(elem_xor)
+            sha1_bytes20(buf.view_of())
+        }
+        .ZSet { items } => {
+            let elem_xor: [u8; 20] = [0u8; 20]
+            for it in items {
+                let zb = std.bytes.Bytes.with_capacity(it.0.len() + 32u64)
+                zb.push_str("zm:")
+                push_len_prefixed(mut zb, it.0.view_of())
+                zb.push_str("${it.1};")
+                xor_digest20(mut elem_xor, sha1_bytes20(zb.view_of()))
+            }
+            buf.push_str("t:zset;n:${items.len()};")
+            buf.push_bytes(elem_xor)
+            sha1_bytes20(buf.view_of())
+        }
+        .Stream { entries, last_id } => {
+            buf.push_str("t:stream;last:${last_id.ms}-${last_id.seq};n:${entries.len()};")
+            for se in entries {
+                buf.push_str("${se.id.ms}-${se.id.seq}:")
+                for fp in se.fields {
+                    push_len_prefixed(mut buf, fp.0.view_of())
+                    push_len_prefixed(mut buf, fp.1.view_of())
+                }
+            }
+            sha1_bytes20(buf.view_of())
+        }
+    }
+}
+
+priv fn sanitize_single_line(raw: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        let c = raw[i]
+        if c == 13u8 || c == 10u8 || c == 0u8 {
+            out.push_byte(32u8)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Handle `MODULE <subcommand> [...]` (honest pure-Blood zero-FFI surface).
+priv fn handle_module(
+    opts: RuntimeOptions,
+    args: [std.bytes.Bytes],
+    mut out: std.bytes.Bytes,
+) {
+    if args.len() < 2u64 {
+        err_arity(mut out, "module")
+        return
+    }
+    let sub = resp.bytes_to_ascii_upper(args[1].view_of())
+    if sub == "LIST" {
+        if args.len() != 2u64 { err_arity(mut out, "module|list"); return }
+        resp.encode_array_header(mut out, 0u64)
+        return
+    }
+    if sub == "HELP" {
+        if args.len() != 2u64 { err_arity(mut out, "module|help"); return }
+        let lines: [str; 6] = [
+            "MODULE <subcommand> [<arg> [value] [opt] ...]. Subcommands are:"
+            "LIST"
+            "    Return a list of loaded modules (always empty in pure-Blood zero-FFI bloodkey)."
+            "LOAD <path> [<arg> ...] / LOADEX <path> [CONFIG <name> <value> ...] [ARGS <arg> ...]"
+            "    Disabled by default (enable-module-command); dynamic C modules are unsupported in zero-FFI bloodkey."
+            "UNLOAD <name> -- Unload a module by name (gated by enable-module-command)."
+        ]
+        resp.encode_array_header(mut out, lines.len())
+        for l in lines { resp.encode_bulk_str(mut out, l) }
+        return
+    }
+    if sub == "LOAD" || sub == "LOADEX" || sub == "UNLOAD" {
+        if !is_protected_cmd_allowed(opts.enable_module_command, opts.bind) {
+            resp.encode_error(
+                mut out,
+                "ERR MODULE LOAD/UNLOAD command not allowed. If the enable-module-command option is set to \"local\", you can run it from a local connection, otherwise you need to set this option in the configuration file, and then restart the server.",
+            )
+            return
+        }
+        if sub == "UNLOAD" {
+            if args.len() != 3u64 { err_arity(mut out, "module|unload"); return }
+            resp.encode_error(mut out, "ERR Error unloading module: no such module with that name")
+            return
+        }
+        if args.len() < 3u64 {
+            err_arity(mut out, if sub == "LOAD" { "module|load" } else { "module|loadex" })
+            return
+        }
+        resp.encode_error(
+            mut out,
+            "ERR Dynamic C module loading is not supported in bloodkey (pure-Blood zero-FFI build)",
+        )
+        return
+    }
+    resp.encode_error(mut out, "ERR unknown subcommand '${sub}'. Try MODULE HELP.")
+}
+
+/// Handle `DEBUG <subcommand> [...]` (gated by `enable-debug-command`, default `"no"`).
+priv fn handle_debug(
+    mut st: store.Store,
+    mut opts: RuntimeOptions,
+    sess: Session,
+    args: [std.bytes.Bytes],
+    now_ms: i64,
+    mut out: std.bytes.Bytes,
+) needs { std.sys.Clock } {
+    if !is_protected_cmd_allowed(opts.enable_debug_command, opts.bind) {
+        resp.encode_error(
+            mut out,
+            "ERR DEBUG command not allowed. If the enable-debug-command option is set to \"local\", you can run it from a local connection, otherwise you need to set this option in the configuration file, and then restart the server.",
+        )
+        return
+    }
+    if args.len() < 2u64 {
+        err_arity(mut out, "debug")
+        return
+    }
+    let sub = resp.bytes_to_ascii_upper(args[1].view_of())
+
+    if sub == "HELP" {
+        let lines: [str; 12] = [
+            "DEBUG <subcommand> [<arg> [value] [opt] ...]. Subcommands are:"
+            "OBJECT <key> -- Show low-level encoding and size metadata about <key>."
+            "DIGEST -- Return a 40-char hex XOR digest representing the whole dataset."
+            "DIGEST-VALUE <key> [<key> ...] -- Return 40-char hex digests for each key."
+            "POPULATE <count> [<prefix>] [<size>] -- Create <count> synthetic string keys."
+            "RELOAD [SAVE|NOSAVE|MERGE] -- Save and reload the snapshot from disk."
+            "SLEEP <seconds> -- Pause command processing for <seconds> (capped at 30s)."
+            "SET-ACTIVE-EXPIRE <0|1> -- Disable (0) or enable (1) background active TTL expiry."
+            "HTSTATS <dbid> -- Return dictionary statistics for database <dbid>."
+            "STRUCTSIZE -- Return internal bloodkey value/entry struct metadata."
+            "ERROR <string> -- Return a RESP error with the given message."
+            "HELP -- Print this help."
+        ]
+        resp.encode_array_header(mut out, lines.len())
+        for l in lines { resp.encode_bulk_str(mut out, l) }
+        return
+    }
+
+    if sub == "OBJECT" {
+        if args.len() != 3u64 { err_arity(mut out, "debug|object"); return }
+        let k = store.Key.from_slice(args[2].view_of())
+        let .Some(enc) = st.object_encoding(sess.db, k, now_ms) else {
+            resp.encode_error(mut out, "ERR no such key")
+            return
+        }
+        let mem = st.memory_usage(sess.db, store.Key.from_slice(args[2].view_of()), now_ms) ?? 0u64
+        resp.encode_simple(
+            mut out,
+            "Value at:0x0 refcount:1 encoding:${enc} serializedlength:${mem} lru:0 lru_seconds_idle:0",
+        )
+        return
+    }
+
+    if sub == "DIGEST" {
+        if args.len() != 2u64 { err_arity(mut out, "debug|digest"); return }
+        let acc: [u8; 20] = [0u8; 20]
+        for db_i in 0u64..st.dbs.len() {
+            let entries = st.export_db(db_i, now_ms)
+            for ent in entries {
+                xor_digest20(mut acc, digest_snapshot_entry(db_i, ent))
+            }
+        }
+        resp.encode_simple(mut out, digest20_to_hex(acc))
+        return
+    }
+
+    if sub == "DIGEST-VALUE" {
+        let count = args.len() - 2u64
+        resp.encode_array_header(mut out, count)
+        for i in 2u64..args.len() {
+            let k = store.Key.from_slice(args[i].view_of())
+            match st.export_key(sess.db, k, now_ms) {
+                .Some(ent) => {
+                    let d = digest_snapshot_entry(sess.db, ent)
+                    resp.encode_bulk_str(mut out, digest20_to_hex(d))
+                }
+                .None => {
+                    resp.encode_bulk_str(mut out, "0000000000000000000000000000000000000000")
+                }
+            }
+        }
+        return
+    }
+
+    if sub == "POPULATE" {
+        if args.len() < 3u64 || args.len() > 5u64 { err_arity(mut out, "debug|populate"); return }
+        let .Some(cnt_i) = resp.parse_i64_strict(args[2].view_of()) else { err_not_int(mut out); return }
+        if cnt_i < 0i64 || cnt_i.to_u64() > DEBUG_POPULATE_MAX_COUNT {
+            resp.encode_error(mut out, "ERR DEBUG POPULATE count must be between 0 and ${DEBUG_POPULATE_MAX_COUNT}")
+            return
+        }
+        let prefix = if args.len() >= 4u64 { resp.bytes_to_str_lossy(args[3].view_of()) } else { "key" }
+        let size: u64 = if args.len() >= 5u64 {
+            let .Some(sz_i) = resp.parse_i64_strict(args[4].view_of()) else { err_not_int(mut out); return }
+            if sz_i < 0i64 || sz_i.to_u64() > DEBUG_POPULATE_MAX_SIZE {
+                resp.encode_error(mut out, "ERR DEBUG POPULATE size must be between 0 and ${DEBUG_POPULATE_MAX_SIZE}")
+                return
+            }
+            sz_i.to_u64()
+        } else {
+            0u64
+        }
+        let count = cnt_i.to_u64()
+        let pol = store.parse_eviction_policy(opts.maxmemory_policy) ?? store.EvictionPolicy.NoEviction
+        for idx in 0u64..count {
+            if opts.maxmemory > 0u64 && (idx & 63u64) == 0u64 {
+                if !st.enforce_maxmemory(opts.maxmemory, pol, now_ms) {
+                    resp.encode_error(mut out, "OOM command not allowed when used memory > 'maxmemory'.")
+                    return
+                }
+            }
+            let kb = std.bytes.Bytes.with_capacity(prefix.len() + 24u64)
+            kb.push_str("${prefix}:${idx}")
+            let val = std.bytes.Bytes.with_capacity(if size > 32u64 { size } else { 32u64 })
+            val.push_str("value:${idx}")
+            while val.len() < size {
+                val.push_byte(97u8) // 'a'
+            }
+            let _ = st.set_string(sess.db, store.Key.from_slice(kb.view_of()), move val, store.SetOptions {}, now_ms)
+        }
+        resp.encode_ok(mut out)
+        return
+    }
+
+    if sub == "SLEEP" {
+        if args.len() != 3u64 { err_arity(mut out, "debug|sleep"); return }
+        let .Some(secs) = resp.parse_f64_valkey(args[2].view_of()) else { err_not_float(mut out); return }
+        if secs != secs || secs < 0.0 || secs > DEBUG_SLEEP_MAX_SECS {
+            resp.encode_error(mut out, "ERR DEBUG SLEEP duration must be between 0 and 30 seconds")
+            return
+        }
+        let ns = (secs * 1_000_000_000.0).to_i64()
+        if ns > 0i64 {
+            std.sys.Clock.sleep(std.time.Duration { ns: ns })
+        }
+        resp.encode_ok(mut out)
+        return
+    }
+
+    if sub == "SET-ACTIVE-EXPIRE" {
+        if args.len() != 3u64 { err_arity(mut out, "debug|set-active-expire"); return }
+        let .Some(v) = resp.parse_i64_strict(args[2].view_of()) else { err_not_int(mut out); return }
+        if v != 0i64 && v != 1i64 {
+            resp.encode_error(mut out, "ERR DEBUG SET-ACTIVE-EXPIRE requires 0 or 1")
+            return
+        }
+        opts.debug_active_expire = v == 1i64
+        resp.encode_ok(mut out)
+        return
+    }
+
+    if sub == "HTSTATS" {
+        if args.len() != 3u64 { err_arity(mut out, "debug|htstats"); return }
+        let .Some(db_i) = resp.parse_i64_strict(args[2].view_of()) else { err_not_int(mut out); return }
+        if db_i < 0i64 || db_i.to_u64() >= st.dbs.len() {
+            resp.encode_error(mut out, "ERR DB index is out of range")
+            return
+        }
+        let d = db_i.to_u64()
+        let live = st.dbs[d].live_count
+        let exps = st.dbs[d].expire_count
+        let rep = "[Dictionary HT]\nHash table 0 stats (main hash table):\n  number of elements: ${live}\n  volatile keys: ${exps}\n"
+        resp.encode_bulk_str(mut out, rep)
+        return
+    }
+
+    if sub == "STRUCTSIZE" {
+        if args.len() != 2u64 { err_arity(mut out, "debug|structsize"); return }
+        resp.encode_bulk_str(mut out, "bits:64 server:bloodkey version:${SERVER_VERSION} zero_unsafe:1")
+        return
+    }
+
+    if sub == "QUICKLIST-PACKED-THRESHOLD" || sub == "LISTPACK-ENTRIES" {
+        if args.len() != 3u64 { err_arity(mut out, "debug"); return }
+        resp.encode_ok(mut out)
+        return
+    }
+
+    if sub == "ERROR" {
+        if args.len() != 3u64 { err_arity(mut out, "debug|error"); return }
+        resp.encode_error(mut out, sanitize_single_line(args[2].view_of()))
+        return
+    }
+
+    if sub == "SEGFAULT" || sub == "OOM" || sub == "PANIC" || sub == "ASSERT" || sub == "CRASH-AND-RECOVER" || sub == "RESTART" {
+        resp.encode_error(mut out, "ERR DEBUG ${sub} is disabled in bloodkey for safety (zero-unsafe build)")
+        return
+    }
+
+    resp.encode_error(mut out, "ERR unknown subcommand '${sub}'. Try DEBUG HELP.")
+}

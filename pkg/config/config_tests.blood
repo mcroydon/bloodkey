@@ -89,3 +89,15 @@ test "Valkey Cluster config options parse across all four formats" {
         assert cfg.cluster_announce_ip == .Some("127.0.0.1") && cfg.cluster_announce_port == 7001u16 && cfg.cluster_announce_bus_port == 17001u16
     }
 }
+
+test "enable-debug-command and enable-module-command parse and validate across all four formats" {
+    let toml_src = "enable_debug_command = \"local\"\nenable_module_command = \"yes\"\n"
+    let yaml_src = "enable_debug_command: local\nenable_module_command: yes\n"
+    let json_src = "{\"enable-debug-command\":\"local\",\"enable-module-command\":\"yes\"}"
+    let conf_src = "enable-debug-command local\nenable-module-command yes\n"
+    for cfg in [parse_str(toml_src, .Toml)?, parse_str(yaml_src, .Yaml)?, parse_str(json_src, .Json)?, parse_str(conf_src, .Conf)?] {
+        assert cfg.enable_debug_command == "local" && cfg.enable_module_command == "yes"
+    }
+    let bad = try { let _ = parse_str("enable-debug-command invalid\n", .Conf)?; false } catch { Error { .. } => true }
+    assert bad
+}

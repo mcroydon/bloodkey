@@ -1,0 +1,98 @@
+/// Unit tests for protected `DEBUG` diagnostics and honest zero-FFI `MODULE` API surface.
+namespace dispatch
+
+priv fn dm_cmd(parts: [str]) -> Vec<std.bytes.Bytes> {
+    let out: Vec<std.bytes.Bytes> = []
+    for p in parts { out.push(resp.bytes_from_str(p)) }
+    out
+}
+
+priv fn dm_run(mut st: store.Store, mut sess: Session, mut opts: RuntimeOptions, parts: [str]) -> str needs { std.sys.Clock } {
+    let out = std.bytes.Bytes.new()
+    let args = dm_cmd(parts)
+    execute(mut st, mut sess, mut opts, args.view_of(), mut out)
+    resp.bytes_to_str_lossy(out.view_of())
+}
+
+test "DEBUG and MODULE default to off in production and reject runtime CONFIG SET escalation" {
+    provide { std.sys.Clock.Live } {
+        let st = store.Store.new(4u32)
+        let sess = Session.new(1u64, false)
+        let opts = RuntimeOptions.default()
+
+        // Default config is fail-closed ("no")
+        let r_dbg = dm_run(mut st, mut sess, mut opts, ["DEBUG", "HELP"])
+        assert r_dbg.starts_with("-ERR DEBUG command not allowed")
+        let r_mod_load = dm_run(mut st, mut sess, mut opts, ["MODULE", "LOAD", "/tmp/evil.so"])
+        assert r_mod_load.starts_with("-ERR MODULE LOAD/UNLOAD command not allowed")
+
+        // Read-only MODULE LIST and MODULE HELP always succeed
+        assert dm_run(mut st, mut sess, mut opts, ["MODULE", "LIST"]) == "*0\r\n"
+        let r_mod_help = dm_run(mut st, mut sess, mut opts, ["MODULE", "HELP"])
+        assert r_mod_help.starts_with("*6\r\n")
+
+        // CONFIG SET must refuse enabling either command at runtime
+        assert dm_run(mut st, mut sess, mut opts, ["CONFIG", "SET", "enable-debug-command", "yes"]).starts_with("-ERR CONFIG SET 'enable-debug-command' is disabled")
+        assert dm_run(mut st, mut sess, mut opts, ["CONFIG", "SET", "enable-module-command", "yes"]).starts_with("-ERR CONFIG SET 'enable-module-command' is disabled")
+
+        // `local` gate allows 127.0.0.1 / ::1, denies 0.0.0.0
+        assert is_protected_cmd_allowed("no", "127.0.0.1") == false
+        assert is_protected_cmd_allowed("local", "127.0.0.1") == true
+        assert is_protected_cmd_allowed("local", "::1") == true
+        assert is_protected_cmd_allowed("local", "0.0.0.0") == false
+        assert is_protected_cmd_allowed("yes", "0.0.0.0") == true
+    }
+}
+
+test "DEBUG DIGEST is order-independent and DEBUG OBJECT/POPULATE/HTSTATS/MODULE work when enabled" {
+    provide { std.sys.Clock.Live } {
+        let st1 = store.Store.new(4u32)
+        let st2 = store.Store.new(4u32)
+        let s1 = Session.new(1u64, false)
+        let s2 = Session.new(2u64, false)
+        let o1 = RuntimeOptions.default()
+        let o2 = RuntimeOptions.default()
+        o1.enable_debug_command = "local"
+        o2.enable_debug_command = "yes"
+        o1.enable_module_command = "yes"
+
+        // Populate same keys/sets/hashes in opposite insertion order
+        let _ = dm_run(mut st1, mut s1, mut o1, ["SET", "a", "alpha"])
+        let _ = dm_run(mut st1, mut s1, mut o1, ["SET", "b", "beta"])
+        let _ = dm_run(mut st1, mut s1, mut o1, ["SADD", "myset", "x", "y", "z"])
+        let _ = dm_run(mut st1, mut s1, mut o1, ["HSET", "myhash", "f1", "v1", "f2", "v2"])
+
+        let _ = dm_run(mut st2, mut s2, mut o2, ["HSET", "myhash", "f2", "v2", "f1", "v1"])
+        let _ = dm_run(mut st2, mut s2, mut o2, ["SADD", "myset", "z", "x", "y"])
+        let _ = dm_run(mut st2, mut s2, mut o2, ["SET", "b", "beta"])
+        let _ = dm_run(mut st2, mut s2, mut o2, ["SET", "a", "alpha"])
+
+        let d1 = dm_run(mut st1, mut s1, mut o1, ["DEBUG", "DIGEST"])
+        let d2 = dm_run(mut st2, mut s2, mut o2, ["DEBUG", "DIGEST"])
+        assert d1.starts_with("+") && d1.len() == 43u64
+        assert d1 == d2
+
+        let dv = dm_run(mut st1, mut s1, mut o1, ["DEBUG", "DIGEST-VALUE", "a", "missing"])
+        assert dv.starts_with("*2\r\n$40\r\n") && dv.contains("0000000000000000000000000000000000000000")
+
+        let obj = dm_run(mut st1, mut s1, mut o1, ["DEBUG", "OBJECT", "a"])
+        assert obj.contains("encoding:embstr") && obj.contains("serializedlength:")
+        assert dm_run(mut st1, mut s1, mut o1, ["DEBUG", "OBJECT", "missing"]) == "-ERR no such key\r\n"
+
+        assert dm_run(mut st1, mut s1, mut o1, ["DEBUG", "POPULATE", "5", "pfx", "16"]) == "+OK\r\n"
+        assert dm_run(mut st1, mut s1, mut o1, ["EXISTS", "pfx:0", "pfx:4"]) == ":2\r\n"
+        assert dm_run(mut st1, mut s1, mut o1, ["DEBUG", "SET-ACTIVE-EXPIRE", "0"]) == "+OK\r\n"
+        assert !o1.debug_active_expire
+        assert dm_run(mut st1, mut s1, mut o1, ["DEBUG", "HTSTATS", "0"]).contains("number of elements:")
+        assert dm_run(mut st1, mut s1, mut o1, ["DEBUG", "STRUCTSIZE"]).contains("zero_unsafe:1")
+
+        // Destructive crash subcommands are always refused safely
+        assert dm_run(mut st1, mut s1, mut o1, ["DEBUG", "SEGFAULT"]).starts_with("-ERR DEBUG SEGFAULT is disabled")
+        assert dm_run(mut st1, mut s1, mut o1, ["DEBUG", "PANIC"]).starts_with("-ERR DEBUG PANIC is disabled")
+        assert dm_run(mut st1, mut s1, mut o1, ["DEBUG", "OOM"]).starts_with("-ERR DEBUG OOM is disabled")
+
+        // Honest zero-FFI MODULE LOAD/UNLOAD when enabled
+        assert dm_run(mut st1, mut s1, mut o1, ["MODULE", "LOAD", "foo.so"]).contains("not supported in bloodkey")
+        assert dm_run(mut st1, mut s1, mut o1, ["MODULE", "UNLOAD", "foo"]).contains("no such module")
+    }
+}

@@ -2,7 +2,7 @@
 
 Auto-generated against upstream `valkey-io/valkey` `src/commands/*.json` (fetched out-of-tree).
 
-**Overall top-level command coverage:** `240 / 243` (98.8%)
+**Overall top-level command coverage:** `242 / 243` (99.6%)
 
 | Command Group | Implemented | Total | Coverage | Implemented Commands |
 | :--- | :---: | :---: | :---: | :--- |
@@ -17,7 +17,7 @@ Auto-generated against upstream `valkey-io/valkey` `src/commands/*.json` (fetche
 | `pubsub` | 9 | 9 | 100% | `PSUBSCRIBE`, `PUBLISH`, `PUBSUB`, `PUNSUBSCRIBE`, `SPUBLISH`, `SSUBSCRIBE`, `SUBSCRIBE`, `SUNSUBSCRIBE`, `UNSUBSCRIBE` |
 | `scripting` | 8 | 8 | 100% | `EVAL`, `EVAL_RO`, `EVALSHA`, `EVALSHA_RO`, `FCALL`, `FCALL_RO`, `FUNCTION`, `SCRIPT` |
 | `sentinel` | 0 | 1 | 0% | — |
-| `server` | 28 | 30 | 93% | `ACL`, `BGREWRITEAOF`, `BGSAVE`, `COMMAND`, `COMMANDLOG`, `CONFIG`, `DBSIZE`, `FAILOVER`, `FLUSHALL`, `FLUSHDB`, `INFO`, `LASTSAVE`, `LATENCY`, `LOLWUT`, `MEMORY`, `MONITOR`, `PSYNC`, `REPLCONF`, `REPLICAOF`, `RESTORE-ASKING`, `ROLE`, `SAVE`, `SHUTDOWN`, `SLAVEOF`, `SLOWLOG`, `SWAPDB`, `SYNC`, `TIME` |
+| `server` | 30 | 30 | 100% | `ACL`, `BGREWRITEAOF`, `BGSAVE`, `COMMAND`, `COMMANDLOG`, `CONFIG`, `DBSIZE`, `DEBUG`, `FAILOVER`, `FLUSHALL`, `FLUSHDB`, `INFO`, `LASTSAVE`, `LATENCY`, `LOLWUT`, `MEMORY`, `MODULE`, `MONITOR`, `PSYNC`, `REPLCONF`, `REPLICAOF`, `RESTORE-ASKING`, `ROLE`, `SAVE`, `SHUTDOWN`, `SLAVEOF`, `SLOWLOG`, `SWAPDB`, `SYNC`, `TIME` |
 | `set` | 17 | 17 | 100% | `SADD`, `SCARD`, `SDIFF`, `SDIFFSTORE`, `SINTER`, `SINTERCARD`, `SINTERSTORE`, `SISMEMBER`, `SMEMBERS`, `SMISMEMBER`, `SMOVE`, `SPOP`, `SRANDMEMBER`, `SREM`, `SSCAN`, `SUNION`, `SUNIONSTORE` |
 | `sorted_set` | 35 | 35 | 100% | `BZMPOP`, `BZPOPMAX`, `BZPOPMIN`, `ZADD`, `ZCARD`, `ZCOUNT`, `ZDIFF`, `ZDIFFSTORE`, `ZINCRBY`, `ZINTER`, `ZINTERCARD`, `ZINTERSTORE`, `ZLEXCOUNT`, `ZMPOP`, `ZMSCORE`, `ZPOPMAX`, `ZPOPMIN`, `ZRANDMEMBER`, `ZRANGE`, `ZRANGEBYLEX`, `ZRANGEBYSCORE`, `ZRANGESTORE`, `ZRANK`, `ZREM`, `ZREMRANGEBYLEX`, `ZREMRANGEBYRANK`, `ZREMRANGEBYSCORE`, `ZREVRANGE`, `ZREVRANGEBYLEX`, `ZREVRANGEBYSCORE`, `ZREVRANK`, `ZSCAN`, `ZSCORE`, `ZUNION`, `ZUNIONSTORE` |
 | `stream` | 15 | 15 | 100% | `XACK`, `XADD`, `XAUTOCLAIM`, `XCLAIM`, `XDEL`, `XGROUP`, `XINFO`, `XLEN`, `XPENDING`, `XRANGE`, `XREAD`, `XREADGROUP`, `XREVRANGE`, `XSETID`, `XTRIM` |

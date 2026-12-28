@@ -182,5 +182,48 @@ priv fn try_handle_persist_cmd(
         return true
     }
 
+    if cmd == "DEBUG" && args.len() >= 2u64 && resp.bytes_eq_ascii_ci(args[1].view_of(), "RELOAD") {
+        if !dispatch.is_protected_cmd_allowed(opts.enable_debug_command, opts.bind) {
+            resp.encode_error(
+                mut slots[sidx].tx,
+                "ERR DEBUG command not allowed. If the enable-debug-command option is set to \"local\", you can run it from a local connection, otherwise you need to set this option in the configuration file, and then restart the server.",
+            )
+            return true
+        }
+        let do_save = true
+        let do_merge = false
+        for ai in 2u64..args.len() {
+            let tok = args[ai].view_of()
+            if resp.bytes_eq_ascii_ci(tok, "SAVE") { do_save = true }
+            else if resp.bytes_eq_ascii_ci(tok, "NOSAVE") { do_save = false }
+            else if resp.bytes_eq_ascii_ci(tok, "MERGE") { do_merge = true }
+            else {
+                resp.encode_error(mut slots[sidx].tx, "ERR syntax error")
+                return true
+            }
+        }
+        let fmt = persist.parse_snapshot_format(opts.snapshot_format)
+        if do_save {
+            match persist.save_snapshot(mut st, opts.dir, opts.dbfilename, fmt, now_ms) {
+                .Ok(_) => {
+                    let (sec, _) = store.now_wall_sec_usec()
+                    opts.last_save_sec = sec
+                }
+                .Err(msg) => {
+                    resp.encode_error(mut slots[sidx].tx, "ERR ${msg}")
+                    return true
+                }
+            }
+        }
+        if !do_merge {
+            st.flush_all()
+        }
+        match persist.load_snapshot(mut st, opts.dir, opts.dbfilename, now_ms) {
+            .Ok(_) => resp.encode_ok(mut slots[sidx].tx)
+            .Err(msg) => resp.encode_error(mut slots[sidx].tx, "ERR ${msg}")
+        }
+        return true
+    }
+
     false
 }

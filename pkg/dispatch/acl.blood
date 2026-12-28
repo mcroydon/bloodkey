@@ -216,6 +216,8 @@ priv fn acl_cmd_in_category(cmd: str, cat: str) -> bool {
             || cmd == "BGREWRITEAOF" || cmd == "MONITOR" || cmd == "KEYS" || cmd == "SLOWLOG" || cmd == "COMMANDLOG"
             || cmd == "SCRIPT" || cmd == "FUNCTION" || cmd == "RESTORE" || cmd == "INFO" || cmd == "SHUTDOWN"
             || cmd == "LATENCY" || cmd == "PFDEBUG" || cmd == "PFSELFTEST"
+            || cmd == "DEBUG" || cmd == "MODULE" || cmd == "CLUSTER"
+            || cmd == "REPLICAOF" || cmd == "SLAVEOF" || cmd == "PSYNC" || cmd == "SYNC" || cmd == "REPLCONF" || cmd == "FAILOVER"
     }
     if cat == "connection" {
         return cmd == "PING" || cmd == "ECHO" || cmd == "AUTH" || cmd == "HELLO" || cmd == "SELECT" || cmd == "QUIT" || cmd == "RESET" || cmd == "CLIENT"
@@ -236,7 +238,7 @@ priv fn acl_cmd_in_category(cmd: str, cat: str) -> bool {
     if cat == "transaction" { return cmd == "MULTI" || cmd == "EXEC" || cmd == "DISCARD" || cmd == "WATCH" || cmd == "UNWATCH" }
     if cat == "scripting" { return cmd == "EVAL" || cmd == "EVAL_RO" || cmd == "EVALSHA" || cmd == "EVALSHA_RO" || cmd == "SCRIPT" || cmd == "FUNCTION" || cmd == "FCALL" || cmd == "FCALL_RO" }
     if cat == "keyspace" { return cmd == "DEL" || cmd == "UNLINK" || cmd == "EXISTS" || cmd == "EXPIRE" || cmd == "PEXPIRE" || cmd == "EXPIREAT" || cmd == "PEXPIREAT" || cmd == "TTL" || cmd == "PTTL" || cmd == "PERSIST" || cmd == "TYPE" || cmd == "KEYS" || cmd == "SCAN" || cmd == "RENAME" || cmd == "RENAMENX" || cmd == "COPY" || cmd == "MOVE" || cmd == "RANDOMKEY" || cmd == "TOUCH" || cmd == "DUMP" || cmd == "RESTORE" || cmd == "OBJECT" || cmd == "MEMORY" || cmd == "SORT" || cmd == "SORT_RO" }
-    if cat == "server" { return cmd == "INFO" || cmd == "CONFIG" || cmd == "DBSIZE" || cmd == "FLUSHDB" || cmd == "FLUSHALL" || cmd == "SAVE" || cmd == "BGSAVE" || cmd == "LASTSAVE" || cmd == "BGREWRITEAOF" || cmd == "SLOWLOG" || cmd == "COMMANDLOG" || cmd == "MONITOR" || cmd == "TIME" || cmd == "COMMAND" || cmd == "ACL" || cmd == "ROLE" || cmd == "WAIT" || cmd == "WAITAOF" || cmd == "SHUTDOWN" || cmd == "LATENCY" || cmd == "LOLWUT" }
+    if cat == "server" { return cmd == "INFO" || cmd == "CONFIG" || cmd == "DBSIZE" || cmd == "FLUSHDB" || cmd == "FLUSHALL" || cmd == "SAVE" || cmd == "BGSAVE" || cmd == "LASTSAVE" || cmd == "BGREWRITEAOF" || cmd == "SLOWLOG" || cmd == "COMMANDLOG" || cmd == "MONITOR" || cmd == "TIME" || cmd == "COMMAND" || cmd == "ACL" || cmd == "ROLE" || cmd == "WAIT" || cmd == "WAITAOF" || cmd == "SHUTDOWN" || cmd == "LATENCY" || cmd == "LOLWUT" || cmd == "DEBUG" || cmd == "MODULE" || cmd == "REPLICAOF" || cmd == "SLAVEOF" || cmd == "PSYNC" || cmd == "SYNC" || cmd == "REPLCONF" || cmd == "FAILOVER" }
     false
 }
 

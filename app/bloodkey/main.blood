@@ -34,6 +34,8 @@ priv fn print_help() needs { std.sys.Stdio } {
     out_ln("      --cluster-announce-ip IP   Advertised IP for cluster topology")
     out_ln("      --cluster-announce-port P  Advertised client port for cluster topology")
     out_ln("      --cluster-announce-bus-port P Advertised cluster bus port (default: port+10000)")
+    out_ln("      --enable-debug-command M  Allow DEBUG command: no (default), local, or yes")
+    out_ln("      --enable-module-command M Allow MODULE mutating commands: no (default), local, or yes")
     out_ln("      --databases <N>       Number of logical databases (default: 16)")
     out_ln("      --requirepass <PASS>  Require password authentication")
     out_ln("      --dir <DIR>           Persistence working directory (default: .)")
@@ -101,6 +103,8 @@ pub fn run(args: Vec<str>) -> u8 needs {
     let override_cluster_ip: Option<str> = .None
     let override_cluster_port: Option<u16> = .None
     let override_cluster_bus_port: Option<u16> = .None
+    let override_enable_debug: Option<str> = .None
+    let override_enable_module: Option<str> = .None
 
     let i: u64 = 0u64
     while i < args.len() {
@@ -325,6 +329,14 @@ pub fn run(args: Vec<str>) -> u8 needs {
             if bp > 65535u64 { std.sys.Stdio.eprintln("bloodkey: --cluster-announce-bus-port out of range"); return 2u8 }
             override_cluster_bus_port = .Some(bp.to_u16())
             i = i + 2u64
+        } else if arg == "--enable-debug-command" {
+            if i + 1u64 >= args.len() { std.sys.Stdio.eprintln("bloodkey: missing mode (no|local|yes) after --enable-debug-command"); return 2u8 }
+            override_enable_debug = .Some(args[i + 1u64].clone())
+            i = i + 2u64
+        } else if arg == "--enable-module-command" {
+            if i + 1u64 >= args.len() { std.sys.Stdio.eprintln("bloodkey: missing mode (no|local|yes) after --enable-module-command"); return 2u8 }
+            override_enable_module = .Some(args[i + 1u64].clone())
+            i = i + 2u64
         } else {
             std.sys.Stdio.eprintln("bloodkey: unknown argument '${arg}' (try --help)")
             return 2u8
@@ -388,6 +400,8 @@ pub fn run(args: Vec<str>) -> u8 needs {
     if override_cluster_ip is .Some(cip) { cfg.cluster_announce_ip = .Some(cip) }
     if override_cluster_port is .Some(cp) { cfg.cluster_announce_port = cp }
     if override_cluster_bus_port is .Some(cbp) { cfg.cluster_announce_bus_port = cbp }
+    if override_enable_debug is .Some(ed) { cfg.enable_debug_command = ed }
+    if override_enable_module is .Some(em) { cfg.enable_module_command = em }
     let valid = try { config.validate(cfg)?; true } catch {
         e => {
             std.sys.Stdio.eprintln("bloodkey: ${e.detail}")
