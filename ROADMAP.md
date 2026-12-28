@@ -65,6 +65,7 @@
 
 ## Road to v1.0.0
 - Production soak testing & 1.0 stability guarantee
+- **OpenTelemetry observability (`pkg/otel` — Backlog):** Optional OTLP traces & metrics (per-command latency histograms, hit/miss ratios, replication lag, slowlog spans, and cluster slot health)
 - mTLS client-certificate authentication (`--tls-auth-clients`) once Blood's `pkg/tls` exposes server-side `CertificateRequest` verification
 - Cluster TLS bus & multi-shard cluster mode
 
