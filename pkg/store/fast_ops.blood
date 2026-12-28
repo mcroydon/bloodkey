@@ -399,3 +399,174 @@ pub fn Store.fast_zadd_one(
         .Count { value: 1i64 }
     }
 }
+
+/// Zero-alloc single-key `EXISTS key`.
+pub fn Store.fast_exists_one(mut s: Store, db_idx: u64, key_bytes: [u8], now_ms: i64) -> i64 {
+    if lookup_live_bytes(mut s, db_idx, key_bytes, now_ms) is .Some(_) { 1i64 } else { 0i64 }
+}
+
+/// Zero-alloc single-key `DEL key` / `UNLINK key`.
+pub fn Store.fast_del_one(mut s: Store, db_idx: u64, key_bytes: [u8], now_ms: i64) -> i64 {
+    let .Some(idx) = lookup_live_bytes(mut s, db_idx, key_bytes, now_ms) else { return 0i64 }
+    remove_slot(mut s.dbs[db_idx], idx)
+    1i64
+}
+
+/// Zero-alloc `STRLEN key` (`-1` = WrongType).
+pub fn Store.fast_strlen(mut s: Store, db_idx: u64, key_bytes: [u8], now_ms: i64) -> i64 {
+    let .Some(idx) = lookup_live_bytes(mut s, db_idx, key_bytes, now_ms) else { return 0i64 }
+    match s.dbs[db_idx].slots[idx].val {
+        .String { data } => data.len().to_i64()
+        _ => -1i64
+    }
+}
+
+/// Zero-alloc single-element `LPOP key` / `RPOP key` writing RESP bulk string directly into `out`.
+/// Returns `0` = Miss, `1` = Hit, `2` = WrongType.
+pub fn Store.fast_pop_one_into(
+    mut s: Store,
+    db_idx: u64,
+    key_bytes: [u8],
+    side: ListSide,
+    now_ms: i64,
+    mut out: std.bytes.Bytes,
+) -> u8 {
+    let .Some(idx) = lookup_live_bytes(mut s, db_idx, key_bytes, now_ms) else { return 0u8 }
+    if !(s.dbs[db_idx].slots[idx].val is .List { .. }) { return 2u8 }
+    let old = std.mem.replace(mut s.dbs[db_idx].slots[idx].val, .String { data: std.bytes.Bytes.new() })
+    let l = match move old {
+        .List { obj } => move obj
+        _ => ListObj.new()
+    }
+    let popped = if side == .Left { l.items.pop_front() } else { l.items.pop_back() }
+    let is_empty = l.items.len() == 0u64
+    if is_empty {
+        remove_slot(mut s.dbs[db_idx], idx)
+    } else {
+        s.dbs[db_idx].slots[idx].val = .List { obj: move l }
+        s.dbs[db_idx].slots[idx].version = next_version(mut s)
+        s.dbs[db_idx].slots[idx].lru_ms = now_ms
+    }
+    match move popped {
+        .Some(item) => {
+            let v = item.view_of()
+            out.push_byte(36u8)
+            out.push_u64(v.len())
+            out.push_str("\r\n")
+            out.push_bytes(v)
+            out.push_str("\r\n")
+            1u8
+        }
+        .None => 0u8
+    }
+}
+
+/// Zero-alloc-on-existing single-member `SADD key member`.
+pub fn Store.fast_sadd_one(
+    mut s: Store,
+    db_idx: u64,
+    key_bytes: [u8],
+    member_bytes: [u8],
+    now_ms: i64,
+) -> SetIntOutcome {
+    let existing = lookup_live_bytes(mut s, db_idx, key_bytes, now_ms)
+    if existing is .Some(idx) {
+        if !(s.dbs[db_idx].slots[idx].val is .Set { .. }) { return .WrongType }
+        let old = std.mem.replace(mut s.dbs[db_idx].slots[idx].val, .String { data: std.bytes.Bytes.new() })
+        let st = match move old {
+            .Set { obj } => move obj
+            _ => SetObj.new()
+        }
+        let mh = fnv1a_raw(member_bytes)
+        let already: bool = try {
+            let _ = st.members.find(mh, |k: Key| bytes_eq_slice(k.raw.view_of(), member_bytes))?
+            true
+        } catch {
+            std.NotFound { .. } => false
+        }
+        let added: i64 = if already {
+            0i64
+        } else {
+            let _ = st.members.insert(Key.from_slice(member_bytes), 1u8)
+            1i64
+        }
+        s.dbs[db_idx].slots[idx].val = .Set { obj: move st }
+        if added > 0i64 {
+            s.dbs[db_idx].slots[idx].version = next_version(mut s)
+            s.dbs[db_idx].slots[idx].lru_ms = now_ms
+        }
+        .Ok { value: added }
+    } else {
+        let st = SetObj.new()
+        let _ = st.members.insert(Key.from_slice(member_bytes), 1u8)
+        let _ = insert_new_slot(mut s, db_idx, Key.from_slice(key_bytes), .Set { obj: move st }, false, 0i64, now_ms)
+        .Ok { value: 1i64 }
+    }
+}
+
+/// Zero-alloc single-member `SREM key member`.
+pub fn Store.fast_srem_one(
+    mut s: Store,
+    db_idx: u64,
+    key_bytes: [u8],
+    member_bytes: [u8],
+    now_ms: i64,
+) -> SetIntOutcome {
+    let .Some(idx) = lookup_live_bytes(mut s, db_idx, key_bytes, now_ms) else { return .Ok { value: 0i64 } }
+    if !(s.dbs[db_idx].slots[idx].val is .Set { .. }) { return .WrongType }
+    let old = std.mem.replace(mut s.dbs[db_idx].slots[idx].val, .String { data: std.bytes.Bytes.new() })
+    let st = match move old {
+        .Set { obj } => move obj
+        _ => SetObj.new()
+    }
+    let mh = fnv1a_raw(member_bytes)
+    let found: bool = try {
+        let _ = st.members.find(mh, |k: Key| bytes_eq_slice(k.raw.view_of(), member_bytes))?
+        true
+    } catch {
+        std.NotFound { .. } => false
+    }
+    let removed: i64 = if found {
+        let _ = st.members.remove(Key.from_slice(member_bytes))
+        1i64
+    } else {
+        0i64
+    }
+    if st.members.len() == 0u64 {
+        remove_slot(mut s.dbs[db_idx], idx)
+    } else {
+        s.dbs[db_idx].slots[idx].val = .Set { obj: move st }
+        if removed > 0i64 {
+            s.dbs[db_idx].slots[idx].version = next_version(mut s)
+            s.dbs[db_idx].slots[idx].lru_ms = now_ms
+        }
+    }
+    .Ok { value: removed }
+}
+
+/// Zero-alloc `ZSCORE key member` lookup.
+/// Returns `.Some(score)` on hit; sets `wrong_type` via return enum.
+pub fn Store.fast_zscore(
+    mut s: Store,
+    db_idx: u64,
+    key_bytes: [u8],
+    member_bytes: [u8],
+    now_ms: i64,
+) -> ZScoreOutcome {
+    let .Some(idx) = lookup_live_bytes(mut s, db_idx, key_bytes, now_ms) else { return .Miss }
+    match s.dbs[db_idx].slots[idx].val {
+        .ZSet { obj } => {
+            let mh = fnv1a_raw(member_bytes)
+            let found_zi: Option<u64> = try {
+                .Some(obj.dict.find(mh, |k: Key| bytes_eq_slice(k.raw.view_of(), member_bytes))?)
+            } catch {
+                std.NotFound { .. } => .None
+            }
+            match found_zi {
+                .Some(zi) => .Hit { value: obj.dict.values_view()[zi] }
+                .None => .Miss
+            }
+        }
+        _ => .WrongType
+    }
+}

@@ -63,6 +63,15 @@ priv fn handle_move(
 
 priv fn handle_role(opts: RuntimeOptions, args: [std.bytes.Bytes], mut out: std.bytes.Bytes) {
     if args.len() != 1u64 { err_arity(mut out, "role"); return }
+    if opts.sentinel_mode {
+        resp.encode_array_header(mut out, 2u64)
+        resp.encode_bulk_str(mut out, "sentinel")
+        resp.encode_array_header(mut out, opts.sentinel_primary_names.len())
+        for nm in opts.sentinel_primary_names {
+            resp.encode_bulk_str(mut out, nm)
+        }
+        return
+    }
     if opts.repl_is_replica {
         resp.encode_array_header(mut out, 5u64)
         resp.encode_bulk_str(mut out, "slave")

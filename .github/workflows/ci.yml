@@ -70,3 +70,6 @@ jobs:
 
       - name: Run 6-node Valkey Cluster (slots, MOVED/ASK, migration & crash failover) suite
         run: python3 tools/conformance/cluster_suite.py ./target/bloodkey
+
+      - name: Run 3-Sentinel HA (auto-discovery, SDOWN/ODOWN, majority failover & FLUSHCONFIG) suite
+        run: python3 tools/conformance/sentinel_suite.py ./target/bloodkey

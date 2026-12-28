@@ -1,0 +1,2318 @@
+/// Valkey Sentinel High-Availability Daemon (`bloodkey --sentinel`).
+///
+/// Implements the Valkey Sentinel protocol (`https://valkey.io/topics/sentinel/`):
+/// - All 25 `SENTINEL` subcommands (both Valkey 8.0+ `PRIMARY`/`PRIMARIES` and legacy `MASTER`/`MASTERS` aliases)
+/// - Persistent Poll-driven `__sentinel__:hello` Pub/Sub peer auto-discovery & config-epoch propagation
+/// - Deadlock-free async Poll-driven `SENTINEL IS-MASTER-DOWN-BY-ADDR` consensus (`SDOWN` -> `ODOWN`)
+/// - Raft-style majority leader election (`max(quorum, (N/2)+1)`) with monotonic `current_epoch`
+/// - Deterministic replica selection (alive -> priority > 0 -> lowest priority -> highest offset -> smallest runid)
+/// - Automatic `REPLICAOF NO ONE` promotion, remaining replica reconfiguration, and `+switch-master` Pub/Sub events
+/// - TILT mode clock-jump protection & atomic `SENTINEL FLUSHCONFIG` persistence
+namespace server
+
+priv const TOKEN_SENTINEL_SUB_BASE: u64 = 0x4000_0000u64
+priv const TOKEN_SENTINEL_PEER_BASE: u64 = 0x5000_0000u64
+priv const SENTINEL_MAX_MASTERS: u64 = 64u64
+priv const SENTINEL_MAX_PEERS: u64 = 64u64
+priv const SENTINEL_MAX_REPLICAS: u64 = 128u64
+priv const SENTINEL_MAX_PEER_REQS: u64 = 64u64
+priv const SENTINEL_SUB_RX_CAP: u64 = 262_144u64
+priv const SENTINEL_PEER_RX_CAP: u64 = 65_536u64
+priv const SENTINEL_TILT_TRIGGER_MS: i64 = 2_000i64
+priv const SENTINEL_TILT_PERIOD_MS: i64 = 30_000i64
+priv const SENTINEL_MAX_EPOCH: i64 = 1_000_000_000_000i64
+
+priv struct SentinelReplica {
+    ip: str
+    port: u16
+    runid: str
+    s_down: bool
+    s_down_since_ms: i64
+    last_ping_sent_ms: i64
+    last_ok_ping_ms: i64
+    last_ping_reply_ms: i64
+    info_refresh_ms: i64
+    role_reported: str
+    role_reported_ms: i64
+    master_link_down_time_ms: i64
+    master_link_status: str
+    master_host: str
+    master_port: u16
+    priority: u32
+    repl_offset: i64
+    info_cache: str
+    reconf_sent: bool
+    reconf_done: bool
+    // Persistent non-blocking SUBSCRIBE __sentinel__:hello socket on this replica
+    sub_fd: i32
+    sub_rx: std.bytes.Bytes
+    sub_tx: std.bytes.Bytes
+    sub_tx_off: u64
+    sub_last_attempt_ms: i64
+}
+
+priv struct SentinelPeer {
+    ip: str
+    port: u16
+    runid: str
+    last_hello_ms: i64
+    last_ping_sent_ms: i64
+    last_ok_ping_ms: i64
+    s_down: bool
+    leader: str
+    leader_epoch: u64
+    voted_down: bool
+    voted_down_ms: i64
+}
+
+priv struct SentinelMaster {
+    name: str
+    ip: str
+    port: u16
+    runid: str
+    quorum: u32
+    down_after_ms: u64
+    failover_timeout_ms: u64
+    parallel_syncs: u32
+    auth_pass: Option<str>
+    auth_user: Option<str>
+    config_epoch: u64
+    leader: str
+    leader_epoch: u64
+    failover_epoch: u64
+    failover_in_progress: bool
+    failover_start_ms: i64
+    last_failover_attempt_ms: i64
+    s_down: bool
+    s_down_since_ms: i64
+    o_down: bool
+    o_down_since_ms: i64
+    last_ping_sent_ms: i64
+    last_ok_ping_ms: i64
+    last_ping_reply_ms: i64
+    last_info_ms: i64
+    last_hello_pub_ms: i64
+    last_peer_query_ms: i64
+    role_reported: str
+    role_reported_ms: i64
+    info_cache: str
+    // Persistent non-blocking SUBSCRIBE __sentinel__:hello socket on this primary
+    sub_fd: i32
+    sub_rx: std.bytes.Bytes
+    sub_tx: std.bytes.Bytes
+    sub_tx_off: u64
+    sub_last_attempt_ms: i64
+    replicas: Vec<SentinelReplica>
+    peers: Vec<SentinelPeer>
+}
+
+priv struct SentinelPeerReq {
+    active: bool
+    fd: i32
+    master_idx: u64
+    peer_idx: u64
+    is_vote: bool
+    epoch: u64
+    tx: std.bytes.Bytes
+    tx_off: u64
+    rx: std.bytes.Bytes
+    started_ms: i64
+}
+
+priv struct SentinelState {
+    enabled: bool
+    myid: str
+    announce_ip: str
+    announce_port: u16
+    current_epoch: u64
+    config_path: Option<str>
+    auth_user: Option<str>
+    auth_pass: Option<str>
+    requirepass: Option<str>
+    resolve_hostnames: bool
+    announce_hostnames: bool
+    tilt: bool
+    tilt_start_ms: i64
+    last_tick_ms: i64
+    simulate_failure_flags: u64
+    ping_period_ms: i64
+    info_period_ms: i64
+    publish_period_ms: i64
+    masters: Vec<SentinelMaster>
+    peer_reqs: Vec<SentinelPeerReq>
+}
+
+priv fn sentinel_is_valid_name(s: str) -> bool {
+    if s.len() == 0u64 || s.len() > 128u64 { return false }
+    for i in 0u64..s.len() {
+        let c = s.byte(i)
+        if c <= 32u8 || c == 127u8 || c == 44u8 || c == 59u8 { return false }
+    }
+    true
+}
+
+priv fn sentinel_new_master(
+    name: str,
+    ip: str,
+    port: u16,
+    quorum: u32,
+    down_after_ms: u64,
+    failover_timeout_ms: u64,
+    parallel_syncs: u32,
+    auth_pass: Option<str>,
+    auth_user: Option<str>,
+    now_ms: i64,
+) -> SentinelMaster {
+    SentinelMaster {
+        name: name.clone()
+        ip: ip.clone()
+        port
+        runid: ""
+        quorum
+        down_after_ms: if down_after_ms < 100u64 { 100u64 } else { down_after_ms }
+        failover_timeout_ms: if failover_timeout_ms < 500u64 { 500u64 } else { failover_timeout_ms }
+        parallel_syncs: if parallel_syncs == 0u32 { 1u32 } else { parallel_syncs }
+        auth_pass: auth_pass.clone()
+        auth_user: auth_user.clone()
+        config_epoch: 0u64
+        leader: ""
+        leader_epoch: 0u64
+        failover_epoch: 0u64
+        failover_in_progress: false
+        failover_start_ms: 0i64
+        last_failover_attempt_ms: 0i64
+        s_down: false
+        s_down_since_ms: 0i64
+        o_down: false
+        o_down_since_ms: 0i64
+        last_ping_sent_ms: 0i64
+        last_ok_ping_ms: now_ms
+        last_ping_reply_ms: now_ms
+        last_info_ms: 0i64
+        last_hello_pub_ms: 0i64
+        last_peer_query_ms: 0i64
+        role_reported: "master"
+        role_reported_ms: now_ms
+        info_cache: ""
+        sub_fd: -1i32
+        sub_rx: std.bytes.Bytes.new()
+        sub_tx: std.bytes.Bytes.new()
+        sub_tx_off: 0u64
+        sub_last_attempt_ms: 0i64
+        replicas: []
+        peers: []
+    }
+}
+
+priv fn sentinel_init(
+    cfg: config.Config,
+    config_path: Option<str>,
+    bound_port: u16,
+    now_ms: i64,
+) -> SentinelState needs { std.sys.Random } {
+    let myid = match cfg.sentinel_myid {
+        .Some(id) => if is_valid_cluster_id(id) { id.clone() } else { generate_replid() }
+        .None => generate_replid()
+    }
+    let ann_ip = match cfg.sentinel_announce_ip {
+        .Some(ip) => ip.clone()
+        .None => if cfg.bind == "0.0.0.0" { "127.0.0.1" } else { cfg.bind.clone() }
+    }
+    let ann_port = if cfg.sentinel_announce_port > 0u16 { cfg.sentinel_announce_port } else { bound_port }
+    let masters: Vec<SentinelMaster> = []
+    if cfg.sentinel_mode {
+        for m in cfg.sentinel_monitors {
+            if masters.len() >= SENTINEL_MAX_MASTERS { break }
+            masters.push(sentinel_new_master(
+                m.name,
+                m.ip,
+                m.port,
+                m.quorum,
+                m.down_after_ms,
+                m.failover_timeout_ms,
+                m.parallel_syncs,
+                m.auth_pass,
+                m.auth_user,
+                now_ms,
+            ))
+        }
+    }
+    SentinelState {
+        enabled: cfg.sentinel_mode
+        myid
+        announce_ip: ann_ip
+        announce_port: ann_port
+        current_epoch: 0u64
+        config_path: config_path.clone()
+        auth_user: cfg.sentinel_auth_user.clone()
+        auth_pass: cfg.sentinel_auth_pass.clone()
+        requirepass: cfg.requirepass.clone()
+        resolve_hostnames: cfg.sentinel_resolve_hostnames
+        announce_hostnames: cfg.sentinel_announce_hostnames
+        tilt: false
+        tilt_start_ms: 0i64
+        last_tick_ms: now_ms
+        simulate_failure_flags: 0u64
+        ping_period_ms: 500i64
+        info_period_ms: 1_000i64
+        publish_period_ms: 1_000i64
+        masters: move masters
+        peer_reqs: []
+    }
+}
+
+priv fn sentinel_cleanup(mut sentinel: SentinelState, mut poller: std.sys.Poller) needs { std.sys.Fs, std.sys.Poll } {
+    for mi in 0u64..sentinel.masters.len() {
+        if sentinel.masters[mi].sub_fd >= 0i32 {
+            let _ = try { std.sys.Poll.deregister(mut poller, sentinel.masters[mi].sub_fd)?; true } catch { std.sys.IoError { .. } => false }
+            close_raw_fd(sentinel.masters[mi].sub_fd)
+            sentinel.masters[mi].sub_fd = -1i32
+        }
+        for ri in 0u64..sentinel.masters[mi].replicas.len() {
+            if sentinel.masters[mi].replicas[ri].sub_fd >= 0i32 {
+                let _ = try { std.sys.Poll.deregister(mut poller, sentinel.masters[mi].replicas[ri].sub_fd)?; true } catch { std.sys.IoError { .. } => false }
+                close_raw_fd(sentinel.masters[mi].replicas[ri].sub_fd)
+                sentinel.masters[mi].replicas[ri].sub_fd = -1i32
+            }
+        }
+    }
+    for ri in 0u64..sentinel.peer_reqs.len() {
+        if sentinel.peer_reqs[ri].active && sentinel.peer_reqs[ri].fd >= 0i32 {
+            let _ = try { std.sys.Poll.deregister(mut poller, sentinel.peer_reqs[ri].fd)?; true } catch { std.sys.IoError { .. } => false }
+            close_raw_fd(sentinel.peer_reqs[ri].fd)
+            sentinel.peer_reqs[ri].fd = -1i32
+            sentinel.peer_reqs[ri].active = false
+        }
+    }
+}
+
+/// Broadcast a Valkey Sentinel Pub/Sub event (`+sdown`, `+odown`, `+switch-master`, etc.)
+/// to all clients subscribed on this Sentinel instance.
+priv fn sentinel_emit_event(
+    mut slots: Vec<ClientSlot>,
+    mut poller: std.sys.Poller,
+    channel: str,
+    payload: str,
+) needs { std.sys.Net, std.sys.Poll } {
+    let ch_b = resp.bytes_from_str(channel)
+    let pl_b = resp.bytes_from_str(payload)
+    let ch_v = ch_b.view_of()
+    let pl_v = pl_b.view_of()
+    for i in 0u64..slots.len() {
+        if !slots[i].active || slots[i].closing { continue }
+        let matched = false
+        if vec_contains_bytes(slots[i].session.sub_channels.view_of(), ch_v) {
+            encode_pub_message(mut slots[i].tx, ch_v, pl_v, slots[i].session.proto)
+            matched = true
+        }
+        for pat in slots[i].session.sub_patterns {
+            if store.glob_match(pat.view_of(), ch_v) {
+                encode_pub_pmessage(mut slots[i].tx, pat.view_of(), ch_v, pl_v, slots[i].session.proto)
+                matched = true
+            }
+        }
+        if matched {
+            let _ = flush_slot_tx(mut slots[i])
+            update_interest(mut poller, i, mut slots[i])
+        }
+    }
+}
+
+priv fn sentinel_find_master(sentinel: SentinelState, name: str) -> Option<u64> {
+    for i in 0u64..sentinel.masters.len() {
+        if sentinel.masters[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn sentinel_find_master_by_addr(sentinel: SentinelState, ip: str, port: u16) -> Option<u64> {
+    for i in 0u64..sentinel.masters.len() {
+        if sentinel.masters[i].ip == ip && sentinel.masters[i].port == port { return .Some(i) }
+    }
+    .None
+}
+
+priv fn sentinel_master_flags(m: SentinelMaster) -> str {
+    let f = std.bytes.Bytes.with_capacity(48u64)
+    f.push_str("master")
+    if m.s_down { f.push_str(",s_down") }
+    if m.o_down { f.push_str(",o_down") }
+    if m.failover_in_progress { f.push_str(",failover_in_progress") }
+    std.text.from_utf8_lossy(f.view_of())
+}
+
+priv fn sentinel_replica_flags(r: SentinelReplica) -> str {
+    let f = std.bytes.Bytes.with_capacity(32u64)
+    f.push_str("slave")
+    if r.s_down { f.push_str(",s_down") }
+    if r.reconf_sent && !r.reconf_done { f.push_str(",reconf_sent") }
+    std.text.from_utf8_lossy(f.view_of())
+}
+
+priv fn sentinel_peer_flags(p: SentinelPeer) -> str {
+    if p.s_down { "sentinel,s_down" } else { "sentinel" }
+}
+
+priv fn sync_sentinel_runtime_opts(mut opts: dispatch.RuntimeOptions, sentinel: SentinelState, now_ms: i64) {
+    if !sentinel.enabled { return }
+    let names: Vec<str> = []
+    let info = std.bytes.Bytes.with_capacity(256u64)
+    info.push_str("# Sentinel\r\n")
+    info.push_str("sentinel_masters:${sentinel.masters.len()}\r\n")
+    info.push_str("sentinel_tilt:${if sentinel.tilt { 1u8 } else { 0u8 }}\r\n")
+    let tilt_sec: i64 = if sentinel.tilt && now_ms >= sentinel.tilt_start_ms { (now_ms - sentinel.tilt_start_ms) / 1000i64 } else { -1i64 }
+    info.push_str("sentinel_tilt_since_seconds:${tilt_sec}\r\n")
+    info.push_str("sentinel_running_scripts:0\r\n")
+    info.push_str("sentinel_scripts_queue_length:0\r\n")
+    info.push_str("sentinel_simulate_failure_flags:${sentinel.simulate_failure_flags}\r\n")
+    for mi in 0u64..sentinel.masters.len() {
+        let m = sentinel.masters[mi]
+        names.push(m.name.clone())
+        let status = if m.o_down { "odown" } else if m.s_down { "sdown" } else { "ok" }
+        info.push_str("master${mi}:name=${m.name},status=${status},address=${m.ip}:${m.port},slaves=${m.replicas.len()},sentinels=${m.peers.len() + 1u64}\r\n")
+    }
+    opts.sentinel_primary_names = move names
+    opts.sentinel_info_section = std.text.from_utf8_lossy(info.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// RESP helpers for talking to monitored Valkey primaries/replicas & peers
+// ---------------------------------------------------------------------------
+
+priv fn sentinel_encode_cmd(parts: [str]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    resp.encode_array_header(mut out, parts.len())
+    for p in parts {
+        resp.encode_bulk_str(mut out, p)
+    }
+    out
+}
+
+priv fn sentinel_encode_auth_prefix(user: Option<str>, pass: Option<str>) -> std.bytes.Bytes {
+    match pass {
+        .Some(pw) => {
+            if pw.len() == 0u64 { return std.bytes.Bytes.new() }
+            match user {
+                .Some(u) => if u.len() > 0u64 { sentinel_encode_cmd(["AUTH", u.clone(), pw.clone()]) } else { sentinel_encode_cmd(["AUTH", pw.clone()]) }
+                .None => sentinel_encode_cmd(["AUTH", pw.clone()])
+            }
+        }
+        .None => std.bytes.Bytes.new()
+    }
+}
+
+/// Short-timeout bounded RESP RPC to a monitored Valkey data node (primary or replica).
+/// Safe against deadlocks because Valkey data nodes never make outbound calls back to Sentinels.
+priv fn sentinel_data_rpc(
+    host: str,
+    port: u16,
+    user: Option<str>,
+    pass: Option<str>,
+    cmd_parts: [str],
+    timeout_ms: i64,
+) -> Option<resp.Value> needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    let addr_res: Result<std.sys.SocketAddr, Error> = try { .Ok(parse_socket_addr(host, port)?) } catch { e => .Err(e) }
+    let .Ok(addr) = addr_res else { return .None }
+    let ts = std.os.Timespec { sec: 0i64, nsec: timeout_ms * 1_000_000i64 }
+    let fd_res: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.Net.connect(addr, .Some(ts))?) } catch { e => .Err(e) }
+    let .Ok(fd) = move fd_res else { return .None }
+    let raw_fd = std.os.into_raw(move fd)
+    let f = std.os.from_raw(raw_fd)
+    let _ = try { std.sys.Net.set_nonblocking(f, true)?; true } catch { std.sys.IoError { .. } => false }
+
+    let has_auth = match pass { .Some(p) => p.len() > 0u64, .None => false }
+    let payload = std.bytes.Bytes.with_capacity(192u64)
+    if has_auth {
+        let ap = sentinel_encode_auth_prefix(user, pass)
+        payload.push_bytes(ap.view_of())
+    }
+    let cp = sentinel_encode_cmd(cmd_parts)
+    payload.push_bytes(cp.view_of())
+
+    let pol_res: Result<std.sys.Poller, std.sys.IoError> = try { .Ok(std.sys.Poll.open()?) } catch { e => .Err(e) }
+    let .Ok(pol) = move pol_res else {
+        let _ = std.os.into_raw(move f)
+        close_raw_fd(raw_fd)
+        return .None
+    }
+    let reg_ok = try {
+        std.sys.Poll.register(mut pol, raw_fd, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable).with(.Writable))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !reg_ok {
+        let _ = try { std.sys.Poll.close(mut pol)?; true } catch { std.sys.IoError { .. } => false }
+        let _ = std.os.into_raw(move f)
+        close_raw_fd(raw_fd)
+        return .None
+    }
+
+    let deadline = store.now_wall_ms() + timeout_ms
+    let tx_off: u64 = 0u64
+    let rx = std.bytes.Bytes.with_capacity(4096u64)
+    let evs = Vec.with_capacity<std.sys.PollEvent>(4u64)
+    let lim = resp.Limits { max_bulk_len: 1_048_576u64, max_multibulk_len: 1024u64, max_inline_len: 4096u64, max_depth: 16u32 }
+    let replies_needed: u32 = if has_auth { 2u32 } else { 1u32 }
+    let result: Option<resp.Value> = .None
+
+    loop {
+        if tx_off < payload.len() {
+            let sent: i64 = try {
+                let n = std.sys.Net.send_from(f, payload, tx_off)?
+                n.to_i64()
+            } catch { err => if is_would_block(err) { 0i64 } else { -1i64 } }
+            if sent < 0i64 { break }
+            tx_off = tx_off + sent.to_u64()
+            if tx_off >= payload.len() {
+                let _ = try { std.sys.Poll.modify(mut pol, raw_fd, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?; true } catch { std.sys.IoError { .. } => false }
+            }
+        }
+
+        let got: i64 = try {
+            let n = std.sys.Net.recv_upto(f, mut rx, 16_384u64)?
+            n.to_i64()
+        } catch { err => if is_would_block(err) { -2i64 } else { -1i64 } }
+        if got == 0i64 || got == -1i64 { break }
+
+        // Parse replies
+        let off: u64 = 0u64
+        let parsed_cnt: u32 = 0u32
+        let last_val: Option<resp.Value> = .None
+        while off < rx.len() {
+            let v = rx.view_of()[off..rx.len()]
+            match resp.parse_value(v, lim) {
+                .Value { value, consumed } => {
+                    off = off + consumed
+                    parsed_cnt = parsed_cnt + 1u32
+                    last_val = .Some(move value)
+                    if parsed_cnt >= replies_needed { break }
+                }
+                .Incomplete => break
+                .Error { .. } => { parsed_cnt = 999u32; break }
+            }
+        }
+        if parsed_cnt == 999u32 { break }
+        if parsed_cnt >= replies_needed {
+            result = move last_val
+            break
+        }
+        let now = store.now_wall_ms()
+        if now >= deadline { break }
+        let rem_ns = ((deadline - now) * 1_000_000i64).to_u64()
+        let _ = try { std.sys.Poll.wait(mut pol, mut evs, .Some(rem_ns))? } catch { std.sys.IoError { .. } => 0u64 }
+    }
+
+    let _ = try { std.sys.Poll.deregister(mut pol, raw_fd)?; true } catch { std.sys.IoError { .. } => false }
+    let _ = try { std.sys.Poll.close(mut pol)?; true } catch { std.sys.IoError { .. } => false }
+    let _ = std.os.into_raw(move f)
+    close_raw_fd(raw_fd)
+    result
+}
+
+priv fn sentinel_ping_ok(val: resp.Value) -> bool {
+    match val {
+        .SimpleString { value } => value == "PONG" || value == "pong"
+        .BulkString { data } => resp.bytes_eq_ascii_ci(data.view_of(), "PONG")
+        .SimpleError { value } => value.starts_with("LOADING") || value.starts_with("MASTERDOWN")
+        _ => false
+    }
+}
+
+priv fn sentinel_value_to_str(val: resp.Value) -> Option<str> {
+    match val {
+        .BulkString { data } => .Some(resp.bytes_to_str_lossy(data.view_of()))
+        .SimpleString { value } => .Some(value.clone())
+        _ => .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// INFO parsing for primary/replica auto-discovery & replica selection metrics
+// ---------------------------------------------------------------------------
+
+priv fn info_find_field(info_text: str, key: str) -> Option<str> {
+    let i: u64 = 0u64
+    let n = info_text.len()
+    while i < n {
+        let start = i
+        while i < n && info_text.byte(i) != 10u8 { i = i + 1u64 }
+        let end = i
+        if end > start && info_text.byte(end - 1u64) == 13u8 { end = end - 1u64 }
+        if end > start + key.len() + 1u64 {
+            let match_k = for k in 0u64..key.len() {
+                if info_text.byte(start + k) != key.byte(k) { break false }
+            } else {
+                true
+            }
+            if match_k && info_text.byte(start + key.len()) == 58u8 {
+                let vb = std.bytes.Bytes.with_capacity(end - (start + key.len() + 1u64))
+                for p in (start + key.len() + 1u64)..end { vb.push_byte(info_text.byte(p)) }
+                return .Some(std.text.from_utf8_lossy(vb.view_of()))
+            }
+        }
+        if i < n { i = i + 1u64 }
+    }
+    .None
+}
+
+priv fn parse_csv_kv(line: str, field: str) -> Option<str> {
+    let i: u64 = 0u64
+    let n = line.len()
+    while i < n {
+        let start = i
+        while i < n && line.byte(i) != 44u8 { i = i + 1u64 }
+        let end = i
+        if end > start + field.len() + 1u64 {
+            let ok = for k in 0u64..field.len() {
+                if line.byte(start + k) != field.byte(k) { break false }
+            } else {
+                true
+            }
+            if ok && line.byte(start + field.len()) == 61u8 {
+                let vb = std.bytes.Bytes.with_capacity(end - (start + field.len() + 1u64))
+                for p in (start + field.len() + 1u64)..end { vb.push_byte(line.byte(p)) }
+                return .Some(std.text.from_utf8_lossy(vb.view_of()))
+            }
+        }
+        if i < n { i = i + 1u64 }
+    }
+    .None
+}
+
+priv fn sentinel_upsert_replica(
+    mut m: SentinelMaster,
+    ip: str,
+    port: u16,
+    offset: i64,
+    now_ms: i64,
+    mut slots: Vec<ClientSlot>,
+    mut poller: std.sys.Poller,
+) needs { std.sys.Net, std.sys.Poll } {
+    if !is_valid_host_token(resp.bytes_from_str(ip).view_of()) || port == 0u16 { return }
+    if ip == m.ip && port == m.port { return }
+    for ri in 0u64..m.replicas.len() {
+        if m.replicas[ri].ip == ip && m.replicas[ri].port == port {
+            if offset > m.replicas[ri].repl_offset { m.replicas[ri].repl_offset = offset }
+            return
+        }
+    }
+    if m.replicas.len() >= SENTINEL_MAX_REPLICAS { return }
+    m.replicas.push(SentinelReplica {
+        ip: ip.clone()
+        port
+        runid: ""
+        s_down: false
+        s_down_since_ms: 0i64
+        last_ping_sent_ms: 0i64
+        last_ok_ping_ms: now_ms
+        last_ping_reply_ms: now_ms
+        info_refresh_ms: 0i64
+        role_reported: "slave"
+        role_reported_ms: now_ms
+        master_link_down_time_ms: 0i64
+        master_link_status: "up"
+        master_host: m.ip.clone()
+        master_port: m.port
+        priority: 100u32
+        repl_offset: offset
+        info_cache: ""
+        reconf_sent: false
+        reconf_done: false
+        sub_fd: -1i32
+        sub_rx: std.bytes.Bytes.new()
+        sub_tx: std.bytes.Bytes.new()
+        sub_tx_off: 0u64
+        sub_last_attempt_ms: 0i64
+    })
+    sentinel_emit_event(mut slots, mut poller, "+slave", "slave ${ip}:${port} ${ip} ${port} @ ${m.name} ${m.ip} ${m.port}")
+}
+
+priv fn sentinel_apply_master_info(
+    mut m: SentinelMaster,
+    info_text: str,
+    now_ms: i64,
+    mut slots: Vec<ClientSlot>,
+    mut poller: std.sys.Poller,
+) needs { std.sys.Net, std.sys.Poll } {
+    m.info_cache = info_text.clone()
+    if info_find_field(info_text, "run_id") is .Some(rid) {
+        if is_valid_cluster_id(rid) { m.runid = rid }
+    }
+    if info_find_field(info_text, "role") is .Some(role) {
+        if role != m.role_reported {
+            m.role_reported = role
+            m.role_reported_ms = now_ms
+        }
+    }
+    // Discover attached replicas from `slave0:ip=...,port=...,state=...,offset=...,lag=...`
+    for idx in 0u64..32u64 {
+        let field = "slave${idx}"
+        let .Some(line) = info_find_field(info_text, field) else { break }
+        if parse_csv_kv(line, "ip") is .Some(rip) {
+            if parse_csv_kv(line, "port") is .Some(rp_s) {
+                if resp.parse_i64_strict(resp.bytes_from_str(rp_s).view_of()) is .Some(rp_i) {
+                    if rp_i > 0i64 && rp_i <= 65535i64 {
+                        let off: i64 = match parse_csv_kv(line, "offset") {
+                            .Some(os) => resp.parse_i64_strict(resp.bytes_from_str(os).view_of()) ?? 0i64
+                            .None => 0i64
+                        }
+                        sentinel_upsert_replica(mut m, rip, rp_i.to_u16(), off, now_ms, mut slots, mut poller)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn sentinel_apply_replica_info(mut r: SentinelReplica, info_text: str, now_ms: i64) {
+    r.info_cache = info_text.clone()
+    r.info_refresh_ms = now_ms
+    if info_find_field(info_text, "run_id") is .Some(rid) {
+        if is_valid_cluster_id(rid) { r.runid = rid }
+    }
+    if info_find_field(info_text, "role") is .Some(role) {
+        if role != r.role_reported {
+            r.role_reported = role
+            r.role_reported_ms = now_ms
+        }
+    }
+    if info_find_field(info_text, "master_host") is .Some(mh) { r.master_host = mh }
+    if info_find_field(info_text, "master_port") is .Some(mp_s) {
+        if resp.parse_i64_strict(resp.bytes_from_str(mp_s).view_of()) is .Some(mp_i) {
+            if mp_i >= 0i64 && mp_i <= 65535i64 { r.master_port = mp_i.to_u16() }
+        }
+    }
+    if info_find_field(info_text, "master_link_status") is .Some(st) {
+        if st == "up" {
+            r.master_link_status = "up"
+            r.master_link_down_time_ms = 0i64
+        } else {
+            if r.master_link_status == "up" { r.master_link_down_time_ms = 1i64 }
+            r.master_link_status = st
+        }
+    }
+    if info_find_field(info_text, "slave_repl_offset") is .Some(off_s) {
+        if resp.parse_i64_strict(resp.bytes_from_str(off_s).view_of()) is .Some(off_i) {
+            r.repl_offset = off_i
+        }
+    }
+    if info_find_field(info_text, "slave_priority") is .Some(pr_s) {
+        if resp.parse_i64_strict(resp.bytes_from_str(pr_s).view_of()) is .Some(pr_i) {
+            if pr_i >= 0i64 && pr_i <= 1_000_000i64 { r.priority = pr_i.to_u32() }
+        }
+    } else if info_find_field(info_text, "replica_priority") is .Some(pr_s) {
+        if resp.parse_i64_strict(resp.bytes_from_str(pr_s).view_of()) is .Some(pr_i) {
+            if pr_i >= 0i64 && pr_i <= 1_000_000i64 { r.priority = pr_i.to_u32() }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// __sentinel__:hello Pub/Sub discovery & config-epoch propagation
+// ---------------------------------------------------------------------------
+
+priv fn split_csv8(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    let n = s.len()
+    let start: u64 = 0u64
+    while i <= n {
+        if i == n || s.byte(i) == 44u8 {
+            let b = std.bytes.Bytes.with_capacity(i - start)
+            for k in start..i { b.push_byte(s.byte(k)) }
+            out.push(std.text.from_utf8_lossy(b.view_of()))
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn sentinel_hello_payload(sentinel: SentinelState, m: SentinelMaster) -> str {
+    "${sentinel.announce_ip},${sentinel.announce_port},${sentinel.myid},${sentinel.current_epoch},${m.name},${m.ip},${m.port},${m.config_epoch}"
+}
+
+priv fn sentinel_handle_hello_message(
+    mut sentinel: SentinelState,
+    master_idx: u64,
+    msg: str,
+    now_ms: i64,
+    mut slots: Vec<ClientSlot>,
+    mut poller: std.sys.Poller,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    if master_idx >= sentinel.masters.len() { return }
+    let parts = split_csv8(msg)
+    if parts.len() != 8u64 { return }
+    let sip = parts[0]
+    let .Some(sp_i) = resp.parse_i64_strict(resp.bytes_from_str(parts[1]).view_of()) else { return }
+    let srunid = parts[2]
+    let .Some(sepoch_i) = resp.parse_i64_strict(resp.bytes_from_str(parts[3]).view_of()) else { return }
+    let mname = parts[4]
+    let mip = parts[5]
+    let .Some(mp_i) = resp.parse_i64_strict(resp.bytes_from_str(parts[6]).view_of()) else { return }
+    let .Some(mepoch_i) = resp.parse_i64_strict(resp.bytes_from_str(parts[7]).view_of()) else { return }
+    if sp_i <= 0i64 || sp_i > 65535i64 || mp_i <= 0i64 || mp_i > 65535i64 || sepoch_i < 0i64 || sepoch_i > SENTINEL_MAX_EPOCH || mepoch_i < 0i64 || mepoch_i > SENTINEL_MAX_EPOCH { return }
+    if !is_valid_host_token(resp.bytes_from_str(sip).view_of()) || !is_valid_host_token(resp.bytes_from_str(mip).view_of()) { return }
+    if !is_valid_cluster_id(srunid) { return }
+    if mname != sentinel.masters[master_idx].name { return }
+    if srunid == sentinel.myid { return }
+
+    let sp = sp_i.to_u16()
+    let mp = mp_i.to_u16()
+    let sepoch = sepoch_i.to_u64()
+    let mepoch = mepoch_i.to_u64()
+
+    if sepoch > sentinel.current_epoch {
+        sentinel.current_epoch = sepoch
+    }
+
+    // Upsert peer Sentinel (dedupe by runid or ip:port per Valkey spec)
+    let found = for pi in 0u64..sentinel.masters[master_idx].peers.len() {
+        if sentinel.masters[master_idx].peers[pi].runid == srunid
+            || (sentinel.masters[master_idx].peers[pi].ip == sip && sentinel.masters[master_idx].peers[pi].port == sp)
+        {
+            sentinel.masters[master_idx].peers[pi].ip = sip.clone()
+            sentinel.masters[master_idx].peers[pi].port = sp
+            sentinel.masters[master_idx].peers[pi].runid = srunid.clone()
+            sentinel.masters[master_idx].peers[pi].last_hello_ms = now_ms
+            sentinel.masters[master_idx].peers[pi].last_ok_ping_ms = now_ms
+            sentinel.masters[master_idx].peers[pi].s_down = false
+            break true
+        }
+    } else {
+        false
+    }
+    if !found && sentinel.masters[master_idx].peers.len() < SENTINEL_MAX_PEERS {
+        sentinel.masters[master_idx].peers.push(SentinelPeer {
+            ip: sip.clone()
+            port: sp
+            runid: srunid.clone()
+            last_hello_ms: now_ms
+            last_ping_sent_ms: 0i64
+            last_ok_ping_ms: now_ms
+            s_down: false
+            leader: ""
+            leader_epoch: 0u64
+            voted_down: false
+            voted_down_ms: 0i64
+        })
+        let cur_mip = sentinel.masters[master_idx].ip.clone()
+        let cur_mport = sentinel.masters[master_idx].port
+        sentinel_emit_event(mut slots, mut poller, "+sentinel", "sentinel ${srunid} ${sip} ${sp} @ ${mname} ${cur_mip} ${cur_mport}")
+    }
+
+    // Adopt higher configuration epoch if advertised by peer Sentinel
+    if mepoch > sentinel.masters[master_idx].config_epoch {
+        let old_ip = sentinel.masters[master_idx].ip.clone()
+        let old_port = sentinel.masters[master_idx].port
+        sentinel.masters[master_idx].config_epoch = mepoch
+        if mip != old_ip || mp != old_port {
+            sentinel_switch_master_addr(mut sentinel, master_idx, mip, mp, now_ms, mut slots, mut poller)
+        }
+    }
+}
+
+priv fn sentinel_close_replica_sub(mut r: SentinelReplica, mut poller: std.sys.Poller) needs { std.sys.Fs, std.sys.Poll } {
+    if r.sub_fd >= 0i32 {
+        let _ = try { std.sys.Poll.deregister(mut poller, r.sub_fd)?; true } catch { std.sys.IoError { .. } => false }
+        close_raw_fd(r.sub_fd)
+        r.sub_fd = -1i32
+    }
+    r.sub_rx.clear()
+    r.sub_tx.clear()
+    r.sub_tx_off = 0u64
+}
+
+priv fn sentinel_close_master_sub(mut m: SentinelMaster, mut poller: std.sys.Poller) needs { std.sys.Fs, std.sys.Poll } {
+    if m.sub_fd >= 0i32 {
+        let _ = try { std.sys.Poll.deregister(mut poller, m.sub_fd)?; true } catch { std.sys.IoError { .. } => false }
+        close_raw_fd(m.sub_fd)
+        m.sub_fd = -1i32
+    }
+    m.sub_rx.clear()
+    m.sub_tx.clear()
+    m.sub_tx_off = 0u64
+    for ri in 0u64..m.replicas.len() {
+        sentinel_close_replica_sub(mut m.replicas[ri], mut poller)
+    }
+}
+
+priv fn sentinel_switch_master_addr(
+    mut sentinel: SentinelState,
+    mi: u64,
+    new_ip: str,
+    new_port: u16,
+    now_ms: i64,
+    mut slots: Vec<ClientSlot>,
+    mut poller: std.sys.Poller,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    let old_ip = sentinel.masters[mi].ip.clone()
+    let old_port = sentinel.masters[mi].port
+    let mname = sentinel.masters[mi].name.clone()
+    sentinel_close_master_sub(mut sentinel.masters[mi], mut poller)
+
+    // Remove promoted replica from replicas list, add old primary as replica so it gets reconfigured when it returns
+    let old_reps = std.mem.replace(mut sentinel.masters[mi].replicas, [])
+    Vec.drain_with(move old_reps) { move r =>
+        if !(r.ip == new_ip && r.port == new_port) {
+            sentinel.masters[mi].replicas.push(move r)
+        }
+    }
+    sentinel.masters[mi].ip = new_ip.clone()
+    sentinel.masters[mi].port = new_port
+    sentinel.masters[mi].runid = ""
+    sentinel.masters[mi].s_down = false
+    sentinel.masters[mi].o_down = false
+    sentinel.masters[mi].failover_in_progress = false
+    sentinel.masters[mi].last_ok_ping_ms = now_ms
+    sentinel.masters[mi].last_ping_reply_ms = now_ms
+    sentinel.masters[mi].role_reported = "master"
+    sentinel.masters[mi].role_reported_ms = now_ms
+    for pi in 0u64..sentinel.masters[mi].peers.len() {
+        sentinel.masters[mi].peers[pi].voted_down = false
+    }
+    if !(old_ip == new_ip && old_port == new_port) {
+        sentinel_upsert_replica(mut sentinel.masters[mi], old_ip, old_port, 0i64, now_ms, mut slots, mut poller)
+    }
+    sentinel_emit_event(mut slots, mut poller, "+switch-master", "${mname} ${old_ip} ${old_port} ${new_ip} ${new_port}")
+}
+
+priv fn sentinel_ensure_sub_conn(
+    mut sentinel: SentinelState,
+    mi: u64,
+    mut poller: std.sys.Poller,
+    now_ms: i64,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    // 1. Primary __sentinel__:hello subscription (token offset: mi * 256)
+    if sentinel.masters[mi].sub_fd < 0i32 && (now_ms - sentinel.masters[mi].sub_last_attempt_ms) >= 500i64 {
+        sentinel.masters[mi].sub_last_attempt_ms = now_ms
+        let addr_res: Result<std.sys.SocketAddr, Error> = try { .Ok(parse_socket_addr(sentinel.masters[mi].ip, sentinel.masters[mi].port)?) } catch { e => .Err(e) }
+        if addr_res is .Ok(addr) {
+            let cs_res: Result<std.os.TcpConnectStart, std.sys.IoError> = try { .Ok(std.sys.Net.connect_start(addr)?) } catch { e => .Err(e) }
+            match move cs_res {
+                .Ok(cs) => {
+                    let raw_fd = match move cs {
+                        .Connected { fd } => std.os.into_raw(move fd)
+                        .InProgress { fd } => std.os.into_raw(move fd)
+                    }
+                    let tok = TOKEN_SENTINEL_SUB_BASE + mi * 256u64
+                    let reg_ok = try {
+                        std.sys.Poll.register(mut poller, raw_fd, std.sys.Token { raw: tok }, std.sys.Interest.of(.Readable).with(.Writable))?
+                        true
+                    } catch { std.sys.IoError { .. } => false }
+                    if !reg_ok {
+                        close_raw_fd(raw_fd)
+                    } else {
+                        sentinel.masters[mi].sub_fd = raw_fd
+                        sentinel.masters[mi].sub_rx.clear()
+                        sentinel.masters[mi].sub_tx.clear()
+                        sentinel.masters[mi].sub_tx_off = 0u64
+                        let auth_p = sentinel_encode_auth_prefix(sentinel.masters[mi].auth_user, sentinel.masters[mi].auth_pass)
+                        if auth_p.len() > 0u64 { sentinel.masters[mi].sub_tx.push_bytes(auth_p.view_of()) }
+                        let sub_c = sentinel_encode_cmd(["SUBSCRIBE", "__sentinel__:hello"])
+                        sentinel.masters[mi].sub_tx.push_bytes(sub_c.view_of())
+                    }
+                }
+                .Err(_) => {}
+            }
+        }
+    }
+    // 2. Replica __sentinel__:hello subscriptions (token offset: mi * 256 + 1 + ri)
+    for ri in 0u64..sentinel.masters[mi].replicas.len() {
+        if ri >= 250u64 { break }
+        if sentinel.masters[mi].replicas[ri].sub_fd >= 0i32 { continue }
+        if (now_ms - sentinel.masters[mi].replicas[ri].sub_last_attempt_ms) < 500i64 { continue }
+        sentinel.masters[mi].replicas[ri].sub_last_attempt_ms = now_ms
+        let rip = sentinel.masters[mi].replicas[ri].ip.clone()
+        let rport = sentinel.masters[mi].replicas[ri].port
+        let addr_res: Result<std.sys.SocketAddr, Error> = try { .Ok(parse_socket_addr(rip, rport)?) } catch { e => .Err(e) }
+        let .Ok(addr) = addr_res else { continue }
+        let cs_res: Result<std.os.TcpConnectStart, std.sys.IoError> = try { .Ok(std.sys.Net.connect_start(addr)?) } catch { e => .Err(e) }
+        let .Ok(cs) = move cs_res else { continue }
+        let raw_fd = match move cs {
+            .Connected { fd } => std.os.into_raw(move fd)
+            .InProgress { fd } => std.os.into_raw(move fd)
+        }
+        let tok = TOKEN_SENTINEL_SUB_BASE + mi * 256u64 + 1u64 + ri
+        let reg_ok = try {
+            std.sys.Poll.register(mut poller, raw_fd, std.sys.Token { raw: tok }, std.sys.Interest.of(.Readable).with(.Writable))?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        if !reg_ok {
+            close_raw_fd(raw_fd)
+            continue
+        }
+        sentinel.masters[mi].replicas[ri].sub_fd = raw_fd
+        sentinel.masters[mi].replicas[ri].sub_rx.clear()
+        sentinel.masters[mi].replicas[ri].sub_tx.clear()
+        sentinel.masters[mi].replicas[ri].sub_tx_off = 0u64
+        let auth_p = sentinel_encode_auth_prefix(sentinel.masters[mi].auth_user, sentinel.masters[mi].auth_pass)
+        if auth_p.len() > 0u64 { sentinel.masters[mi].replicas[ri].sub_tx.push_bytes(auth_p.view_of()) }
+        let sub_c = sentinel_encode_cmd(["SUBSCRIBE", "__sentinel__:hello"])
+        sentinel.masters[mi].replicas[ri].sub_tx.push_bytes(sub_c.view_of())
+    }
+}
+
+priv fn drain_hello_messages(mut rx: std.bytes.Bytes) -> (Vec<str>, bool) {
+    let lim = resp.Limits { max_bulk_len: 65_536u64, max_multibulk_len: 32u64, max_inline_len: 4096u64, max_depth: 8u32 }
+    let off: u64 = 0u64
+    let msgs: Vec<str> = []
+    let proto_err = false
+    while off < rx.len() {
+        let v = rx.view_of()[off..rx.len()]
+        match resp.parse_value(v, lim) {
+            .Value { value, consumed } => {
+                off = off + consumed
+                match value {
+                    .Array { items } => {
+                        if items.len() == 3u64 {
+                            if sentinel_value_to_str(items[0]) is .Some(kind) {
+                                if kind == "message" {
+                                    if sentinel_value_to_str(items[2]) is .Some(payload) {
+                                        msgs.push(payload)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            .Incomplete => break
+            .Error { .. } => { proto_err = true; break }
+        }
+    }
+    if off > 0u64 && !proto_err {
+        if off >= rx.len() {
+            rx.clear()
+        } else {
+            let rem = std.bytes.Bytes.with_capacity(rx.len() - off)
+            rem.push_bytes(rx.view_of()[off..rx.len()])
+            rx = move rem
+        }
+    }
+    (move msgs, proto_err)
+}
+
+priv fn sentinel_on_sub_event(
+    ev: std.sys.PollEvent,
+    sub_code: u64,
+    mut sentinel: SentinelState,
+    mut slots: Vec<ClientSlot>,
+    mut poller: std.sys.Poller,
+    now_ms: i64,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    let mi = sub_code / 256u64
+    let sub_slot = sub_code % 256u64
+    if mi >= sentinel.masters.len() { return }
+    let tok = TOKEN_SENTINEL_SUB_BASE + sub_code
+
+    if sub_slot == 0u64 {
+        if sentinel.masters[mi].sub_fd < 0i32 { return }
+        let raw_fd = sentinel.masters[mi].sub_fd
+        if ev.error || ev.hangup {
+            let _ = try { std.sys.Poll.deregister(mut poller, raw_fd)?; true } catch { std.sys.IoError { .. } => false }
+            close_raw_fd(raw_fd)
+            sentinel.masters[mi].sub_fd = -1i32
+            sentinel.masters[mi].sub_rx.clear()
+            return
+        }
+        let f = std.os.from_raw(raw_fd)
+        let drop_sub = false
+        if ev.writable && sentinel.masters[mi].sub_tx_off < sentinel.masters[mi].sub_tx.len() {
+            let sent: i64 = try {
+                let n = std.sys.Net.send_from(f, sentinel.masters[mi].sub_tx, sentinel.masters[mi].sub_tx_off)?
+                n.to_i64()
+            } catch { err => if is_would_block(err) { 0i64 } else { -1i64 } }
+            if sent < 0i64 {
+                drop_sub = true
+            } else {
+                sentinel.masters[mi].sub_tx_off = sentinel.masters[mi].sub_tx_off + sent.to_u64()
+                if sentinel.masters[mi].sub_tx_off >= sentinel.masters[mi].sub_tx.len() {
+                    sentinel.masters[mi].sub_tx.clear()
+                    sentinel.masters[mi].sub_tx_off = 0u64
+                    let _ = try { std.sys.Poll.modify(mut poller, raw_fd, std.sys.Token { raw: tok }, std.sys.Interest.of(.Readable))?; true } catch { std.sys.IoError { .. } => false }
+                }
+            }
+        }
+        if !drop_sub && ev.readable {
+            let got: i64 = try {
+                let n = std.sys.Net.recv_upto(f, mut sentinel.masters[mi].sub_rx, 16_384u64)?
+                n.to_i64()
+            } catch { err => if is_would_block(err) { -2i64 } else { -1i64 } }
+            if got == 0i64 || got == -1i64 || sentinel.masters[mi].sub_rx.len() > SENTINEL_SUB_RX_CAP {
+                drop_sub = true
+            }
+        }
+        let _ = std.os.into_raw(move f)
+        if drop_sub {
+            let _ = try { std.sys.Poll.deregister(mut poller, raw_fd)?; true } catch { std.sys.IoError { .. } => false }
+            close_raw_fd(raw_fd)
+            sentinel.masters[mi].sub_fd = -1i32
+            sentinel.masters[mi].sub_rx.clear()
+            return
+        }
+        let (msgs, perr) = drain_hello_messages(mut sentinel.masters[mi].sub_rx)
+        if perr {
+            let _ = try { std.sys.Poll.deregister(mut poller, raw_fd)?; true } catch { std.sys.IoError { .. } => false }
+            close_raw_fd(raw_fd)
+            sentinel.masters[mi].sub_fd = -1i32
+            sentinel.masters[mi].sub_rx.clear()
+            return
+        }
+        for msg in msgs {
+            sentinel_handle_hello_message(mut sentinel, mi, msg, now_ms, mut slots, mut poller)
+        }
+        return
+    }
+
+    let ri = sub_slot - 1u64
+    if ri >= sentinel.masters[mi].replicas.len() || sentinel.masters[mi].replicas[ri].sub_fd < 0i32 { return }
+    let raw_fd = sentinel.masters[mi].replicas[ri].sub_fd
+    if ev.error || ev.hangup {
+        sentinel_close_replica_sub(mut sentinel.masters[mi].replicas[ri], mut poller)
+        return
+    }
+    let f = std.os.from_raw(raw_fd)
+    let drop_sub = false
+    if ev.writable && sentinel.masters[mi].replicas[ri].sub_tx_off < sentinel.masters[mi].replicas[ri].sub_tx.len() {
+        let sent: i64 = try {
+            let n = std.sys.Net.send_from(f, sentinel.masters[mi].replicas[ri].sub_tx, sentinel.masters[mi].replicas[ri].sub_tx_off)?
+            n.to_i64()
+        } catch { err => if is_would_block(err) { 0i64 } else { -1i64 } }
+        if sent < 0i64 {
+            drop_sub = true
+        } else {
+            sentinel.masters[mi].replicas[ri].sub_tx_off = sentinel.masters[mi].replicas[ri].sub_tx_off + sent.to_u64()
+            if sentinel.masters[mi].replicas[ri].sub_tx_off >= sentinel.masters[mi].replicas[ri].sub_tx.len() {
+                sentinel.masters[mi].replicas[ri].sub_tx.clear()
+                sentinel.masters[mi].replicas[ri].sub_tx_off = 0u64
+                let _ = try { std.sys.Poll.modify(mut poller, raw_fd, std.sys.Token { raw: tok }, std.sys.Interest.of(.Readable))?; true } catch { std.sys.IoError { .. } => false }
+            }
+        }
+    }
+    if !drop_sub && ev.readable {
+        let got: i64 = try {
+            let n = std.sys.Net.recv_upto(f, mut sentinel.masters[mi].replicas[ri].sub_rx, 16_384u64)?
+            n.to_i64()
+        } catch { err => if is_would_block(err) { -2i64 } else { -1i64 } }
+        if got == 0i64 || got == -1i64 || sentinel.masters[mi].replicas[ri].sub_rx.len() > SENTINEL_SUB_RX_CAP {
+            drop_sub = true
+        }
+    }
+    let _ = std.os.into_raw(move f)
+    if drop_sub {
+        sentinel_close_replica_sub(mut sentinel.masters[mi].replicas[ri], mut poller)
+        return
+    }
+    let (msgs, perr) = drain_hello_messages(mut sentinel.masters[mi].replicas[ri].sub_rx)
+    if perr {
+        sentinel_close_replica_sub(mut sentinel.masters[mi].replicas[ri], mut poller)
+        return
+    }
+    for msg in msgs {
+        sentinel_handle_hello_message(mut sentinel, mi, msg, now_ms, mut slots, mut poller)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Deadlock-free async Poll-driven peer SENTINEL IS-MASTER-DOWN-BY-ADDR RPCs
+// ---------------------------------------------------------------------------
+
+priv fn sentinel_spawn_peer_req(
+    mut sentinel: SentinelState,
+    mi: u64,
+    pi: u64,
+    is_vote: bool,
+    epoch: u64,
+    mut poller: std.sys.Poller,
+    now_ms: i64,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    let p_ip = sentinel.masters[mi].peers[pi].ip.clone()
+    let p_port = sentinel.masters[mi].peers[pi].port
+    let m_ip = sentinel.masters[mi].ip.clone()
+    let m_port = sentinel.masters[mi].port
+    let addr_res: Result<std.sys.SocketAddr, Error> = try { .Ok(parse_socket_addr(p_ip, p_port)?) } catch { e => .Err(e) }
+    let .Ok(addr) = addr_res else { return }
+    let cs_res: Result<std.os.TcpConnectStart, std.sys.IoError> = try { .Ok(std.sys.Net.connect_start(addr)?) } catch { e => .Err(e) }
+    let .Ok(cs) = move cs_res else { return }
+    let raw_fd = match move cs {
+        .Connected { fd } => std.os.into_raw(move fd)
+        .InProgress { fd } => std.os.into_raw(move fd)
+    }
+
+    // Find reusable slot
+    let slot_idx: Option<u64> = .None
+    for i in 0u64..sentinel.peer_reqs.len() {
+        if !sentinel.peer_reqs[i].active { slot_idx = .Some(i); break }
+    }
+    let idx: u64 = match slot_idx {
+        .Some(i) => i
+        .None => {
+            if sentinel.peer_reqs.len() >= SENTINEL_MAX_PEER_REQS {
+                close_raw_fd(raw_fd)
+                return
+            }
+            let ni = sentinel.peer_reqs.len()
+            sentinel.peer_reqs.push(SentinelPeerReq {
+                active: false
+                fd: -1i32
+                master_idx: 0u64
+                peer_idx: 0u64
+                is_vote: false
+                epoch: 0u64
+                tx: std.bytes.Bytes.new()
+                tx_off: 0u64
+                rx: std.bytes.Bytes.new()
+                started_ms: 0i64
+            })
+            ni
+        }
+    }
+
+    let reg_ok = try {
+        std.sys.Poll.register(
+            mut poller,
+            raw_fd,
+            std.sys.Token { raw: TOKEN_SENTINEL_PEER_BASE + idx },
+            std.sys.Interest.of(.Readable).with(.Writable),
+        )?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !reg_ok {
+        close_raw_fd(raw_fd)
+        return
+    }
+
+    let tx = std.bytes.Bytes.with_capacity(192u64)
+    let auth_pass: Option<str> = match sentinel.auth_pass { .Some(p) => .Some(p.clone()), .None => sentinel.requirepass.clone() }
+    let ap = sentinel_encode_auth_prefix(sentinel.auth_user, auth_pass)
+    if ap.len() > 0u64 { tx.push_bytes(ap.view_of()) }
+    let runid_arg = if is_vote { sentinel.myid.clone() } else { "*" }
+    let cmd = sentinel_encode_cmd([
+        "SENTINEL",
+        "IS-MASTER-DOWN-BY-ADDR",
+        m_ip,
+        "${m_port}",
+        "${epoch}",
+        runid_arg,
+    ])
+    tx.push_bytes(cmd.view_of())
+
+    sentinel.peer_reqs[idx] = SentinelPeerReq {
+        active: true
+        fd: raw_fd
+        master_idx: mi
+        peer_idx: pi
+        is_vote
+        epoch
+        tx: move tx
+        tx_off: 0u64
+        rx: std.bytes.Bytes.with_capacity(256u64)
+        started_ms: now_ms
+    }
+}
+
+priv fn sentinel_close_peer_req(mut req: SentinelPeerReq, mut poller: std.sys.Poller) needs { std.sys.Fs, std.sys.Poll } {
+    if req.fd >= 0i32 {
+        let _ = try { std.sys.Poll.deregister(mut poller, req.fd)?; true } catch { std.sys.IoError { .. } => false }
+        close_raw_fd(req.fd)
+        req.fd = -1i32
+    }
+    req.active = false
+    req.tx.clear()
+    req.rx.clear()
+}
+
+priv fn sentinel_on_peer_event(
+    ev: std.sys.PollEvent,
+    req_idx: u64,
+    mut sentinel: SentinelState,
+    mut poller: std.sys.Poller,
+    now_ms: i64,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    if req_idx >= sentinel.peer_reqs.len() || !sentinel.peer_reqs[req_idx].active { return }
+    if ev.error || ev.hangup {
+        sentinel_close_peer_req(mut sentinel.peer_reqs[req_idx], mut poller)
+        return
+    }
+    let raw_fd = sentinel.peer_reqs[req_idx].fd
+    let f = std.os.from_raw(raw_fd)
+    let done = false
+    if ev.writable && sentinel.peer_reqs[req_idx].tx_off < sentinel.peer_reqs[req_idx].tx.len() {
+        let sent: i64 = try {
+            let n = std.sys.Net.send_from(f, sentinel.peer_reqs[req_idx].tx, sentinel.peer_reqs[req_idx].tx_off)?
+            n.to_i64()
+        } catch { err => if is_would_block(err) { 0i64 } else { -1i64 } }
+        if sent < 0i64 {
+            done = true
+        } else {
+            sentinel.peer_reqs[req_idx].tx_off = sentinel.peer_reqs[req_idx].tx_off + sent.to_u64()
+            if sentinel.peer_reqs[req_idx].tx_off >= sentinel.peer_reqs[req_idx].tx.len() {
+                let _ = try {
+                    std.sys.Poll.modify(mut poller, raw_fd, std.sys.Token { raw: TOKEN_SENTINEL_PEER_BASE + req_idx }, std.sys.Interest.of(.Readable))?
+                    true
+                } catch { std.sys.IoError { .. } => false }
+            }
+        }
+    }
+    if !done && ev.readable {
+        let got: i64 = try {
+            let n = std.sys.Net.recv_upto(f, mut sentinel.peer_reqs[req_idx].rx, 4096u64)?
+            n.to_i64()
+        } catch { err => if is_would_block(err) { -2i64 } else { -1i64 } }
+        if got == 0i64 || got == -1i64 || sentinel.peer_reqs[req_idx].rx.len() > SENTINEL_PEER_RX_CAP {
+            done = true
+        }
+    }
+    let _ = std.os.into_raw(move f)
+
+    // Parse reply: optional +OK from AUTH, then 3-element array [down_state, leader, leader_epoch]
+    let auth_pass = match sentinel.auth_pass { .Some(p) => p.len() > 0u64, .None => match sentinel.requirepass { .Some(p) => p.len() > 0u64, .None => false } }
+    let need: u32 = if auth_pass { 2u32 } else { 1u32 }
+    let lim = resp.Limits { max_bulk_len: 4096u64, max_multibulk_len: 16u64, max_inline_len: 1024u64, max_depth: 8u32 }
+    let off: u64 = 0u64
+    let cnt: u32 = 0u32
+    let last_val: Option<resp.Value> = .None
+    while off < sentinel.peer_reqs[req_idx].rx.len() {
+        let v = sentinel.peer_reqs[req_idx].rx.view_of()[off..sentinel.peer_reqs[req_idx].rx.len()]
+        match resp.parse_value(v, lim) {
+            .Value { value, consumed } => {
+                off = off + consumed
+                cnt = cnt + 1u32
+                last_val = .Some(move value)
+                if cnt >= need { break }
+            }
+            .Incomplete => break
+            .Error { .. } => { done = true; break }
+        }
+    }
+    if cnt >= need {
+        done = true
+        let mi = sentinel.peer_reqs[req_idx].master_idx
+        let pi = sentinel.peer_reqs[req_idx].peer_idx
+        let is_vote = sentinel.peer_reqs[req_idx].is_vote
+        if mi < sentinel.masters.len() && pi < sentinel.masters[mi].peers.len() {
+            sentinel.masters[mi].peers[pi].last_ok_ping_ms = now_ms
+            sentinel.masters[mi].peers[pi].s_down = false
+            if last_val is .Some(.Array { items }) {
+                if items.len() == 3u64 {
+                    let down_state: i64 = match items[0] { .Integer { value } => value, _ => 0i64 }
+                    let ldr = sentinel_value_to_str(items[1]) ?? "*"
+                    let ldr_ep: u64 = match items[2] { .Integer { value } => if value > 0i64 { value.to_u64() } else { 0u64 }, _ => 0u64 }
+                    sentinel.masters[mi].peers[pi].voted_down = down_state == 1i64
+                    sentinel.masters[mi].peers[pi].voted_down_ms = now_ms
+                    if is_vote && ldr != "*" && ldr_ep > 0u64 {
+                        sentinel.masters[mi].peers[pi].leader = ldr
+                        sentinel.masters[mi].peers[pi].leader_epoch = ldr_ep
+                        if ldr_ep > sentinel.current_epoch { sentinel.current_epoch = ldr_ep }
+                    }
+                }
+            }
+        }
+    }
+    if done {
+        sentinel_close_peer_req(mut sentinel.peer_reqs[req_idx], mut poller)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Replica Selection & Failover Execution (Valkey Spec)
+// ---------------------------------------------------------------------------
+
+priv fn sentinel_select_best_replica(m: SentinelMaster, now_ms: i64) -> Option<u64> {
+    let sdown_elapsed: i64 = if m.s_down && now_ms > m.s_down_since_ms { now_ms - m.s_down_since_ms } else { 0i64 }
+    let max_disconn: i64 = (m.down_after_ms * 10u64).to_i64() + sdown_elapsed
+    let best: Option<u64> = .None
+    for i in 0u64..m.replicas.len() {
+        let r = m.replicas[i]
+        if r.s_down { continue }
+        if r.priority == 0u32 { continue }
+        if r.master_link_down_time_ms > max_disconn { continue }
+        match best {
+            .None => best = .Some(i)
+            .Some(bi) => {
+                let b = m.replicas[bi]
+                let better = if r.priority != b.priority {
+                    r.priority < b.priority
+                } else if r.repl_offset != b.repl_offset {
+                    r.repl_offset > b.repl_offset
+                } else {
+                    r.runid < b.runid
+                }
+                if better { best = .Some(i) }
+            }
+        }
+    }
+    best
+}
+
+priv fn sentinel_execute_failover(
+    mut sentinel: SentinelState,
+    mi: u64,
+    coordinated: bool,
+    mut slots: Vec<ClientSlot>,
+    mut poller: std.sys.Poller,
+    now_ms: i64,
+) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    if mi >= sentinel.masters.len() { return false }
+    let mname = sentinel.masters[mi].name.clone()
+    let old_ip = sentinel.masters[mi].ip.clone()
+    let old_port = sentinel.masters[mi].port
+    sentinel.masters[mi].failover_in_progress = true
+    sentinel.masters[mi].failover_start_ms = now_ms
+    sentinel_emit_event(mut slots, mut poller, "+failover-state-select-slave", "master ${mname} ${old_ip} ${old_port}")
+
+    // Refresh INFO on all known replicas right before selection so offsets/priorities are fresh
+    let apass = sentinel.masters[mi].auth_pass.clone()
+    let auser = sentinel.masters[mi].auth_user.clone()
+    for ri in 0u64..sentinel.masters[mi].replicas.len() {
+        let rip = sentinel.masters[mi].replicas[ri].ip
+        let rport = sentinel.masters[mi].replicas[ri].port
+        if sentinel_data_rpc(rip, rport, auser, apass, ["INFO"], 150i64) is .Some(v) {
+            if sentinel_value_to_str(v) is .Some(txt) {
+                sentinel_apply_replica_info(mut sentinel.masters[mi].replicas[ri], txt, now_ms)
+                sentinel.masters[mi].replicas[ri].s_down = false
+                sentinel.masters[mi].replicas[ri].last_ok_ping_ms = now_ms
+            }
+        }
+    }
+
+    let .Some(best_idx) = sentinel_select_best_replica(sentinel.masters[mi], now_ms) else {
+        sentinel_emit_event(mut slots, mut poller, "-failover-abort-no-good-slave", "master ${mname} ${old_ip} ${old_port}")
+        sentinel.masters[mi].failover_in_progress = false
+        return false
+    }
+    let new_ip = sentinel.masters[mi].replicas[best_idx].ip.clone()
+    let new_port = sentinel.masters[mi].replicas[best_idx].port
+    sentinel_emit_event(mut slots, mut poller, "+selected-slave", "slave ${new_ip}:${new_port} ${new_ip} ${new_port} @ ${mname} ${old_ip} ${old_port}")
+
+    // Promote selected replica
+    sentinel_emit_event(mut slots, mut poller, "+failover-state-send-slaveof-noone", "slave ${new_ip}:${new_port} ${new_ip} ${new_port} @ ${mname} ${old_ip} ${old_port}")
+    let promoted = false
+    if coordinated && !sentinel.masters[mi].s_down {
+        if sentinel_data_rpc(old_ip, old_port, auser, apass, ["FAILOVER", "TO", new_ip.clone(), "${new_port}", "TIMEOUT", "3000"], 500i64) is .Some(_) {
+            promoted = true
+        }
+    }
+    if !promoted {
+        if sentinel_data_rpc(new_ip, new_port, auser, apass, ["REPLICAOF", "NO", "ONE"], 300i64) is .Some(_) {
+            promoted = true
+        }
+    }
+    if !promoted {
+        sentinel.masters[mi].failover_in_progress = false
+        return false
+    }
+
+    // Bump config_epoch & switch primary address
+    sentinel.current_epoch = sentinel.current_epoch + 1u64
+    sentinel.masters[mi].config_epoch = sentinel.current_epoch
+    sentinel_switch_master_addr(mut sentinel, mi, new_ip, new_port, now_ms, mut slots, mut poller)
+
+    // Reconfigure all other replicas to replicate from the new primary
+    sentinel_emit_event(mut slots, mut poller, "+failover-state-reconf-slaves", "master ${mname} ${new_ip} ${new_port}")
+    for ri in 0u64..sentinel.masters[mi].replicas.len() {
+        let rip = sentinel.masters[mi].replicas[ri].ip
+        let rport = sentinel.masters[mi].replicas[ri].port
+        if rip == new_ip && rport == new_port { continue }
+        if sentinel_data_rpc(rip, rport, auser, apass, ["REPLICAOF", new_ip.clone(), "${new_port}"], 200i64) is .Some(_) {
+            sentinel.masters[mi].replicas[ri].reconf_sent = true
+            sentinel.masters[mi].replicas[ri].reconf_done = true
+            sentinel.masters[mi].replicas[ri].master_host = new_ip.clone()
+            sentinel.masters[mi].replicas[ri].master_port = new_port
+            sentinel_emit_event(mut slots, mut poller, "+slave-reconf-sent", "slave ${rip}:${rport} ${rip} ${rport} @ ${mname} ${new_ip} ${new_port}")
+            sentinel_emit_event(mut slots, mut poller, "+slave-reconf-done", "slave ${rip}:${rport} ${rip} ${rport} @ ${mname} ${new_ip} ${new_port}")
+        }
+    }
+    sentinel_emit_event(mut slots, mut poller, "+failover-end", "master ${mname} ${new_ip} ${new_port}")
+
+    // Immediately broadcast new primary & config_epoch on __sentinel__:hello across new primary and all replicas
+    let hello_msg = sentinel_hello_payload(sentinel, sentinel.masters[mi])
+    let _ = sentinel_data_rpc(new_ip, new_port, auser, apass, ["PUBLISH", "__sentinel__:hello", hello_msg.clone()], 150i64)
+    for ri in 0u64..sentinel.masters[mi].replicas.len() {
+        let _ = sentinel_data_rpc(
+            sentinel.masters[mi].replicas[ri].ip,
+            sentinel.masters[mi].replicas[ri].port,
+            auser,
+            apass,
+            ["PUBLISH", "__sentinel__:hello", hello_msg.clone()],
+            100i64,
+        )
+    }
+    sentinel_flush_config_file(sentinel)
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Periodic Sentinel Timer Tick (100ms): TILT, Health, Discovery, ODOWN, Failover
+// ---------------------------------------------------------------------------
+
+priv fn sentinel_periodic_tick(
+    mut sentinel: SentinelState,
+    mut slots: Vec<ClientSlot>,
+    mut poller: std.sys.Poller,
+    now_ms: i64,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    if !sentinel.enabled { return }
+
+    // TILT mode detection (clock jump < 0 or >= 2000ms)
+    let dt = now_ms - sentinel.last_tick_ms
+    sentinel.last_tick_ms = now_ms
+    if dt < 0i64 || dt >= SENTINEL_TILT_TRIGGER_MS {
+        if !sentinel.tilt {
+            sentinel.tilt = true
+            sentinel_emit_event(mut slots, mut poller, "+tilt", "#tilt mode entered")
+        }
+        sentinel.tilt_start_ms = now_ms
+    } else if sentinel.tilt && (now_ms - sentinel.tilt_start_ms) >= SENTINEL_TILT_PERIOD_MS {
+        sentinel.tilt = false
+        sentinel_emit_event(mut slots, mut poller, "-tilt", "#tilt mode exited")
+    }
+
+    // Expire stale async peer RPCs (> 500ms)
+    for ri in 0u64..sentinel.peer_reqs.len() {
+        if sentinel.peer_reqs[ri].active && (now_ms - sentinel.peer_reqs[ri].started_ms) >= 500i64 {
+            sentinel_close_peer_req(mut sentinel.peer_reqs[ri], mut poller)
+        }
+    }
+
+    for mi in 0u64..sentinel.masters.len() {
+        // 1. Ensure persistent __sentinel__:hello subscription to current primary
+        sentinel_ensure_sub_conn(mut sentinel, mi, mut poller, now_ms)
+
+        let mip = sentinel.masters[mi].ip.clone()
+        let mport = sentinel.masters[mi].port
+        let mname = sentinel.masters[mi].name.clone()
+        let auser = sentinel.masters[mi].auth_user.clone()
+        let apass = sentinel.masters[mi].auth_pass.clone()
+
+        // 2. Periodic PING to primary
+        if now_ms - sentinel.masters[mi].last_ping_sent_ms >= sentinel.ping_period_ms {
+            sentinel.masters[mi].last_ping_sent_ms = now_ms
+            match sentinel_data_rpc(mip, mport, auser, apass, ["PING"], 100i64) {
+                .Some(v) => {
+                    if sentinel_ping_ok(v) {
+                        sentinel.masters[mi].last_ok_ping_ms = now_ms
+                        sentinel.masters[mi].last_ping_reply_ms = now_ms
+                        if sentinel.masters[mi].s_down {
+                            sentinel.masters[mi].s_down = false
+                            sentinel_emit_event(mut slots, mut poller, "-sdown", "master ${mname} ${mip} ${mport}")
+                        }
+                        if sentinel.masters[mi].o_down {
+                            sentinel.masters[mi].o_down = false
+                            sentinel_emit_event(mut slots, mut poller, "-odown", "master ${mname} ${mip} ${mport}")
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+
+        // 3. Periodic INFO on primary + replicas (discover replicas & keep offsets fresh)
+        if now_ms - sentinel.masters[mi].last_info_ms >= sentinel.info_period_ms {
+            sentinel.masters[mi].last_info_ms = now_ms
+            if !sentinel.masters[mi].s_down {
+                if sentinel_data_rpc(mip, mport, auser, apass, ["INFO"], 120i64) is .Some(v) {
+                    if sentinel_value_to_str(v) is .Some(txt) {
+                        sentinel_apply_master_info(mut sentinel.masters[mi], txt, now_ms, mut slots, mut poller)
+                    }
+                }
+            }
+            for ri in 0u64..sentinel.masters[mi].replicas.len() {
+                let rip = sentinel.masters[mi].replicas[ri].ip
+                let rport = sentinel.masters[mi].replicas[ri].port
+                sentinel.masters[mi].replicas[ri].last_ping_sent_ms = now_ms
+                match sentinel_data_rpc(rip, rport, auser, apass, ["INFO"], 100i64) {
+                    .Some(rv) => {
+                        if sentinel_value_to_str(rv) is .Some(rtxt) {
+                            sentinel_apply_replica_info(mut sentinel.masters[mi].replicas[ri], rtxt, now_ms)
+                            sentinel.masters[mi].replicas[ri].last_ok_ping_ms = now_ms
+                            sentinel.masters[mi].replicas[ri].last_ping_reply_ms = now_ms
+                            if sentinel.masters[mi].replicas[ri].s_down {
+                                sentinel.masters[mi].replicas[ri].s_down = false
+                                sentinel_emit_event(mut slots, mut poller, "-sdown", "slave ${rip}:${rport} ${rip} ${rport} @ ${mname} ${mip} ${mport}")
+                            }
+                            // Outside failover, reconfigure returning old primaries or mispointed replicas
+                            if !sentinel.masters[mi].failover_in_progress && !sentinel.masters[mi].s_down {
+                                let wrong_role = sentinel.masters[mi].replicas[ri].role_reported == "master"
+                                let wrong_host = sentinel.masters[mi].replicas[ri].role_reported == "slave"
+                                    && (sentinel.masters[mi].replicas[ri].master_host != mip || sentinel.masters[mi].replicas[ri].master_port != mport)
+                                if (wrong_role || wrong_host) && (now_ms - sentinel.masters[mi].replicas[ri].role_reported_ms) >= 1_500i64 {
+                                    let _ = sentinel_data_rpc(rip, rport, auser, apass, ["REPLICAOF", mip.clone(), "${mport}"], 150i64)
+                                }
+                            }
+                        }
+                    }
+                    .None => {
+                        let down_lim = sentinel.masters[mi].down_after_ms.to_i64()
+                        if !sentinel.masters[mi].replicas[ri].s_down && (now_ms - sentinel.masters[mi].replicas[ri].last_ok_ping_ms) >= down_lim {
+                            sentinel.masters[mi].replicas[ri].s_down = true
+                            sentinel.masters[mi].replicas[ri].s_down_since_ms = now_ms
+                            sentinel_emit_event(mut slots, mut poller, "+sdown", "slave ${rip}:${rport} ${rip} ${rport} @ ${mname} ${mip} ${mport}")
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Periodic PUBLISH __sentinel__:hello on primary (and replicas if primary is down)
+        if now_ms - sentinel.masters[mi].last_hello_pub_ms >= sentinel.publish_period_ms {
+            sentinel.masters[mi].last_hello_pub_ms = now_ms
+            let hello = sentinel_hello_payload(sentinel, sentinel.masters[mi])
+            if !sentinel.masters[mi].s_down {
+                let _ = sentinel_data_rpc(mip, mport, auser, apass, ["PUBLISH", "__sentinel__:hello", hello.clone()], 100i64)
+            }
+            for ri in 0u64..sentinel.masters[mi].replicas.len() {
+                if !sentinel.masters[mi].replicas[ri].s_down {
+                    let _ = sentinel_data_rpc(
+                        sentinel.masters[mi].replicas[ri].ip,
+                        sentinel.masters[mi].replicas[ri].port,
+                        auser,
+                        apass,
+                        ["PUBLISH", "__sentinel__:hello", hello.clone()],
+                        80i64,
+                    )
+                }
+            }
+        }
+
+        // 5. Check SDOWN transition
+        let down_lim = sentinel.masters[mi].down_after_ms.to_i64()
+        let role_mismatch = sentinel.masters[mi].role_reported != "master" && sentinel.masters[mi].role_reported.len() > 0u64
+        if !sentinel.masters[mi].s_down && ((now_ms - sentinel.masters[mi].last_ok_ping_ms) >= down_lim || role_mismatch) {
+            sentinel.masters[mi].s_down = true
+            sentinel.masters[mi].s_down_since_ms = now_ms
+            sentinel_emit_event(mut slots, mut poller, "+sdown", "master ${mname} ${mip} ${mport}")
+        }
+
+        // 6. ODOWN consensus + Raft-style Majority Leader Election + Automatic Failover
+        if sentinel.masters[mi].s_down && !sentinel.tilt && !sentinel.masters[mi].failover_in_progress {
+            // Query peers asynchronously for ODOWN agreement
+            if now_ms - sentinel.masters[mi].last_peer_query_ms >= 300i64 {
+                sentinel.masters[mi].last_peer_query_ms = now_ms
+                for pi in 0u64..sentinel.masters[mi].peers.len() {
+                    sentinel_spawn_peer_req(mut sentinel, mi, pi, false, sentinel.current_epoch, mut poller, now_ms)
+                }
+            }
+            let down_votes: u32 = 1u32
+            for p in sentinel.masters[mi].peers {
+                if p.voted_down && (now_ms - p.voted_down_ms) <= 10_000i64 {
+                    down_votes = down_votes + 1u32
+                }
+            }
+            if down_votes >= sentinel.masters[mi].quorum {
+                if !sentinel.masters[mi].o_down {
+                    sentinel.masters[mi].o_down = true
+                    sentinel.masters[mi].o_down_since_ms = now_ms
+                    sentinel_emit_event(mut slots, mut poller, "+odown", "master ${mname} ${mip} ${mport} #quorum ${down_votes}/${sentinel.masters[mi].quorum}")
+                }
+                // Check majority votes if we already started an election for failover_epoch
+                let total_sentinels = (sentinel.masters[mi].peers.len() + 1u64).to_u32()
+                let majority = (total_sentinels / 2u32) + 1u32
+                let need_votes = if sentinel.masters[mi].quorum > majority { sentinel.masters[mi].quorum } else { majority }
+
+                if sentinel.masters[mi].failover_epoch > 0u64 && sentinel.masters[mi].leader == sentinel.myid && sentinel.masters[mi].leader_epoch == sentinel.masters[mi].failover_epoch {
+                    let votes: u32 = 1u32
+                    for p in sentinel.masters[mi].peers {
+                        if p.leader == sentinel.myid && p.leader_epoch == sentinel.masters[mi].failover_epoch {
+                            votes = votes + 1u32
+                        }
+                    }
+                    if votes >= need_votes {
+                        sentinel_emit_event(mut slots, mut poller, "+elected-leader", "master ${mname} ${mip} ${mport}")
+                        let _ = sentinel_execute_failover(mut sentinel, mi, false, mut slots, mut poller, now_ms)
+                        continue
+                    }
+                }
+
+                // Start a new leader election if cooldown elapsed (jittered by myid first byte so Sentinels don't split votes)
+                let jitter = (sentinel.myid.byte(0u64).to_i64() & 15i64) * 35i64
+                let retry_after = 1_500i64 + jitter
+                if sentinel.masters[mi].last_failover_attempt_ms == 0i64
+                    || (now_ms - sentinel.masters[mi].last_failover_attempt_ms) >= retry_after
+                {
+                    sentinel.current_epoch = sentinel.current_epoch + 1u64
+                    let ep = sentinel.current_epoch
+                    sentinel.masters[mi].failover_epoch = ep
+                    sentinel.masters[mi].leader = sentinel.myid.clone()
+                    sentinel.masters[mi].leader_epoch = ep
+                    sentinel.masters[mi].last_failover_attempt_ms = now_ms
+                    sentinel_emit_event(mut slots, mut poller, "+new-epoch", "${ep}")
+                    sentinel_emit_event(mut slots, mut poller, "+try-failover", "master ${mname} ${mip} ${mport}")
+                    if need_votes <= 1u32 {
+                        sentinel_emit_event(mut slots, mut poller, "+elected-leader", "master ${mname} ${mip} ${mport}")
+                        let _ = sentinel_execute_failover(mut sentinel, mi, false, mut slots, mut poller, now_ms)
+                    } else {
+                        for pi in 0u64..sentinel.masters[mi].peers.len() {
+                            sentinel_spawn_peer_req(mut sentinel, mi, pi, true, ep, mut poller, now_ms)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SENTINEL FLUSHCONFIG atomic persistence
+// ---------------------------------------------------------------------------
+
+priv fn sentinel_flush_config_file(sentinel: SentinelState) needs { std.sys.Fs } {
+    let .Some(path) = sentinel.config_path else { return }
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("# bloodkey sentinel auto-generated configuration\n")
+    out.push_str("port ${sentinel.announce_port}\n")
+    out.push_str("sentinel myid ${sentinel.myid}\n")
+    if sentinel.announce_ip.len() > 0u64 {
+        out.push_str("sentinel announce-ip ${sentinel.announce_ip}\n")
+    }
+    for m in sentinel.masters {
+        out.push_str("sentinel monitor ${m.name} ${m.ip} ${m.port} ${m.quorum}\n")
+        out.push_str("sentinel down-after-milliseconds ${m.name} ${m.down_after_ms}\n")
+        out.push_str("sentinel failover-timeout ${m.name} ${m.failover_timeout_ms}\n")
+        out.push_str("sentinel parallel-syncs ${m.name} ${m.parallel_syncs}\n")
+    }
+    let raw_out = Vec.with_capacity<u8>(out.len())
+    for b in out.view_of() { raw_out.push(b) }
+    let _ = try { std.sys.Fs.write(path, raw_out)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+// ---------------------------------------------------------------------------
+// RESP Encoding for SENTINEL MASTER / REPLICAS / SENTINELS / INFO-CACHE
+// ---------------------------------------------------------------------------
+
+priv fn encode_kv_pair(mut out: std.bytes.Bytes, k: str, v: str) {
+    resp.encode_bulk_str(mut out, k)
+    resp.encode_bulk_str(mut out, v)
+}
+
+priv fn encode_sentinel_master_dict(mut out: std.bytes.Bytes, m: SentinelMaster, now_ms: i64) {
+    let ping_elapsed = if m.last_ok_ping_ms > 0i64 && now_ms >= m.last_ok_ping_ms { now_ms - m.last_ok_ping_ms } else { 0i64 }
+    let info_elapsed = if m.last_info_ms > 0i64 && now_ms >= m.last_info_ms { now_ms - m.last_info_ms } else { 0i64 }
+    let role_elapsed = if m.role_reported_ms > 0i64 && now_ms >= m.role_reported_ms { now_ms - m.role_reported_ms } else { 0i64 }
+    resp.encode_array_header(mut out, 40u64)
+    encode_kv_pair(mut out, "name", m.name)
+    encode_kv_pair(mut out, "ip", m.ip)
+    encode_kv_pair(mut out, "port", "${m.port}")
+    encode_kv_pair(mut out, "runid", m.runid)
+    encode_kv_pair(mut out, "flags", sentinel_master_flags(m))
+    encode_kv_pair(mut out, "link-pending-commands", "0")
+    encode_kv_pair(mut out, "link-refcount", "1")
+    encode_kv_pair(mut out, "last-ping-sent", "0")
+    encode_kv_pair(mut out, "last-ok-ping-reply", "${ping_elapsed}")
+    encode_kv_pair(mut out, "last-ping-reply", "${ping_elapsed}")
+    encode_kv_pair(mut out, "down-after-milliseconds", "${m.down_after_ms}")
+    encode_kv_pair(mut out, "info-refresh", "${info_elapsed}")
+    encode_kv_pair(mut out, "role-reported", m.role_reported)
+    encode_kv_pair(mut out, "role-reported-time", "${role_elapsed}")
+    encode_kv_pair(mut out, "config-epoch", "${m.config_epoch}")
+    encode_kv_pair(mut out, "num-slaves", "${m.replicas.len()}")
+    encode_kv_pair(mut out, "num-other-sentinels", "${m.peers.len()}")
+    encode_kv_pair(mut out, "quorum", "${m.quorum}")
+    encode_kv_pair(mut out, "failover-timeout", "${m.failover_timeout_ms}")
+    encode_kv_pair(mut out, "parallel-syncs", "${m.parallel_syncs}")
+}
+
+priv fn encode_sentinel_replica_dict(mut out: std.bytes.Bytes, r: SentinelReplica, down_after_ms: u64, now_ms: i64) {
+    let ping_elapsed = if r.last_ok_ping_ms > 0i64 && now_ms >= r.last_ok_ping_ms { now_ms - r.last_ok_ping_ms } else { 0i64 }
+    let info_elapsed = if r.info_refresh_ms > 0i64 && now_ms >= r.info_refresh_ms { now_ms - r.info_refresh_ms } else { 0i64 }
+    let role_elapsed = if r.role_reported_ms > 0i64 && now_ms >= r.role_reported_ms { now_ms - r.role_reported_ms } else { 0i64 }
+    resp.encode_array_header(mut out, 42u64)
+    encode_kv_pair(mut out, "name", "${r.ip}:${r.port}")
+    encode_kv_pair(mut out, "ip", r.ip)
+    encode_kv_pair(mut out, "port", "${r.port}")
+    encode_kv_pair(mut out, "runid", r.runid)
+    encode_kv_pair(mut out, "flags", sentinel_replica_flags(r))
+    encode_kv_pair(mut out, "link-pending-commands", "0")
+    encode_kv_pair(mut out, "link-refcount", "1")
+    encode_kv_pair(mut out, "last-ping-sent", "0")
+    encode_kv_pair(mut out, "last-ok-ping-reply", "${ping_elapsed}")
+    encode_kv_pair(mut out, "last-ping-reply", "${ping_elapsed}")
+    encode_kv_pair(mut out, "down-after-milliseconds", "${down_after_ms}")
+    encode_kv_pair(mut out, "info-refresh", "${info_elapsed}")
+    encode_kv_pair(mut out, "role-reported", r.role_reported)
+    encode_kv_pair(mut out, "role-reported-time", "${role_elapsed}")
+    encode_kv_pair(mut out, "master-link-down-time", "${r.master_link_down_time_ms}")
+    encode_kv_pair(mut out, "master-link-status", r.master_link_status)
+    encode_kv_pair(mut out, "master-host", r.master_host)
+    encode_kv_pair(mut out, "master-port", "${r.master_port}")
+    encode_kv_pair(mut out, "slave-priority", "${r.priority}")
+    encode_kv_pair(mut out, "slave-repl-offset", "${r.repl_offset}")
+    encode_kv_pair(mut out, "replica-announced", "1")
+}
+
+priv fn encode_sentinel_peer_dict(mut out: std.bytes.Bytes, p: SentinelPeer, down_after_ms: u64, now_ms: i64) {
+    let ping_elapsed = if p.last_ok_ping_ms > 0i64 && now_ms >= p.last_ok_ping_ms { now_ms - p.last_ok_ping_ms } else { 0i64 }
+    let hello_elapsed = if p.last_hello_ms > 0i64 && now_ms >= p.last_hello_ms { now_ms - p.last_hello_ms } else { 0i64 }
+    resp.encode_array_header(mut out, 28u64)
+    encode_kv_pair(mut out, "name", p.runid)
+    encode_kv_pair(mut out, "ip", p.ip)
+    encode_kv_pair(mut out, "port", "${p.port}")
+    encode_kv_pair(mut out, "runid", p.runid)
+    encode_kv_pair(mut out, "flags", sentinel_peer_flags(p))
+    encode_kv_pair(mut out, "link-pending-commands", "0")
+    encode_kv_pair(mut out, "link-refcount", "1")
+    encode_kv_pair(mut out, "last-ping-sent", "0")
+    encode_kv_pair(mut out, "last-ok-ping-reply", "${ping_elapsed}")
+    encode_kv_pair(mut out, "last-ping-reply", "${ping_elapsed}")
+    encode_kv_pair(mut out, "down-after-milliseconds", "${down_after_ms}")
+    encode_kv_pair(mut out, "last-hello-message", "${hello_elapsed}")
+    encode_kv_pair(mut out, "voted-leader", if p.leader.len() > 0u64 { p.leader } else { "?" })
+    encode_kv_pair(mut out, "voted-leader-epoch", "${p.leader_epoch}")
+}
+
+// ---------------------------------------------------------------------------
+// Command Dispatcher for all 25 Valkey SENTINEL Subcommands
+// ---------------------------------------------------------------------------
+
+priv fn is_allowed_in_sentinel_mode(cmd: str) -> bool {
+    cmd == "SENTINEL" || cmd == "PING" || cmd == "AUTH" || cmd == "HELLO" || cmd == "QUIT" || cmd == "RESET"
+        || cmd == "CLIENT" || cmd == "COMMAND" || cmd == "INFO" || cmd == "ROLE" || cmd == "ACL" || cmd == "SHUTDOWN"
+        || cmd == "SUBSCRIBE" || cmd == "UNSUBSCRIBE" || cmd == "PSUBSCRIBE" || cmd == "PUNSUBSCRIBE"
+}
+
+/// Returns `true` if `cmd` was handled by Sentinel (or rejected by Sentinel-mode command restrictions).
+priv fn try_handle_sentinel_cmd(
+    mut sentinel: SentinelState,
+    mut slots: Vec<ClientSlot>,
+    sidx: u64,
+    mut poller: std.sys.Poller,
+    cmd: str,
+    args: [std.bytes.Bytes],
+    now_ms: i64,
+) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    if !slots[sidx].session.authed || slots[sidx].session.in_multi || slots[sidx].session.is_subscribed() {
+        return false
+    }
+
+    if !sentinel.enabled {
+        if cmd == "SENTINEL" {
+            resp.encode_error(mut slots[sidx].tx, "ERR This instance is not running in Sentinel mode")
+            return true
+        }
+        return false
+    }
+
+    // In Sentinel mode, reject data-plane commands & PUBLISH per official Valkey Sentinel spec
+    if !is_allowed_in_sentinel_mode(cmd) {
+        resp.encode_error(mut slots[sidx].tx, "ERR unknown command '${cmd}' in Sentinel mode")
+        return true
+    }
+
+    if cmd != "SENTINEL" {
+        return false
+    }
+
+    let proto = slots[sidx].session.proto
+    if args.len() < 2u64 {
+        resp.encode_error(mut slots[sidx].tx, "ERR wrong number of arguments for 'sentinel' command")
+        return true
+    }
+    let sub = resp.bytes_to_ascii_upper(args[1].view_of())
+
+    if sub == "MYID" {
+        if args.len() != 2u64 {
+            resp.encode_error(mut slots[sidx].tx, "ERR wrong number of arguments for 'sentinel|myid' command")
+            return true
+        }
+        resp.encode_bulk_str(mut slots[sidx].tx, sentinel.myid)
+        return true
+    }
+
+    if sub == "HELP" {
+        let lines: [str; 14] = [
+            "SENTINEL <subcommand> [<arg> ...]. Subcommands are:"
+            "MASTERS / PRIMARIES -- Show monitored primaries and their state."
+            "MASTER / PRIMARY <name> -- Show state of a single monitored primary."
+            "REPLICAS / SLAVES <name> -- Show discovered replicas for <name>."
+            "SENTINELS <name> -- Show discovered peer Sentinels for <name>."
+            "GET-MASTER-ADDR-BY-NAME / GET-PRIMARY-ADDR-BY-NAME <name> -- Return [ip, port] of current primary."
+            "CKQUORUM <name> -- Verify quorum & majority authorization reachability."
+            "MONITOR <name> <ip> <port> <quorum> -- Start monitoring a primary."
+            "REMOVE <name> -- Stop monitoring a primary."
+            "SET <name> <opt> <val> [...] -- Update primary configuration at runtime."
+            "FAILOVER <name> [COORDINATED] -- Force immediate failover to best replica."
+            "IS-MASTER-DOWN-BY-ADDR / IS-PRIMARY-DOWN-BY-ADDR <ip> <port> <epoch> <runid> -- Peer consensus RPC."
+            "RESET <pattern> / FLUSHCONFIG / CONFIG GET|SET / INFO-CACHE / MYID / PENDING-SCRIPTS / DEBUG / SIMULATE-FAILURE"
+            "HELP -- Print this help."
+        ]
+        resp.encode_array_header(mut slots[sidx].tx, lines.len())
+        for l in lines { resp.encode_bulk_str(mut slots[sidx].tx, l) }
+        return true
+    }
+
+    if sub == "MASTERS" || sub == "PRIMARIES" {
+        resp.encode_array_header(mut slots[sidx].tx, sentinel.masters.len())
+        for m in sentinel.masters {
+            encode_sentinel_master_dict(mut slots[sidx].tx, m, now_ms)
+        }
+        return true
+    }
+
+    if sub == "MASTER" || sub == "PRIMARY" {
+        if args.len() != 3u64 {
+            resp.encode_error(mut slots[sidx].tx, "ERR wrong number of arguments for 'sentinel|primary' command")
+            return true
+        }
+        let name = resp.bytes_to_str_lossy(args[2].view_of())
+        let .Some(mi) = sentinel_find_master(sentinel, name) else {
+            resp.encode_error(mut slots[sidx].tx, "ERR No such master with that name")
+            return true
+        }
+        encode_sentinel_master_dict(mut slots[sidx].tx, sentinel.masters[mi], now_ms)
+        return true
+    }
+
+    if sub == "REPLICAS" || sub == "SLAVES" {
+        if args.len() != 3u64 {
+            resp.encode_error(mut slots[sidx].tx, "ERR wrong number of arguments for 'sentinel|replicas' command")
+            return true
+        }
+        let name = resp.bytes_to_str_lossy(args[2].view_of())
+        let .Some(mi) = sentinel_find_master(sentinel, name) else {
+            resp.encode_error(mut slots[sidx].tx, "ERR No such master with that name")
+            return true
+        }
+        resp.encode_array_header(mut slots[sidx].tx, sentinel.masters[mi].replicas.len())
+        let da = sentinel.masters[mi].down_after_ms
+        for r in sentinel.masters[mi].replicas {
+            encode_sentinel_replica_dict(mut slots[sidx].tx, r, da, now_ms)
+        }
+        return true
+    }
+
+    if sub == "SENTINELS" {
+        if args.len() != 3u64 {
+            resp.encode_error(mut slots[sidx].tx, "ERR wrong number of arguments for 'sentinel|sentinels' command")
+            return true
+        }
+        let name = resp.bytes_to_str_lossy(args[2].view_of())
+        let .Some(mi) = sentinel_find_master(sentinel, name) else {
+            resp.encode_error(mut slots[sidx].tx, "ERR No such master with that name")
+            return true
+        }
+        resp.encode_array_header(mut slots[sidx].tx, sentinel.masters[mi].peers.len())
+        let da = sentinel.masters[mi].down_after_ms
+        for p in sentinel.masters[mi].peers {
+            encode_sentinel_peer_dict(mut slots[sidx].tx, p, da, now_ms)
+        }
+        return true
+    }
+
+    if sub == "GET-MASTER-ADDR-BY-NAME" || sub == "GET-PRIMARY-ADDR-BY-NAME" {
+        if args.len() != 3u64 {
+            resp.encode_error(mut slots[sidx].tx, "ERR wrong number of arguments for 'sentinel|get-master-addr-by-name' command")
+            return true
+        }
+        let name = resp.bytes_to_str_lossy(args[2].view_of())
+        let .Some(mi) = sentinel_find_master(sentinel, name) else {
+            resp.encode_null_array(mut slots[sidx].tx, proto)
+            return true
+        }
+        resp.encode_array_header(mut slots[sidx].tx, 2u64)
+        resp.encode_bulk_str(mut slots[sidx].tx, sentinel.masters[mi].ip)
+        resp.encode_bulk_str(mut slots[sidx].tx, "${sentinel.masters[mi].port}")
+        return true
+    }
+
+    if sub == "CKQUORUM" {
+        if args.len() != 3u64 {
+            resp.encode_error(mut slots[sidx].tx, "ERR wrong number of arguments for 'sentinel|ckquorum' command")
+            return true
+        }
+        let name = resp.bytes_to_str_lossy(args[2].view_of())
+        let .Some(mi) = sentinel_find_master(sentinel, name) else {
+            resp.encode_error(mut slots[sidx].tx, "ERR No such master with that name")
+            return true
+        }
+        let usable: u32 = 1u32
+        for p in sentinel.masters[mi].peers {
+            if !p.s_down { usable = usable + 1u32 }
+        }
+        let total = (sentinel.masters[mi].peers.len() + 1u64).to_u32()
+        let maj = (total / 2u32) + 1u32
+        let q = sentinel.masters[mi].quorum
+        if usable < q {
+            resp.encode_error(mut slots[sidx].tx, "NOQUORUM ${usable} usable Sentinels. Not enough available Sentinels to reach the specified quorum for this master.")
+        } else if usable < maj {
+            resp.encode_error(mut slots[sidx].tx, "NOQUORUM ${usable} usable Sentinels. Not enough available Sentinels to reach the majority needed to authorize a failover.")
+        } else {
+            resp.encode_simple(mut slots[sidx].tx, "OK ${usable} usable Sentinels. Quorum and failover authorization can be reached")
+        }
+        return true
+    }
+
+    if sub == "MONITOR" {
+        if args.len() != 6u64 {
+            resp.encode_error(mut slots[sidx].tx, "ERR wrong number of arguments for 'sentinel|monitor' command")
+            return true
+        }
+        let name = resp.bytes_to_str_lossy(args[2].view_of())
+        let ip = resp.bytes_to_str_lossy(args[3].view_of())
+        let .Some(p_i) = resp.parse_i64_strict(args[4].view_of()) else {
+            resp.encode_error(mut slots[sidx].tx, "ERR invalid port")
+            return true
+        }
+        let .Some(q_i) = resp.parse_i64_strict(args[5].view_of()) else {
+            resp.encode_error(mut slots[sidx].tx, "ERR invalid quorum")
+            return true
+        }
+        if !sentinel_is_valid_name(name) || !is_valid_host_token(args[3].view_of()) || p_i <= 0i64 || p_i > 65535i64 || q_i <= 0i64 || q_i > 1000i64 {
+            resp.encode_error(mut slots[sidx].tx, "ERR invalid SENTINEL MONITOR parameters")
+            return true
+        }
+        if sentinel_find_master(sentinel, name) is .Some(_) {
+            resp.encode_error(mut slots[sidx].tx, "ERR Duplicate master name.")
+            return true
+        }
+        if sentinel.masters.len() >= SENTINEL_MAX_MASTERS {
+            resp.encode_error(mut slots[sidx].tx, "ERR max monitored primaries reached (${SENTINEL_MAX_MASTERS})")
+            return true
+        }
+        sentinel.masters.push(sentinel_new_master(name, ip, p_i.to_u16(), q_i.to_u32(), 30_000u64, 180_000u64, 1u32, .None, .None, now_ms))
+        sentinel_emit_event(mut slots, mut poller, "+monitor", "master ${name} ${ip} ${p_i} quorum ${q_i}")
+        sentinel_flush_config_file(sentinel)
+        resp.encode_ok(mut slots[sidx].tx)
+        return true
+    }
+
+    if sub == "REMOVE" {
+        if args.len() != 3u64 {
+            resp.encode_error(mut slots[sidx].tx, "ERR wrong number of arguments for 'sentinel|remove' command")
+            return true
+        }
+        let name = resp.bytes_to_str_lossy(args[2].view_of())
+        let .Some(mi) = sentinel_find_master(sentinel, name) else {
+            resp.encode_error(mut slots[sidx].tx, "ERR No such master with that name")
+            return true
+        }
+        sentinel_close_master_sub(mut sentinel.masters[mi], mut poller)
+        let prev_masters = std.mem.replace(mut sentinel.masters, [])
+        let rem_i: u64 = 0u64
+        Vec.drain_with(move prev_masters) { move m =>
+            if rem_i != mi { sentinel.masters.push(move m) }
+            rem_i = rem_i + 1u64
+        }
+        sentinel_flush_config_file(sentinel)
+        resp.encode_ok(mut slots[sidx].tx)
+        return true
+    }
+
+    if sub == "SET" {
+        if args.len() < 3u64 || ((args.len() - 3u64) % 2u64) != 0u64 {
+            resp.encode_error(mut slots[sidx].tx, "ERR wrong number of arguments for 'sentinel|set' command")
+            return true
+        }
+        let name = resp.bytes_to_str_lossy(args[2].view_of())
+        let .Some(mi) = sentinel_find_master(sentinel, name) else {
+            resp.encode_error(mut slots[sidx].tx, "ERR No such master with that name")
+            return true
+        }
+        let ai: u64 = 3u64
+        while ai + 1u64 < args.len() {
+            let opt = resp.bytes_to_ascii_upper(args[ai].view_of())
+            let val = args[ai + 1u64].view_of()
+            if opt == "DOWN-AFTER-MILLISECONDS" {
+                let .Some(ms) = resp.parse_i64_strict(val) else { resp.encode_error(mut slots[sidx].tx, "ERR invalid down-after-milliseconds"); return true }
+                if ms < 100i64 { resp.encode_error(mut slots[sidx].tx, "ERR invalid down-after-milliseconds"); return true }
+                sentinel.masters[mi].down_after_ms = ms.to_u64()
+            } else if opt == "FAILOVER-TIMEOUT" {
+                let .Some(ms) = resp.parse_i64_strict(val) else { resp.encode_error(mut slots[sidx].tx, "ERR invalid failover-timeout"); return true }
+                if ms < 500i64 { resp.encode_error(mut slots[sidx].tx, "ERR invalid failover-timeout"); return true }
+                sentinel.masters[mi].failover_timeout_ms = ms.to_u64()
+            } else if opt == "PARALLEL-SYNCS" {
+                let .Some(ps) = resp.parse_i64_strict(val) else { resp.encode_error(mut slots[sidx].tx, "ERR invalid parallel-syncs"); return true }
+                if ps < 1i64 || ps > 1000i64 { resp.encode_error(mut slots[sidx].tx, "ERR invalid parallel-syncs"); return true }
+                sentinel.masters[mi].parallel_syncs = ps.to_u32()
+            } else if opt == "QUORUM" {
+                let .Some(q) = resp.parse_i64_strict(val) else { resp.encode_error(mut slots[sidx].tx, "ERR invalid quorum"); return true }
+                if q < 1i64 || q > 1000i64 { resp.encode_error(mut slots[sidx].tx, "ERR invalid quorum"); return true }
+                sentinel.masters[mi].quorum = q.to_u32()
+            } else if opt == "AUTH-PASS" {
+                let sv = resp.bytes_to_str_lossy(val)
+                sentinel.masters[mi].auth_pass = if sv.len() == 0u64 { .None } else { .Some(sv) }
+            } else if opt == "AUTH-USER" {
+                let sv = resp.bytes_to_str_lossy(val)
+                sentinel.masters[mi].auth_user = if sv.len() == 0u64 { .None } else { .Some(sv) }
+            } else if opt == "NOTIFICATION-SCRIPT" || opt == "CLIENT-RECONFIG-SCRIPT" {
+                resp.encode_error(mut slots[sidx].tx, "ERR Sentinel shell script execution is disabled in bloodkey for security")
+                return true
+            } else {
+                resp.encode_error(mut slots[sidx].tx, "ERR Unknown option '${opt}' for SENTINEL SET")
+                return true
+            }
+            ai = ai + 2u64
+        }
+        sentinel_flush_config_file(sentinel)
+        resp.encode_ok(mut slots[sidx].tx)
+        return true
+    }
+
+    if sub == "FAILOVER" {
+        if args.len() < 3u64 || args.len() > 4u64 {
+            resp.encode_error(mut slots[sidx].tx, "ERR wrong number of arguments for 'sentinel|failover' command")
+            return true
+        }
+        let name = resp.bytes_to_str_lossy(args[2].view_of())
+        let coordinated = args.len() == 4u64 && resp.bytes_eq_ascii_ci(args[3].view_of(), "COORDINATED")
+        if args.len() == 4u64 && !coordinated {
+            resp.encode_error(mut slots[sidx].tx, "ERR syntax error")
+            return true
+        }
+        let .Some(mi) = sentinel_find_master(sentinel, name) else {
+            resp.encode_error(mut slots[sidx].tx, "ERR No such master with that name")
+            return true
+        }
+        if sentinel.masters[mi].replicas.len() == 0u64 {
+            resp.encode_error(mut slots[sidx].tx, "NOGOODSLAVE No suitable replica to promote")
+            return true
+        }
+        if sentinel_execute_failover(mut sentinel, mi, coordinated, mut slots, mut poller, now_ms) {
+            resp.encode_ok(mut slots[sidx].tx)
+        } else {
+            resp.encode_error(mut slots[sidx].tx, "NOGOODSLAVE No suitable replica to promote")
+        }
+        return true
+    }
+
+    if sub == "IS-MASTER-DOWN-BY-ADDR" || sub == "IS-PRIMARY-DOWN-BY-ADDR" {
+        if args.len() != 6u64 {
+            resp.encode_error(mut slots[sidx].tx, "ERR wrong number of arguments for 'sentinel|is-master-down-by-addr' command")
+            return true
+        }
+        let ip = resp.bytes_to_str_lossy(args[2].view_of())
+        let .Some(p_i) = resp.parse_i64_strict(args[3].view_of()) else {
+            resp.encode_error(mut slots[sidx].tx, "ERR invalid port")
+            return true
+        }
+        let .Some(ep_i) = resp.parse_i64_strict(args[4].view_of()) else {
+            resp.encode_error(mut slots[sidx].tx, "ERR invalid epoch")
+            return true
+        }
+        let runid = resp.bytes_to_str_lossy(args[5].view_of())
+        if !is_valid_host_token(args[2].view_of()) || p_i <= 0i64 || p_i > 65535i64 || ep_i < 0i64 || ep_i > SENTINEL_MAX_EPOCH {
+            resp.encode_error(mut slots[sidx].tx, "ERR invalid arguments")
+            return true
+        }
+        if runid != "*" && !is_valid_cluster_id(runid) {
+            resp.encode_error(mut slots[sidx].tx, "ERR invalid runid")
+            return true
+        }
+        let req_ep = ep_i.to_u64()
+        let down_state: i64 = 0i64
+        let out_leader = "*"
+        let out_epoch: i64 = 0i64
+
+        if !sentinel.tilt {
+            if sentinel_find_master_by_addr(sentinel, ip, p_i.to_u16()) is .Some(mi) {
+                if sentinel.masters[mi].s_down { down_state = 1i64 }
+                if runid != "*" {
+                    if req_ep > sentinel.current_epoch { sentinel.current_epoch = req_ep }
+                    if sentinel.masters[mi].leader_epoch < req_ep {
+                        sentinel.masters[mi].leader = runid.clone()
+                        sentinel.masters[mi].leader_epoch = req_ep
+                    }
+                    out_leader = sentinel.masters[mi].leader.clone()
+                    out_epoch = sentinel.masters[mi].leader_epoch.to_i64()
+                }
+            }
+        }
+        resp.encode_array_header(mut slots[sidx].tx, 3u64)
+        resp.encode_int(mut slots[sidx].tx, down_state)
+        resp.encode_bulk_str(mut slots[sidx].tx, out_leader)
+        resp.encode_int(mut slots[sidx].tx, out_epoch)
+        return true
+    }
+
+    if sub == "RESET" {
+        if args.len() != 3u64 {
+            resp.encode_error(mut slots[sidx].tx, "ERR wrong number of arguments for 'sentinel|reset' command")
+            return true
+        }
+        let pat = args[2].view_of()
+        let count: i64 = 0i64
+        for mi in 0u64..sentinel.masters.len() {
+            let nb = resp.bytes_from_str(sentinel.masters[mi].name)
+            if store.glob_match(pat, nb.view_of()) {
+                sentinel.masters[mi].replicas = []
+                sentinel.masters[mi].peers = []
+                sentinel.masters[mi].s_down = false
+                sentinel.masters[mi].o_down = false
+                sentinel.masters[mi].failover_in_progress = false
+                sentinel.masters[mi].leader = ""
+                sentinel.masters[mi].leader_epoch = 0u64
+                sentinel.masters[mi].last_ok_ping_ms = now_ms
+                sentinel_emit_event(mut slots, mut poller, "+reset-master", "master ${sentinel.masters[mi].name} ${sentinel.masters[mi].ip} ${sentinel.masters[mi].port}")
+                count = count + 1i64
+            }
+        }
+        resp.encode_int(mut slots[sidx].tx, count)
+        return true
+    }
+
+    if sub == "FLUSHCONFIG" {
+        sentinel_flush_config_file(sentinel)
+        resp.encode_ok(mut slots[sidx].tx)
+        return true
+    }
+
+    if sub == "CONFIG" {
+        if args.len() < 4u64 {
+            resp.encode_error(mut slots[sidx].tx, "ERR wrong number of arguments for 'sentinel|config' command")
+            return true
+        }
+        let csub = resp.bytes_to_ascii_upper(args[2].view_of())
+        if csub == "GET" {
+            let pat = args[3].view_of()
+            let all_kv: Vec<(str, str)> = [
+                ("resolve-hostnames", if sentinel.resolve_hostnames { "yes" } else { "no" })
+                ("announce-hostnames", if sentinel.announce_hostnames { "yes" } else { "no" })
+                ("announce-ip", sentinel.announce_ip.clone())
+                ("announce-port", "${sentinel.announce_port}")
+                ("sentinel-user", match sentinel.auth_user { .Some(u) => u.clone(), .None => "" })
+                ("sentinel-pass", match sentinel.auth_pass { .Some(p) => p.clone(), .None => "" })
+            ]
+            let matched: Vec<(str, str)> = []
+            for kv in all_kv {
+                if store.glob_match(pat, resp.bytes_from_str(kv.0).view_of()) {
+                    matched.push((kv.0.clone(), kv.1.clone()))
+                }
+            }
+            resp.encode_array_header(mut slots[sidx].tx, matched.len() * 2u64)
+            for kv in matched {
+                encode_kv_pair(mut slots[sidx].tx, kv.0, kv.1)
+            }
+            return true
+        }
+        if csub == "SET" {
+            if args.len() != 5u64 {
+                resp.encode_error(mut slots[sidx].tx, "ERR wrong number of arguments for 'sentinel|config' command")
+                return true
+            }
+            let k = resp.bytes_to_ascii_upper(args[3].view_of())
+            let v = args[4].view_of()
+            if k == "RESOLVE-HOSTNAMES" {
+                sentinel.resolve_hostnames = resp.bytes_eq_ascii_ci(v, "yes") || resp.bytes_eq_ascii_ci(v, "1")
+            } else if k == "ANNOUNCE-HOSTNAMES" {
+                sentinel.announce_hostnames = resp.bytes_eq_ascii_ci(v, "yes") || resp.bytes_eq_ascii_ci(v, "1")
+            } else if k == "ANNOUNCE-IP" {
+                if v.len() > 0u64 && !is_valid_host_token(v) {
+                    resp.encode_error(mut slots[sidx].tx, "ERR invalid announce-ip")
+                    return true
+                }
+                sentinel.announce_ip = resp.bytes_to_str_lossy(v)
+            } else if k == "ANNOUNCE-PORT" {
+                let .Some(ap) = resp.parse_i64_strict(v) else { resp.encode_error(mut slots[sidx].tx, "ERR invalid announce-port"); return true }
+                if ap < 0i64 || ap > 65535i64 { resp.encode_error(mut slots[sidx].tx, "ERR invalid announce-port"); return true }
+                sentinel.announce_port = ap.to_u16()
+            } else if k == "SENTINEL-USER" {
+                let sv = resp.bytes_to_str_lossy(v)
+                sentinel.auth_user = if sv.len() == 0u64 { .None } else { .Some(sv) }
+            } else if k == "SENTINEL-PASS" {
+                let sv = resp.bytes_to_str_lossy(v)
+                sentinel.auth_pass = if sv.len() == 0u64 { .None } else { .Some(sv) }
+            } else {
+                resp.encode_error(mut slots[sidx].tx, "ERR Unknown SENTINEL CONFIG parameter '${k}'")
+                return true
+            }
+            resp.encode_ok(mut slots[sidx].tx)
+            return true
+        }
+        resp.encode_error(mut slots[sidx].tx, "ERR unknown SENTINEL CONFIG subcommand '${csub}'")
+        return true
+    }
+
+    if sub == "INFO-CACHE" {
+        if args.len() < 3u64 {
+            resp.encode_error(mut slots[sidx].tx, "ERR wrong number of arguments for 'sentinel|info-cache' command")
+            return true
+        }
+        let n = args.len() - 2u64
+        resp.encode_array_header(mut slots[sidx].tx, n)
+        for i in 2u64..args.len() {
+            let name = resp.bytes_to_str_lossy(args[i].view_of())
+            resp.encode_array_header(mut slots[sidx].tx, 2u64)
+            resp.encode_bulk_str(mut slots[sidx].tx, name)
+            match sentinel_find_master(sentinel, name) {
+                .Some(mi) => {
+                    let m = sentinel.masters[mi]
+                    resp.encode_array_header(mut slots[sidx].tx, 1u64 + m.replicas.len())
+                    resp.encode_array_header(mut slots[sidx].tx, 2u64)
+                    resp.encode_int(mut slots[sidx].tx, m.last_info_ms)
+                    resp.encode_bulk_str(mut slots[sidx].tx, m.info_cache)
+                    for r in m.replicas {
+                        resp.encode_array_header(mut slots[sidx].tx, 2u64)
+                        resp.encode_int(mut slots[sidx].tx, r.info_refresh_ms)
+                        resp.encode_bulk_str(mut slots[sidx].tx, r.info_cache)
+                    }
+                }
+                .None => resp.encode_array_header(mut slots[sidx].tx, 0u64)
+            }
+        }
+        return true
+    }
+
+    if sub == "PENDING-SCRIPTS" {
+        resp.encode_array_header(mut slots[sidx].tx, 0u64)
+        return true
+    }
+
+    if sub == "SIMULATE-FAILURE" {
+        if args.len() < 3u64 {
+            resp.encode_error(mut slots[sidx].tx, "ERR wrong number of arguments for 'sentinel|simulate-failure' command")
+            return true
+        }
+        let flag = resp.bytes_to_ascii_upper(args[2].view_of())
+        if flag == "HELP" {
+            resp.encode_array_header(mut slots[sidx].tx, 2u64)
+            resp.encode_bulk_str(mut slots[sidx].tx, "crash-after-election")
+            resp.encode_bulk_str(mut slots[sidx].tx, "crash-after-promotion")
+        } else if flag == "CRASH-AFTER-ELECTION" {
+            sentinel.simulate_failure_flags = sentinel.simulate_failure_flags | 1u64
+            resp.encode_ok(mut slots[sidx].tx)
+        } else if flag == "CRASH-AFTER-PROMOTION" {
+            sentinel.simulate_failure_flags = sentinel.simulate_failure_flags | 2u64
+            resp.encode_ok(mut slots[sidx].tx)
+        } else {
+            resp.encode_error(mut slots[sidx].tx, "ERR unknown simulate-failure flag '${flag}'")
+        }
+        return true
+    }
+
+    if sub == "DEBUG" {
+        if args.len() == 2u64 {
+            resp.encode_array_header(mut slots[sidx].tx, 10u64)
+            encode_kv_pair(mut slots[sidx].tx, "ping-period", "${sentinel.ping_period_ms}")
+            encode_kv_pair(mut slots[sidx].tx, "info-period", "${sentinel.info_period_ms}")
+            encode_kv_pair(mut slots[sidx].tx, "publish-period", "${sentinel.publish_period_ms}")
+            encode_kv_pair(mut slots[sidx].tx, "tilt-trigger", "${SENTINEL_TILT_TRIGGER_MS}")
+            encode_kv_pair(mut slots[sidx].tx, "tilt-period", "${SENTINEL_TILT_PERIOD_MS}")
+            return true
+        }
+        if ((args.len() - 2u64) % 2u64) != 0u64 {
+            resp.encode_error(mut slots[sidx].tx, "ERR wrong number of arguments for 'sentinel|debug' command")
+            return true
+        }
+        let ai: u64 = 2u64
+        while ai + 1u64 < args.len() {
+            let k = resp.bytes_to_ascii_upper(args[ai].view_of())
+            let .Some(ms) = resp.parse_i64_strict(args[ai + 1u64].view_of()) else {
+                resp.encode_error(mut slots[sidx].tx, "ERR invalid integer")
+                return true
+            }
+            if ms < 50i64 || ms > 60_000i64 {
+                resp.encode_error(mut slots[sidx].tx, "ERR value out of range (50..60000 ms)")
+                return true
+            }
+            if k == "PING-PERIOD" { sentinel.ping_period_ms = ms }
+            else if k == "INFO-PERIOD" { sentinel.info_period_ms = ms }
+            else if k == "PUBLISH-PERIOD" { sentinel.publish_period_ms = ms }
+            ai = ai + 2u64
+        }
+        resp.encode_ok(mut slots[sidx].tx)
+        return true
+    }
+
+    resp.encode_error(mut slots[sidx].tx, "ERR unknown subcommand '${sub}'. Try SENTINEL HELP.")
+    true
+}

@@ -304,6 +304,8 @@ priv fn handle_config(mut opts: RuntimeOptions, args: [std.bytes.Bytes], mut out
             ("maxmemory", "${opts.maxmemory}")
             ("maxmemory-policy", opts.maxmemory_policy.clone())
             ("replica-read-only", if opts.repl_read_only { "yes" } else { "no" })
+            ("replica-priority", "${opts.replica_priority}")
+            ("slave-priority", "${opts.replica_priority}")
             ("repl-backlog-size", "${opts.repl_backlog_size}")
             ("tls-replication", if opts.tls_replication { "yes" } else { "no" })
             ("cluster-enabled", if opts.cluster_enabled { "yes" } else { "no" })
@@ -442,6 +444,16 @@ priv fn handle_config(mut opts: RuntimeOptions, args: [std.bytes.Bytes], mut out
                     resp.encode_error(mut out, "ERR Invalid argument for CONFIG SET 'replica-read-only'")
                     return
                 }
+            } else if resp.bytes_eq_ascii_ci(k, "replica-priority") || resp.bytes_eq_ascii_ci(k, "slave-priority") {
+                let .Some(rp) = resp.parse_i64_strict(v) else {
+                    resp.encode_error(mut out, "ERR Invalid argument for CONFIG SET 'replica-priority'")
+                    return
+                }
+                if rp < 0i64 || rp > 1_000_000i64 {
+                    resp.encode_error(mut out, "ERR Invalid argument for CONFIG SET 'replica-priority'")
+                    return
+                }
+                opts.replica_priority = rp.to_u32()
             } else if resp.bytes_eq_ascii_ci(k, "masterauth") {
                 let sv = resp.bytes_to_str_lossy(v)
                 if sv.len() == 0u64 { opts.repl_master_auth = .None } else { opts.repl_master_auth = .Some(sv) }
@@ -489,6 +501,7 @@ priv fn handle_info(mut st: store.Store, opts: RuntimeOptions, mut out: std.byte
     body.push_str("valkey_version:${VALKEY_COMPAT_VERSION}\r\n")
     body.push_str("bloodkey_version:${SERVER_VERSION}\r\n")
     body.push_str("server_name:bloodkey\r\n")
+    body.push_str("run_id:${opts.run_id}\r\n")
     body.push_str("tcp_port:${opts.port}\r\n")
     body.push_str("uptime_in_seconds:${uptime}\r\n")
     body.push_str("\r\n# Clients\r\n")
@@ -522,6 +535,8 @@ priv fn handle_info(mut st: store.Store, opts: RuntimeOptions, mut out: std.byte
         body.push_str("master_repl_offset:${opts.repl_offset}\r\n")
         body.push_str("second_repl_offset:${opts.repl_second_offset}\r\n")
         body.push_str("slave_repl_offset:${opts.repl_offset}\r\n")
+        body.push_str("slave_priority:${opts.replica_priority}\r\n")
+        body.push_str("replica_priority:${opts.replica_priority}\r\n")
         body.push_str("slave_read_only:${if opts.repl_read_only { 1u8 } else { 0u8 }}\r\n")
         body.push_str("connected_slaves:${opts.repl_replicas.len()}\r\n")
     } else {
@@ -552,6 +567,10 @@ priv fn handle_info(mut st: store.Store, opts: RuntimeOptions, mut out: std.byte
         if st.dbs[i].live_count > 0u64 {
             body.push_str("db${i}:keys=${st.dbs[i].live_count},expires=${st.dbs[i].expire_count}\r\n")
         }
+    }
+    if opts.sentinel_mode && opts.sentinel_info_section.len() > 0u64 {
+        body.push_str("\r\n")
+        body.push_str(opts.sentinel_info_section)
     }
     resp.encode_bulk_slice(mut out, body.view_of())
 }

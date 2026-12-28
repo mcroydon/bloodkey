@@ -1,7 +1,7 @@
 /// Command metadata, client session state, and runtime options for bloodkey dispatch.
 namespace dispatch
 
-pub const SERVER_VERSION: str = "0.8.1"
+pub const SERVER_VERSION: str = "0.9.0"
 pub const VALKEY_COMPAT_VERSION: str = "8.1.0"
 
 /// Watched key snapshot recorded by `WATCH` for optimistic CAS on `EXEC`.
@@ -157,6 +157,12 @@ pub struct RuntimeOptions {
     pub enable_debug_command: str = "no"
     pub enable_module_command: str = "no"
     pub debug_active_expire: bool = true
+    // Phase 9: Server run_id, replica-priority & Valkey Sentinel state snapshot
+    pub run_id: str = "0000000000000000000000000000000000000000"
+    pub replica_priority: u32 = 100u32
+    pub sentinel_mode: bool = false
+    pub sentinel_primary_names: Vec<str> = []
+    pub sentinel_info_section: str = ""
 }
 
 pub fn RuntimeOptions.record_slowlog(
@@ -541,6 +547,8 @@ pub fn all_commands() -> Vec<CommandMeta> {
     // Protected Server Diagnostics & Module Surface (v0.8.1)
     cmds.push(CommandMeta { name: "debug", arity: -2, first_key: 0, last_key: 0, step: 0, is_write: true, is_fast: false, is_admin: true })
     cmds.push(CommandMeta { name: "module", arity: -2, first_key: 0, last_key: 0, step: 0, is_write: false, is_fast: false, is_admin: true })
+    // Valkey Sentinel HA Daemon (v0.9.0)
+    cmds.push(CommandMeta { name: "sentinel", arity: -2, first_key: 0, last_key: 0, step: 0, is_write: false, is_fast: false, is_admin: true })
     cmds
 }
 

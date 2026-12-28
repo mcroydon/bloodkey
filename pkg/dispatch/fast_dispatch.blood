@@ -15,6 +15,14 @@ priv const TAG_RPUSH: u64 = 0x5250_5553_48u64     // "RPUSH"
 priv const TAG_HSET: u64 = 0x4853_4554u64         // "HSET"
 priv const TAG_HGET: u64 = 0x4847_4554u64         // "HGET"
 priv const TAG_ZADD: u64 = 0x5a41_4444u64         // "ZADD"
+priv const TAG_ZSCORE: u64 = 0x5a53_434f_5245u64  // "ZSCORE"
+priv const TAG_LPOP: u64 = 0x4c50_4f50u64         // "LPOP"
+priv const TAG_RPOP: u64 = 0x5250_4f50u64         // "RPOP"
+priv const TAG_SADD: u64 = 0x5341_4444u64         // "SADD"
+priv const TAG_SREM: u64 = 0x5352_454du64         // "SREM"
+priv const TAG_EXISTS: u64 = 0x4558_4953_5453u64  // "EXISTS"
+priv const TAG_DEL: u64 = 0x4445_4cu64            // "DEL"
+priv const TAG_STRLEN: u64 = 0x5354_524c_454eu64  // "STRLEN"
 
 /// Attempt to execute a hot-path command directly from borrowed `[u8]` spans.
 /// Returns:
@@ -174,6 +182,65 @@ pub fn try_execute_spans(
             _ => resp.encode_null(mut out, sess.proto)
         }
         return 2u8
+    }
+
+    if (tag == TAG_LPOP || tag == TAG_RPOP) && argc == 2u64 {
+        st.total_commands_processed = st.total_commands_processed + 1u64
+        let side = if tag == TAG_LPOP { store.ListSide.Left } else { store.ListSide.Right }
+        let res = st.fast_pop_one_into(sess.db, buf[spans[1].start..spans[1].end], side, now_ms, mut out)
+        if res == 0u8 {
+            resp.encode_null(mut out, sess.proto)
+        } else if res == 2u8 {
+            err_wrongtype(mut out)
+        }
+        return 1u8
+    }
+
+    if tag == TAG_SADD && argc == 3u64 {
+        st.total_commands_processed = st.total_commands_processed + 1u64
+        match st.fast_sadd_one(sess.db, buf[spans[1].start..spans[1].end], buf[spans[2].start..spans[2].end], now_ms) {
+            .Ok { value } => resp.encode_int(mut out, value)
+            .WrongType => err_wrongtype(mut out)
+        }
+        return 1u8
+    }
+
+    if tag == TAG_SREM && argc == 3u64 {
+        st.total_commands_processed = st.total_commands_processed + 1u64
+        match st.fast_srem_one(sess.db, buf[spans[1].start..spans[1].end], buf[spans[2].start..spans[2].end], now_ms) {
+            .Ok { value } => resp.encode_int(mut out, value)
+            .WrongType => err_wrongtype(mut out)
+        }
+        return 1u8
+    }
+
+    if tag == TAG_EXISTS && argc == 2u64 {
+        st.total_commands_processed = st.total_commands_processed + 1u64
+        resp.encode_int(mut out, st.fast_exists_one(sess.db, buf[spans[1].start..spans[1].end], now_ms))
+        return 1u8
+    }
+
+    if tag == TAG_DEL && argc == 2u64 {
+        st.total_commands_processed = st.total_commands_processed + 1u64
+        resp.encode_int(mut out, st.fast_del_one(sess.db, buf[spans[1].start..spans[1].end], now_ms))
+        return 1u8
+    }
+
+    if tag == TAG_STRLEN && argc == 2u64 {
+        st.total_commands_processed = st.total_commands_processed + 1u64
+        let n = st.fast_strlen(sess.db, buf[spans[1].start..spans[1].end], now_ms)
+        if n < 0i64 { err_wrongtype(mut out) } else { resp.encode_int(mut out, n) }
+        return 1u8
+    }
+
+    if tag == TAG_ZSCORE && argc == 3u64 {
+        st.total_commands_processed = st.total_commands_processed + 1u64
+        match st.fast_zscore(sess.db, buf[spans[1].start..spans[1].end], buf[spans[2].start..spans[2].end], now_ms) {
+            .Hit { value } => resp.encode_value(mut out, .Double { value }, sess.proto)
+            .Miss => resp.encode_null(mut out, sess.proto)
+            .WrongType => err_wrongtype(mut out)
+        }
+        return 1u8
     }
 
     0u8

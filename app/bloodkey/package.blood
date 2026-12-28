@@ -1,6 +1,6 @@
 Package {
     name: "bloodkey"
-    version: "0.8.1"
+    version: "0.9.0"
     entry: "bloodkey.main"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]

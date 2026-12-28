@@ -148,6 +148,8 @@ priv fn runtime_opts_from_config(cfg: config.Config) -> dispatch.RuntimeOptions 
         cluster_node_timeout_ms: cfg.cluster_node_timeout_ms
         enable_debug_command: cfg.enable_debug_command.clone()
         enable_module_command: cfg.enable_module_command.clone()
+        replica_priority: cfg.replica_priority
+        sentinel_mode: cfg.sentinel_mode
     }
 }
 
@@ -379,6 +381,7 @@ priv fn process_slot_rx(
     mut link: ReplicaLink,
     mut repl_tls: ClientTls,
     mut cluster: ClusterState,
+    mut sentinel: SentinelState,
     limits: resp.Limits,
     mut slots: Vec<ClientSlot>,
     sidx: u64,
@@ -399,8 +402,8 @@ priv fn process_slot_rx(
         && !slots[sidx].closing
         && (slots[sidx].blocked is .None)
     {
-        // Fast zero-allocation span parse + direct dispatch when standalone (no MONITOR, no replication, no cluster)
-        if active_monitors == 0u32 && !cluster.enabled && primary.connected_replicas == 0u32 && !primary.backlog.active && !link.enabled && !primary.failover_active {
+        // Fast zero-allocation span parse + direct dispatch (both standalone AND steady-state Valkey Cluster primaries!)
+        if active_monitors == 0u32 && !sentinel.enabled && primary.connected_replicas == 0u32 && !primary.backlog.active && !link.enabled && !primary.failover_active {
             let fp = resp.parse_command_spans(slots[sidx].rx.view_of(), slots[sidx].rx_off, limits, mut spans)
             match fp {
                 .Incomplete => break
@@ -419,14 +422,26 @@ priv fn process_slot_rx(
                     break
                 }
                 .Spans { count, consumed } => {
-                    let fast_rc = run_fast_slot(
-                        mut st,
-                        mut slots[sidx],
+                    let cluster_ok = !cluster.enabled || cluster_fast_span_allowed(
+                        cluster,
                         opts,
+                        slots[sidx].session,
+                        slots[sidx].rx.view_of(),
                         spans,
                         count,
-                        now_ms,
                     )
+                    let fast_rc = if cluster_ok {
+                        run_fast_slot(
+                            mut st,
+                            mut slots[sidx],
+                            opts,
+                            spans,
+                            count,
+                            now_ms,
+                        )
+                    } else {
+                        0u8
+                    }
                     if fast_rc != 0u8 {
                         advance_slot_rx(mut slots[sidx], consumed)
                         slots[sidx].last_active_ms = now_ms
@@ -546,6 +561,13 @@ priv fn process_slot_rx(
                     continue
                 }
 
+                // Valkey Sentinel mode gate & SENTINEL command suite (rejects PUBLISH & data commands in Sentinel mode)
+                if sentinel.enabled && slots[sidx].session.authed && cmd == "PUBLISH" {
+                    resp.encode_error(mut slots[sidx].tx, "ERR unknown command 'PUBLISH' in Sentinel mode")
+                    processed = processed + 1u32
+                    continue
+                }
+
                 // Pub/Sub & subscriber-mode gate
                 if slots[sidx].session.authed && try_handle_pubsub(mut slots, sidx, cmd, args.view_of(), mut poller) {
                     processed = processed + 1u32
@@ -553,6 +575,13 @@ priv fn process_slot_rx(
                         slots[sidx].closing = true
                         break
                     }
+                    continue
+                }
+
+                // Valkey Sentinel commands & mode restrictions
+                if try_handle_sentinel_cmd(mut sentinel, mut slots, sidx, mut poller, cmd, args.view_of(), now_ms) {
+                    sync_sentinel_runtime_opts(mut opts, sentinel, now_ms)
+                    processed = processed + 1u32
                     continue
                 }
 
@@ -641,10 +670,11 @@ priv fn process_slot_rx(
                     continue
                 }
 
-                // Refresh live replication & cluster snapshot right before INFO or ROLE
+                // Refresh live replication, cluster & sentinel snapshot right before INFO or ROLE
                 if cmd == "INFO" || cmd == "ROLE" {
                     sync_repl_runtime_opts(mut opts, primary, link, slots.view_of(), now_ms)
                     sync_cluster_runtime_opts(mut opts, cluster)
+                    sync_sentinel_runtime_opts(mut opts, sentinel, now_ms)
                 }
 
                 // Standard Valkey command dispatch
@@ -928,8 +958,11 @@ pub fn serve_bounded_with_ports(
             }
         }
     }
+    let sentinel = sentinel_init(initial_config, config_path, bound_plain_port, boot_ms)
+    opts.run_id = if sentinel.enabled { sentinel.myid.clone() } else { generate_replid() }
     sync_repl_runtime_opts(mut opts, primary, repl_link, slots.view_of(), boot_ms)
     sync_cluster_runtime_opts(mut opts, cluster)
+    sync_sentinel_runtime_opts(mut opts, sentinel, boot_ms)
 
     let sigs = try {
         std.sys.Signals.open([.Int, .Term, .Hup])?
@@ -1039,7 +1072,7 @@ pub fn serve_bounded_with_ports(
                     }
                     let before = slots[sidx].rx.len() - slots[sidx].rx_off
                     if before > 0u64 && !slots[sidx].closing {
-                        let (_, woken_rx) = process_slot_rx(mut st, mut opts, mut aof, mut primary, mut repl_link, mut repl_tls, mut cluster, limits, mut slots, sidx, mut poller, now_ms, mut block_seq, mut active_monitors, mut blocked_clients, mut stop_requested)
+                        let (_, woken_rx) = process_slot_rx(mut st, mut opts, mut aof, mut primary, mut repl_link, mut repl_tls, mut cluster, mut sentinel, limits, mut slots, sidx, mut poller, now_ms, mut block_seq, mut active_monitors, mut blocked_clients, mut stop_requested)
                         if woken_rx { has_pending_rx = true }
                     }
                     let drop_c = !flush_slot_io(mut slots[sidx], mut tls_slots[sidx])
@@ -1162,6 +1195,10 @@ pub fn serve_bounded_with_ports(
                 cluster_bus_on_accept(mut cluster, mut poller, mut repl_link, mut repl_tls, mut primary, now_ms)
                 sync_repl_runtime_opts(mut opts, primary, repl_link, slots.view_of(), now_ms)
                 sync_cluster_runtime_opts(mut opts, cluster)
+            } else if tok >= TOKEN_SENTINEL_PEER_BASE {
+                sentinel_on_peer_event(ev, tok - TOKEN_SENTINEL_PEER_BASE, mut sentinel, mut poller, now_ms)
+            } else if tok >= TOKEN_SENTINEL_SUB_BASE {
+                sentinel_on_sub_event(ev, tok - TOKEN_SENTINEL_SUB_BASE, mut sentinel, mut slots, mut poller, now_ms)
             } else if tok >= TOKEN_CLIENT_BASE {
                 let sidx = tok - TOKEN_CLIENT_BASE
                 if sidx >= slots.len() || !slots[sidx].active { continue }
@@ -1221,7 +1258,7 @@ pub fn serve_bounded_with_ports(
                             } else if !slot_tls_is_handshaking(tls_slots[sidx]) {
                                 let before_rx = slots[sidx].rx.len() - slots[sidx].rx_off
                                 if before_rx > 0u64 {
-                                    let (_, woken_rx) = process_slot_rx(mut st, mut opts, mut aof, mut primary, mut repl_link, mut repl_tls, mut cluster, limits, mut slots, sidx, mut poller, now_ms, mut block_seq, mut active_monitors, mut blocked_clients, mut stop_requested)
+                                    let (_, woken_rx) = process_slot_rx(mut st, mut opts, mut aof, mut primary, mut repl_link, mut repl_tls, mut cluster, mut sentinel, limits, mut slots, sidx, mut poller, now_ms, mut block_seq, mut active_monitors, mut blocked_clients, mut stop_requested)
                                     if woken_rx { has_pending_rx = true }
                                     let after_rx = slots[sidx].rx.len() - slots[sidx].rx_off
                                     if after_rx > 0u64 && after_rx < before_rx && !slots[sidx].closing && (slots[sidx].blocked is .None) {
@@ -1269,7 +1306,7 @@ pub fn serve_bounded_with_ports(
                             drop_conn = true
                         } else {
                             let before_rx = slots[sidx].rx.len() - slots[sidx].rx_off
-                            let (_, woken_rx) = process_slot_rx(mut st, mut opts, mut aof, mut primary, mut repl_link, mut repl_tls, mut cluster, limits, mut slots, sidx, mut poller, now_ms, mut block_seq, mut active_monitors, mut blocked_clients, mut stop_requested)
+                            let (_, woken_rx) = process_slot_rx(mut st, mut opts, mut aof, mut primary, mut repl_link, mut repl_tls, mut cluster, mut sentinel, limits, mut slots, sidx, mut poller, now_ms, mut block_seq, mut active_monitors, mut blocked_clients, mut stop_requested)
                             if woken_rx { has_pending_rx = true }
                             let after_rx = slots[sidx].rx.len() - slots[sidx].rx_off
                             if after_rx > 0u64 && after_rx < before_rx && !slots[sidx].closing && (slots[sidx].blocked is .None) {
@@ -1330,12 +1367,15 @@ pub fn serve_bounded_with_ports(
             }
             repl_periodic_tick(mut poller, mut repl_link, mut repl_tls, mut primary, mut slots, mut opts, now_ms)
             cluster_periodic_tick(mut cluster, mut poller, mut repl_link, mut repl_tls, mut primary, now_ms)
+            sentinel_periodic_tick(mut sentinel, mut slots, mut poller, now_ms)
             sync_repl_runtime_opts(mut opts, primary, repl_link, slots.view_of(), now_ms)
             sync_cluster_runtime_opts(mut opts, cluster)
+            sync_sentinel_runtime_opts(mut opts, sentinel, now_ms)
         }
     }
 
-    // Clean shutdown: disconnect upstream replica link, flush AOF, and close sockets
+    // Clean shutdown: disconnect upstream replica link, cleanup sentinel sockets, flush AOF, and close sockets
+    sentinel_cleanup(mut sentinel, mut poller)
     repl_link_disconnect(mut poller, mut repl_link, mut repl_tls, store.now_wall_ms())
     aof.flush(store.now_wall_ms())
     for sidx in 0u64..slots.len() {

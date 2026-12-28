@@ -1,0 +1,64 @@
+/// Unit tests for Valkey Sentinel replica selection, INFO/CSV parsing, and validation.
+namespace server
+
+priv fn make_test_replica(ip: str, port: u16, runid: str, prio: u32, off: i64, s_down: bool) -> SentinelReplica {
+    SentinelReplica {
+        ip: ip.clone()
+        port
+        runid: runid.clone()
+        s_down
+        s_down_since_ms: 0i64
+        last_ping_sent_ms: 0i64
+        last_ok_ping_ms: 1000i64
+        last_ping_reply_ms: 1000i64
+        info_refresh_ms: 1000i64
+        role_reported: "slave"
+        role_reported_ms: 1000i64
+        master_link_down_time_ms: 0i64
+        master_link_status: "up"
+        master_host: "127.0.0.1"
+        master_port: 6379u16
+        priority: prio
+        repl_offset: off
+        info_cache: ""
+        reconf_sent: false
+        reconf_done: false
+        sub_fd: -1i32
+        sub_rx: std.bytes.Bytes.new()
+        sub_tx: std.bytes.Bytes.new()
+        sub_tx_off: 0u64
+        sub_last_attempt_ms: 0i64
+    }
+}
+
+test "sentinel replica selection respects sdown, priority=0, lowest priority, highest offset, smallest runid" {
+    let m = sentinel_new_master("mymaster", "127.0.0.1", 6379u16, 2u32, 5000u64, 60000u64, 1u32, .None, .None, 1000i64)
+    // Replica 0: priority 0 (must never be promoted)
+    m.replicas.push(make_test_replica("127.0.0.1", 6380u16, "0000000000000000000000000000000000000001", 0u32, 9999i64, false))
+    // Replica 1: s_down (must be skipped)
+    m.replicas.push(make_test_replica("127.0.0.1", 6381u16, "0000000000000000000000000000000000000002", 1u32, 9999i64, true))
+    // Replica 2: priority 50, offset 500
+    m.replicas.push(make_test_replica("127.0.0.1", 6382u16, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", 50u32, 500i64, false))
+    // Replica 3: priority 50, offset 900 (beats replica 2 on offset)
+    m.replicas.push(make_test_replica("127.0.0.1", 6383u16, "cccccccccccccccccccccccccccccccccccccccc", 50u32, 900i64, false))
+    // Replica 4: priority 50, offset 900, smaller runid (beats replica 3 on runid)
+    m.replicas.push(make_test_replica("127.0.0.1", 6384u16, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 50u32, 900i64, false))
+    assert sentinel_select_best_replica(m, 1000i64) == .Some(4u64)
+
+    // Replica 5: lower priority 10 beats everything even with smaller offset
+    m.replicas.push(make_test_replica("127.0.0.1", 6385u16, "ffffffffffffffffffffffffffffffffffffffff", 10u32, 100i64, false))
+    assert sentinel_select_best_replica(m, 1000i64) == .Some(5u64)
+}
+
+test "sentinel INFO and __sentinel__:hello CSV parsers extract fields accurately" {
+    let sample = "# Server\r\nrun_id:0123456789abcdef0123456789abcdef01234567\r\n# Replication\r\nrole:master\r\nslave0:ip=127.0.0.1,port=6380,state=online,offset=1234,lag=0\r\n"
+    assert info_find_field(sample, "role") == .Some("master")
+    assert info_find_field(sample, "run_id") == .Some("0123456789abcdef0123456789abcdef01234567")
+    let .Some(sl) = info_find_field(sample, "slave0") else { assert false }
+    assert parse_csv_kv(sl, "ip") == .Some("127.0.0.1")
+    assert parse_csv_kv(sl, "port") == .Some("6380")
+    assert parse_csv_kv(sl, "offset") == .Some("1234")
+
+    let hello = split_csv8("127.0.0.1,26379,0123456789abcdef0123456789abcdef01234567,3,mymaster,127.0.0.1,6380,2")
+    assert hello.len() == 8u64 && hello[0] == "127.0.0.1" && hello[4] == "mymaster" && hello[7] == "2"
+}

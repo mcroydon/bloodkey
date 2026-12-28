@@ -101,3 +101,12 @@ test "enable-debug-command and enable-module-command parse and validate across a
     let bad = try { let _ = parse_str("enable-debug-command invalid\n", .Conf)?; false } catch { Error { .. } => true }
     assert bad
 }
+
+test "Valkey Sentinel sentinel.conf directives and replica-priority parse cleanly" {
+    let conf_src = "port 26379\nreplica-priority 25\nsentinel monitor mymaster 127.0.0.1 6379 2\nsentinel down-after-milliseconds mymaster 3000\nsentinel failover-timeout mymaster 15000\nsentinel parallel-syncs mymaster 2\nsentinel announce-ip 127.0.0.1\nsentinel announce-port 26379\n"
+    let cfg = parse_str(conf_src, .Conf)?
+    assert cfg.sentinel_mode && cfg.port == 26379u16 && cfg.replica_priority == 25u32
+    assert cfg.sentinel_monitors.len() == 1u64
+    assert cfg.sentinel_monitors[0].name == "mymaster" && cfg.sentinel_monitors[0].port == 6379u16 && cfg.sentinel_monitors[0].quorum == 2u32
+    assert cfg.sentinel_monitors[0].down_after_ms == 3000u64 && cfg.sentinel_monitors[0].parallel_syncs == 2u32
+}

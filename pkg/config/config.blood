@@ -20,6 +20,19 @@ pub struct Error {
     pub detail: str
 }
 
+@derive(Show)
+pub struct SentinelMonitorConfig {
+    pub name: str
+    pub ip: str
+    pub port: u16
+    pub quorum: u32
+    pub down_after_ms: u64 = 30_000u64
+    pub failover_timeout_ms: u64 = 180_000u64
+    pub parallel_syncs: u32 = 1u32
+    pub auth_pass: Option<str> = .None
+    pub auth_user: Option<str> = .None
+}
+
 pub struct Config {
     pub bind: str = "127.0.0.1"
     pub port: u16 = 6379u16
@@ -60,6 +73,7 @@ pub struct Config {
     pub replicaof_port: u16 = 0u16
     pub masterauth: Option<str> = .None
     pub replica_read_only: bool = true
+    pub replica_priority: u32 = 100u32
     pub repl_backlog_size: u64 = 1_048_576u64
     // Valkey Cluster (v0.8.0)
     pub cluster_enabled: bool = false
@@ -70,6 +84,16 @@ pub struct Config {
     // Protected administrative commands (v0.8.1): "no" (default) | "local" | "yes"
     pub enable_debug_command: str = "no"
     pub enable_module_command: str = "no"
+    // Valkey Sentinel HA daemon mode (v0.9.0)
+    pub sentinel_mode: bool = false
+    pub sentinel_myid: Option<str> = .None
+    pub sentinel_announce_ip: Option<str> = .None
+    pub sentinel_announce_port: u16 = 0u16
+    pub sentinel_auth_user: Option<str> = .None
+    pub sentinel_auth_pass: Option<str> = .None
+    pub sentinel_resolve_hostnames: bool = false
+    pub sentinel_announce_hostnames: bool = false
+    pub sentinel_monitors: Vec<SentinelMonitorConfig> = []
 }
 
 pub fn Config.default() -> Config {
@@ -369,6 +393,12 @@ priv fn apply_kv_int(mut cfg: Config, key: str, v: i64) fails { Error } {
     } else if key == "cluster_announce_bus_port" || key == "cluster-announce-bus-port" {
         if v < 0i64 || v > 65535i64 { fail Error { detail: "invalid cluster_announce_bus_port: ${v}" } }
         cfg.cluster_announce_bus_port = v.to_u16()
+    } else if key == "replica_priority" || key == "replica-priority" || key == "slave-priority" || key == "slave_priority" {
+        if v < 0i64 || v > 1_000_000i64 { fail Error { detail: "invalid replica_priority: ${v}" } }
+        cfg.replica_priority = v.to_u32()
+    } else if key == "sentinel_announce_port" || key == "sentinel-announce-port" {
+        if v < 0i64 || v > 65535i64 { fail Error { detail: "invalid sentinel_announce_port: ${v}" } }
+        cfg.sentinel_announce_port = v.to_u16()
     } else {
         fail Error { detail: "unknown integer config key '${key}'" }
     }
@@ -391,6 +421,12 @@ priv fn apply_kv_bool(mut cfg: Config, key: str, v: bool) fails { Error } {
         cfg.tls_replication = v
     } else if key == "cluster_enabled" || key == "cluster-enabled" {
         cfg.cluster_enabled = v
+    } else if key == "sentinel_mode" || key == "sentinel-mode" || key == "sentinel" {
+        cfg.sentinel_mode = v
+    } else if key == "sentinel_resolve_hostnames" || key == "sentinel-resolve-hostnames" {
+        cfg.sentinel_resolve_hostnames = v
+    } else if key == "sentinel_announce_hostnames" || key == "sentinel-announce-hostnames" {
+        cfg.sentinel_announce_hostnames = v
     } else {
         fail Error { detail: "unknown boolean config key '${key}'" }
     }
@@ -945,6 +981,91 @@ priv fn parse_conf_config(text: str) -> Config fails { Error } {
                 cfg.enable_debug_command = to_ascii_lower(val)
             } else if key == "enable-module-command" || key == "enable_module_command" {
                 cfg.enable_module_command = to_ascii_lower(val)
+            } else if key == "replica-priority" || key == "replica_priority" || key == "slave-priority" || key == "slave_priority" {
+                let .Some(rp) = parse_u64_strict(val) else {
+                    fail Error { detail: "valkey.conf line ${line_no}: invalid replica-priority '${val}'" }
+                }
+                cfg.replica_priority = rp.to_u32()
+            } else if key == "sentinel" {
+                let sub = to_ascii_lower(val)
+                if sub == "monitor" {
+                    if toks.len() < 6u64 {
+                        fail Error { detail: "sentinel.conf line ${line_no}: sentinel monitor requires <name> <ip> <port> <quorum>" }
+                    }
+                    let .Some(mp) = parse_u64_strict(toks[4]) else {
+                        fail Error { detail: "sentinel.conf line ${line_no}: invalid monitor port '${toks[4]}'" }
+                    }
+                    let .Some(mq) = parse_u64_strict(toks[5]) else {
+                        fail Error { detail: "sentinel.conf line ${line_no}: invalid monitor quorum '${toks[5]}'" }
+                    }
+                    if mp == 0u64 || mp > 65535u64 || mq == 0u64 {
+                        fail Error { detail: "sentinel.conf line ${line_no}: monitor port/quorum out of range" }
+                    }
+                    cfg.sentinel_mode = true
+                    cfg.sentinel_monitors.push(SentinelMonitorConfig {
+                        name: toks[2].clone()
+                        ip: toks[3].clone()
+                        port: mp.to_u16()
+                        quorum: mq.to_u32()
+                    })
+                } else if sub == "down-after-milliseconds" && toks.len() >= 4u64 {
+                    let .Some(ms) = parse_u64_strict(toks[3]) else {
+                        fail Error { detail: "sentinel.conf line ${line_no}: invalid down-after-milliseconds" }
+                    }
+                    for mi in 0u64..cfg.sentinel_monitors.len() {
+                        if cfg.sentinel_monitors[mi].name == toks[2] {
+                            cfg.sentinel_monitors[mi].down_after_ms = ms
+                        }
+                    }
+                } else if sub == "failover-timeout" && toks.len() >= 4u64 {
+                    let .Some(ms) = parse_u64_strict(toks[3]) else {
+                        fail Error { detail: "sentinel.conf line ${line_no}: invalid failover-timeout" }
+                    }
+                    for mi in 0u64..cfg.sentinel_monitors.len() {
+                        if cfg.sentinel_monitors[mi].name == toks[2] {
+                            cfg.sentinel_monitors[mi].failover_timeout_ms = ms
+                        }
+                    }
+                } else if sub == "parallel-syncs" && toks.len() >= 4u64 {
+                    let .Some(ps) = parse_u64_strict(toks[3]) else {
+                        fail Error { detail: "sentinel.conf line ${line_no}: invalid parallel-syncs" }
+                    }
+                    for mi in 0u64..cfg.sentinel_monitors.len() {
+                        if cfg.sentinel_monitors[mi].name == toks[2] {
+                            cfg.sentinel_monitors[mi].parallel_syncs = ps.to_u32()
+                        }
+                    }
+                } else if sub == "auth-pass" && toks.len() >= 4u64 {
+                    for mi in 0u64..cfg.sentinel_monitors.len() {
+                        if cfg.sentinel_monitors[mi].name == toks[2] {
+                            cfg.sentinel_monitors[mi].auth_pass = .Some(toks[3].clone())
+                        }
+                    }
+                } else if sub == "auth-user" && toks.len() >= 4u64 {
+                    for mi in 0u64..cfg.sentinel_monitors.len() {
+                        if cfg.sentinel_monitors[mi].name == toks[2] {
+                            cfg.sentinel_monitors[mi].auth_user = .Some(toks[3].clone())
+                        }
+                    }
+                } else if sub == "myid" && toks.len() >= 3u64 {
+                    cfg.sentinel_myid = .Some(toks[2].clone())
+                } else if sub == "announce-ip" && toks.len() >= 3u64 {
+                    cfg.sentinel_announce_ip = .Some(toks[2].clone())
+                } else if sub == "announce-port" && toks.len() >= 3u64 {
+                    if parse_u64_strict(toks[2]) is .Some(ap) {
+                        if ap <= 65535u64 { cfg.sentinel_announce_port = ap.to_u16() }
+                    }
+                } else if sub == "sentinel-user" && toks.len() >= 3u64 {
+                    cfg.sentinel_auth_user = .Some(toks[2].clone())
+                } else if sub == "sentinel-pass" && toks.len() >= 3u64 {
+                    cfg.sentinel_auth_pass = .Some(toks[2].clone())
+                } else if sub == "resolve-hostnames" && toks.len() >= 3u64 {
+                    let lv = to_ascii_lower(toks[2])
+                    cfg.sentinel_resolve_hostnames = lv == "yes" || lv == "true" || lv == "1"
+                } else if sub == "announce-hostnames" && toks.len() >= 3u64 {
+                    let lv = to_ascii_lower(toks[2])
+                    cfg.sentinel_announce_hostnames = lv == "yes" || lv == "true" || lv == "1"
+                }
             } else if key == "shards" || key == "io-threads" || key == "io_threads" {
                 let lv = to_ascii_lower(val)
                 if lv == "auto" {

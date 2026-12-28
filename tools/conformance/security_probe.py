@@ -752,6 +752,72 @@ def run_probes(binary: str) -> int:
             except OSError:
                 pass
 
+        # 14af. SENTINEL rejected in non-sentinel mode & non-admin ACL denied
+        r_sent_off = send_raw(port, resp_cmd(b"SENTINEL", b"MYID"))
+        r_sent_acl = send_raw(port, resp_cmd(b"ACL", b"SETUSER", b"sentreader", b"on", b">pw", b"+get", b"~*"))
+        with socket.create_connection(("127.0.0.1", port), timeout=2.0) as ss:
+            ss.sendall(resp_cmd(b"AUTH", b"sentreader", b"pw") + resp_cmd(b"SENTINEL", b"MYID"))
+            ss.settimeout(0.5)
+            r_sa = ss.recv(4096)
+        check(
+            "SENTINEL rejected in non-sentinel mode and blocked for non-admin ACL users",
+            r_sent_off.startswith(b"-ERR This instance is not running in Sentinel mode")
+            and r_sent_acl == b"+OK\r\n"
+            and b"-NOPERM" in r_sa,
+            repr((r_sent_off, r_sa)),
+        )
+
+        # 14ag. Sentinel mode hardening: auth gate, data/PUBLISH blocked, script injection blocked, CRLF/epoch/runid bounds
+        sent_port = 26507
+        sent_proc = subprocess.Popen(
+            [binary, "--sentinel", "--port", str(sent_port), "--requirepass", "s3ntpass",
+             "--sentinel-monitor", "secmon", "127.0.0.1", "16399", "2"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        try:
+            wait_port(sent_port)
+            r_noauth = send_raw(sent_port, resp_cmd(b"SENTINEL", b"MYID"))
+            with socket.create_connection(("127.0.0.1", sent_port), timeout=2.0) as s2:
+                s2.settimeout(0.6)
+                cmds = (
+                    resp_cmd(b"AUTH", b"s3ntpass")
+                    + resp_cmd(b"SET", b"evil", b"1")
+                    + resp_cmd(b"PUBLISH", b"__sentinel__:hello", b"spoof")
+                    + resp_cmd(b"SENTINEL", b"SET", b"secmon", b"notification-script", b"/bin/sh")
+                    + resp_cmd(b"SENTINEL", b"MONITOR", b"bad\r\nname", b"127.0.0.1", b"6379", b"2")
+                    + resp_cmd(b"SENTINEL", b"CONFIG", b"SET", b"announce-ip", b"127.0.0.1\r\nevil")
+                    + resp_cmd(b"SENTINEL", b"IS-MASTER-DOWN-BY-ADDR", b"127.0.0.1", b"16399", b"9223372036854775807", b"a" * 40)
+                    + resp_cmd(b"SENTINEL", b"IS-MASTER-DOWN-BY-ADDR", b"127.0.0.1", b"16399", b"1", b"not_40_hex")
+                    + resp_cmd(b"SENTINEL", b"MYID")
+                )
+                s2.sendall(cmds)
+                r_all = b""
+                try:
+                    while True:
+                        ch = s2.recv(4096)
+                        if not ch:
+                            break
+                        r_all += ch
+                        if r_all.count(b"\r\n") >= 10:
+                            break
+                except OSError:
+                    pass
+            check(
+                "Sentinel enforces NOAUTH, blocks data/PUBLISH/scripts, rejects CRLF/overflow-epoch/bad-runid",
+                r_noauth.startswith(b"-NOAUTH")
+                and r_all.startswith(b"+OK\r\n")
+                and r_all.count(b"-ERR") >= 7
+                and b"$40\r\n" in r_all
+                and sent_proc.poll() is None,
+                repr((r_noauth, r_all, sent_proc.poll())),
+            )
+        finally:
+            sent_proc.terminate()
+            try:
+                sent_proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                sent_proc.kill()
+
         # 15. Process health check (zero traps)
         check("Server alive after all probes", proc.poll() is None and auth_proc.poll() is None)
 

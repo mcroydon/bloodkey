@@ -5,6 +5,28 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.9.0] — 2026-12-28
+
+**`243 / 243` (100.0%) top-level Valkey 8.1 API parity — all 17 of 17 command groups at 100%!** Adds the standalone **Valkey Sentinel (`--sentinel`)** HA daemon, a major **Valkey Cluster + fast-path optimization pass** (**11.90M ops/sec** 3-primary `CLUSTER GET` / **+61%**, **10.39M** `CLUSTER SET` / **+49%**, **6.15M** `LPOP`, **5.88M** `SADD`, **2.98M** TLS 1.3 `SET`), and a **final security pass** (**57/57** adversarial probes, **52/52** Blood tests, **4/4** 3-Sentinel HA failover & `valkey-py` `Sentinel` suites).
+
+### Added
+- **Valkey Sentinel HA Daemon (`pkg/server/sentinel.blood`, `pkg/server/sentinel_tests.blood`, `pkg/config/config.blood`, `app/bloodkey/main.blood`)**:
+  - Standalone `--sentinel` mode (default port `26379`) with full `sentinel.conf` directive support (`sentinel monitor`, `down-after-milliseconds`, `failover-timeout`, `parallel-syncs`, `auth-pass`, `auth-user`, `announce-ip`, `announce-port`, `sentinel-user`, `sentinel-pass`, `resolve-hostnames`, `announce-hostnames`, `myid`) plus `--sentinel-monitor` / `--sentinel-down-after-ms` CLI flags.
+  - All 25 Valkey `SENTINEL` subcommands (both Valkey 8.0+ `PRIMARY`/`PRIMARIES`/`GET-PRIMARY-ADDR-BY-NAME`/`IS-PRIMARY-DOWN-BY-ADDR` and legacy `MASTER`/`MASTERS`/`GET-MASTER-ADDR-BY-NAME`/`IS-MASTER-DOWN-BY-ADDR` aliases, plus `REPLICAS`/`SLAVES`, `SENTINELS`, `CKQUORUM`, `MONITOR`, `REMOVE`, `SET`, `FAILOVER [COORDINATED]`, `RESET`, `FLUSHCONFIG`, `CONFIG GET|SET`, `INFO-CACHE`, `MYID`, `PENDING-SCRIPTS`, `DEBUG`, `SIMULATE-FAILURE`, `HELP`), `ROLE` → `["sentinel", [...]]`, and `# Sentinel` in `INFO`.
+  - Persistent Poll-driven `__sentinel__:hello` Pub/Sub subscriptions across **both primaries and replicas** for zero-config peer auto-discovery and config-epoch propagation, plus deadlock-free async Poll-driven `IS-MASTER-DOWN-BY-ADDR` peer RPCs.
+  - Full `SDOWN` → `ODOWN` quorum consensus, Raft-style majority leader election (`max(quorum, (N/2)+1)`), deterministic Valkey replica selection (`!s_down`, `replica-priority > 0`, lowest priority → highest offset → smallest `run_id`), automatic `REPLICAOF NO ONE` promotion & remaining replica reconfiguration, live Sentinel Pub/Sub events (`+sdown`, `+odown`, `+elected-leader`, `+switch-master`, `+slave`, `+sentinel`, `+tilt`, etc.), TILT mode protection, and `SENTINEL FLUSHCONFIG`.
+  - Added server `run_id` in `INFO # Server` and configurable `replica-priority` / `slave-priority` (`--replica-priority`, `CONFIG GET/SET`, `INFO # Replication`).
+- **3-Sentinel HA Conformance Suite (`tools/conformance/sentinel_suite.py`, `.github/workflows/ci.yml`)**:
+  - Spins up 1 Primary + 2 priority-differentiated Replicas (`10` vs `50`) + 3 Sentinels (`quorum=2`), verifying `__sentinel__:hello` discovery, real `valkey-py` `Sentinel` client (`discover_master`/`discover_slaves`/`master_for`/`slave_for`), automatic primary `SIGKILL` crash failover to the priority-10 replica with `+switch-master` Pub/Sub and live replica reconfiguration, manual `SENTINEL FAILOVER`, runtime `MONITOR`/`SET`/`RESET`/`REMOVE`, and `FLUSHCONFIG` disk persistence. Wired into GitHub Actions CI.
+
+### Performance
+- **Zero-Alloc Valkey Cluster Fast Path (`pkg/server/cluster.blood`, `pkg/server/server.blood`)**: Added O(1) `cluster_fast_span_allowed` routing directly onto the zero-allocation span dispatcher for steady-state primary slots, boosting 3-primary **`CLUSTER GET` by +61%** (`7.40M → 11.90M ops/sec`, ~4.0M/shard) and **`CLUSTER SET` by +49%** (`6.95M → 10.39M ops/sec`, ~3.46M/shard).
+- **8 New Zero-Alloc Fast Commands (`pkg/store/fast_ops.blood`, `pkg/dispatch/fast_dispatch.blood`, `pkg/server/sharded.blood`)**: Added borrowed-slice zero-alloc fast paths (single-core + 64-bucket sharded lock-coalescing) for `SADD` (**5.88M ops/sec**, **2.60x** Valkey), `SREM`, `LPOP` (**6.15M ops/sec**, **3.66x** Valkey), `RPOP`, `EXISTS`, `DEL`, `STRLEN`, and `ZSCORE`, alongside **`6.25M` `GET r=100k`**, **`5.36M` `INCR r=100k`**, and **`2.98M` TLS 1.3 `SET`**.
+
+### Security
+- **Sentinel Hardening (`pkg/server/sentinel.blood`, `pkg/dispatch/acl.blood`)**: Enforced Sentinel-mode command allowlist (blocking data commands & `PUBLISH`), `NOAUTH`/ACL v2 `@admin`/`@sentinel` gating, non-sentinel isolation, disabled shell script execution (`notification-script`/`client-reconfig-script`), strict 40-hex runid & host-token validation, epoch overflow cap (`<= 1e12`), and bounded peer/master/replica tables.
+- **Security Probes (`tools/conformance/security_probe.py`)**: Expanded from 55 to **57/57** passing adversarial probes.
+
 ## [0.8.1] — 2026-12-28
 
 Protected **`DEBUG`** diagnostics and honest zero-FFI **`MODULE`** API surface, reaching **`242 / 243` (99.6%) top-level Valkey 8.1 parity** with **16 of 17 command groups at 100%** (including `server` 30/30 = 100%), **55/55** security probes, and **49/49** Blood tests.

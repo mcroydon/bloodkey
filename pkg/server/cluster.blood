@@ -1068,6 +1068,30 @@ priv fn cluster_encode_shards_reply(c: ClusterState, proto: resp.Protocol, mut o
 }
 
 /// Returns `true` if `cmd` was handled as `ASKING` or `CLUSTER ...`.
+/// Fast O(1) cluster slot ownership check for zero-allocation single-key span dispatch.
+/// Returns `true` ONLY when the cluster is healthy (`16384/16384` slots assigned), this node
+/// is a primary with no active slot migration/import, `asking` is false, and the key's CRC16
+/// hash slot is owned directly by this node (`slot_owner[s] == 0`).
+priv fn cluster_fast_span_allowed(
+    cluster: ClusterState,
+    opts: dispatch.RuntimeOptions,
+    sess: dispatch.Session,
+    buf: [u8],
+    spans: [resp.Span; 8],
+    count: u64,
+) -> bool {
+    if !cluster.enabled { return true }
+    if !cluster.is_master || opts.cluster_slots_assigned < CLUSTER_SLOTS_COUNT { return false }
+    if sess.asking || sess.db != 0u64 { return false }
+    if cluster.migrating_to.len() > 0u64 || cluster.importing_from.len() > 0u64 { return false }
+    if count == 0u64 { return false }
+    let tag = resp.pack_cmd_tag(buf[spans[0].start..spans[0].end])
+    if tag == 0x5049_4e47u64 { return true }
+    if count < 2u64 { return false }
+    let s = cluster_key_slot(buf[spans[1].start..spans[1].end])
+    s < cluster.slot_owner.len() && cluster.slot_owner[s] == 0i32
+}
+
 priv fn try_handle_cluster_cmd(
     mut st: store.Store,
     mut opts: dispatch.RuntimeOptions,

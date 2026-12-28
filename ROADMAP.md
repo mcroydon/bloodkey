@@ -53,14 +53,17 @@
 - Cluster-aware `bloodkey --tui` (`CLUSTER PRIMARY`/`CLUSTER REPLICA` badges + live slot health) and 6-node `ValkeyCluster` CI suite (`tools/conformance/cluster_suite.py`)
 - Security & performance pass (**53/53** security probes, **11.93M** standalone `PING_INLINE`, **2.76M** TLS 1.3 `GET`, **7.40M** 3-primary `CLUSTER GET`)
 
-## v0.8.1 — Protected `DEBUG` & Honest Zero-FFI `MODULE` (`242 / 243` = 99.6%) ✅ (Current)
+## v0.8.1 — Protected `DEBUG` & Honest Zero-FFI `MODULE` (`242 / 243` = 99.6%) ✅
 - Fail-closed `DEBUG` diagnostics (`enable-debug-command no|local|yes`, default `no`; `OBJECT`, order-independent `DIGEST`/`DIGEST-VALUE`, bounded `POPULATE`/`SLEEP`, `RELOAD`, `SET-ACTIVE-EXPIRE`, `HTSTATS`, `STRUCTSIZE`; crash triggers safely refused)
 - Honest zero-FFI `MODULE` API surface (`MODULE LIST` → `[]`, `MODULE HELP`, gated `LOAD`/`LOADEX`/`UNLOAD` via `enable-module-command`)
 - **16 of 17 Valkey 8.1 command groups at 100%** (`server` 30/30 = 100%), **55/55** security probes, **49/49** Blood tests
 
-## v0.9.0 — Valkey Sentinel (Next — 243 / 243 = 100% Valkey 8.1 Parity!)
-- Standalone `--sentinel` HA daemon (`SENTINEL` 25 subcommands, `__sentinel__:hello` Pub/Sub peer discovery, `SDOWN` → `ODOWN` quorum consensus, Raft-like leader election, automatic `REPLICAOF NO ONE` promotion & replica reconfiguration, `+switch-master` Pub/Sub notifications, `valkey-py` `Sentinel` client & 3-Sentinel failover CI suite)
+## v0.9.0 — Valkey Sentinel (`243 / 243` = 100% Valkey 8.1 Parity!), Cluster Fast Path & Final Security Pass ✅ (Current)
+- Standalone `--sentinel` HA daemon (`sentinel.conf` + all 25 `SENTINEL` subcommands, `__sentinel__:hello` Pub/Sub peer discovery across primaries & replicas, `SDOWN` → `ODOWN` quorum consensus, Raft-style majority leader election, deterministic `replica-priority` / offset / `run_id` promotion & remaining replica reconfiguration, `+switch-master` Pub/Sub events, TILT mode, `FLUSHCONFIG`, and 3-Sentinel `valkey-py` `Sentinel` CI suite)
+- **Optimization pass**: zero-alloc Cluster steady-state fast path (**11.90M** 3-primary `CLUSTER GET` **+61%**, **10.39M** `CLUSTER SET` **+49%**) + 8 new zero-alloc fast commands (`SADD` **5.88M**, `LPOP` **6.15M**, `SREM`, `RPOP`, `EXISTS`, `DEL`, `STRLEN`, `ZSCORE`) + **2.98M** TLS 1.3 `SET`
+- **Final security pass**: **57/57** adversarial probes (Sentinel `NOAUTH`, command allowlist, script-injection refusal, CRLF/epoch-overflow/runid bounds), **52/52** Blood tests, `0` lint findings
 
-## Future
+## Road to v1.0.0
+- Production soak testing & 1.0 stability guarantee
 - mTLS client-certificate authentication (`--tls-auth-clients`) once Blood's `pkg/tls` exposes server-side `CertificateRequest` verification
 - Cluster TLS bus & multi-shard cluster mode
