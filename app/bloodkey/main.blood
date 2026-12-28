@@ -21,6 +21,14 @@ priv fn print_help() needs { std.sys.Stdio } {
     out_ln("      --tls-port <PORT>     TLS 1.3 listen port (rediss://; requires --tls-cert-file & --tls-key-file)")
     out_ln("      --tls-cert-file <P>   PEM certificate chain file for TLS 1.3")
     out_ln("      --tls-key-file <P>    PEM private key file for TLS 1.3")
+    out_ln("      --tls-ca-cert-file P  CA PEM bundle for verifying TLS primary/peers")
+    out_ln("      --tls-replication     Use TLS 1.3 (rediss://) for replication & MIGRATE")
+    out_ln("      --tls-ciphersuites S  Restrict TLS 1.3 cipher suites (comma/colon list)")
+    out_ln("      --tls-alpn <LIST>     Advertise ALPN protocols on TLS listener")
+    out_ln("      --replicaof <H> <P>   Replicate from primary at HOST PORT")
+    out_ln("      --masterauth <PASS>   Password to authenticate with primary")
+    out_ln("      --replica-read-only B Enforce read-only on replica (yes|no, default: yes)")
+    out_ln("      --repl-backlog-size S Circular replication backlog size (default: 1mb)")
     out_ln("      --databases <N>       Number of logical databases (default: 16)")
     out_ln("      --requirepass <PASS>  Require password authentication")
     out_ln("      --dir <DIR>           Persistence working directory (default: .)")
@@ -74,6 +82,15 @@ pub fn run(args: Vec<str>) -> u8 needs {
     let override_tls_port: Option<u16> = .None
     let override_tls_cert: Option<str> = .None
     let override_tls_key: Option<str> = .None
+    let override_tls_ca: Option<str> = .None
+    let override_tls_repl = false
+    let override_tls_suites: Option<str> = .None
+    let override_tls_alpn: Option<str> = .None
+    let override_repl_host: Option<str> = .None
+    let override_repl_port: u16 = 0u16
+    let override_masterauth: Option<str> = .None
+    let override_repl_ro: Option<bool> = .None
+    let override_repl_backlog: Option<u64> = .None
 
     let i: u64 = 0u64
     while i < args.len() {
@@ -220,6 +237,51 @@ pub fn run(args: Vec<str>) -> u8 needs {
                 override_shards = .Some(sv.to_u32())
             }
             i = i + 2u64
+        } else if arg == "--tls-ca-cert-file" {
+            if i + 1u64 >= args.len() { std.sys.Stdio.eprintln("bloodkey: missing path after --tls-ca-cert-file"); return 2u8 }
+            override_tls_ca = .Some(args[i + 1u64].clone())
+            i = i + 2u64
+        } else if arg == "--tls-replication" {
+            override_tls_repl = true
+            i = i + 1u64
+        } else if arg == "--tls-ciphersuites" {
+            if i + 1u64 >= args.len() { std.sys.Stdio.eprintln("bloodkey: missing list after --tls-ciphersuites"); return 2u8 }
+            override_tls_suites = .Some(args[i + 1u64].clone())
+            i = i + 2u64
+        } else if arg == "--tls-alpn" {
+            if i + 1u64 >= args.len() { std.sys.Stdio.eprintln("bloodkey: missing list after --tls-alpn"); return 2u8 }
+            override_tls_alpn = .Some(args[i + 1u64].clone())
+            i = i + 2u64
+        } else if arg == "--replicaof" || arg == "--slaveof" {
+            if i + 2u64 >= args.len() { std.sys.Stdio.eprintln("bloodkey: --replicaof requires HOST PORT"); return 2u8 }
+            let .Some(rp) = parse_u64(args[i + 2u64]) else {
+                std.sys.Stdio.eprintln("bloodkey: invalid --replicaof port '${args[i + 2u64]}'")
+                return 2u8
+            }
+            if rp == 0u64 || rp > 65535u64 {
+                std.sys.Stdio.eprintln("bloodkey: --replicaof port out of range: ${rp}")
+                return 2u8
+            }
+            override_repl_host = .Some(args[i + 1u64].clone())
+            override_repl_port = rp.to_u16()
+            i = i + 3u64
+        } else if arg == "--masterauth" {
+            if i + 1u64 >= args.len() { std.sys.Stdio.eprintln("bloodkey: missing password after --masterauth"); return 2u8 }
+            override_masterauth = .Some(args[i + 1u64].clone())
+            i = i + 2u64
+        } else if arg == "--replica-read-only" {
+            if i + 1u64 >= args.len() { std.sys.Stdio.eprintln("bloodkey: missing yes|no after --replica-read-only"); return 2u8 }
+            let v = args[i + 1u64]
+            override_repl_ro = .Some(v == "yes" || v == "true" || v == "1")
+            i = i + 2u64
+        } else if arg == "--repl-backlog-size" {
+            if i + 1u64 >= args.len() { std.sys.Stdio.eprintln("bloodkey: missing size after --repl-backlog-size"); return 2u8 }
+            let .Some(sz) = config.parse_byte_size(args[i + 1u64]) else {
+                std.sys.Stdio.eprintln("bloodkey: invalid --repl-backlog-size '${args[i + 1u64]}'")
+                return 2u8
+            }
+            override_repl_backlog = .Some(sz)
+            i = i + 2u64
         } else {
             std.sys.Stdio.eprintln("bloodkey: unknown argument '${arg}' (try --help)")
             return 2u8
@@ -267,6 +329,17 @@ pub fn run(args: Vec<str>) -> u8 needs {
     }
     if override_tls_cert is .Some(tc) { cfg.tls_cert_file = .Some(tc) }
     if override_tls_key is .Some(tk) { cfg.tls_key_file = .Some(tk) }
+    if override_tls_ca is .Some(tca) { cfg.tls_ca_cert_file = .Some(tca) }
+    if override_tls_repl { cfg.tls_replication = true }
+    if override_tls_suites is .Some(ts) { cfg.tls_ciphersuites = .Some(ts) }
+    if override_tls_alpn is .Some(ta) { cfg.tls_alpn = .Some(ta) }
+    if override_repl_host is .Some(rh) {
+        cfg.replicaof_host = .Some(rh)
+        cfg.replicaof_port = override_repl_port
+    }
+    if override_masterauth is .Some(ma) { cfg.masterauth = .Some(ma) }
+    if override_repl_ro is .Some(ro) { cfg.replica_read_only = ro }
+    if override_repl_backlog is .Some(rb) { cfg.repl_backlog_size = rb }
     let valid = try { config.validate(cfg)?; true } catch {
         e => {
             std.sys.Stdio.eprintln("bloodkey: ${e.detail}")

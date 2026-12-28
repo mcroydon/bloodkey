@@ -1,0 +1,44 @@
+/// Unit tests for the circular Valkey replication backlog and PSYNC partial-resync math.
+namespace server
+
+test "ReplBacklog handles 1-based offsets, ring wrap-around, and partial resync slicing" {
+    let b = ReplBacklog.new(16_384u64)
+    assert !b.active
+    assert !b.can_partial_resync(1i64)
+
+    b.activate()
+    assert b.active
+    assert b.can_partial_resync(1i64) // already caught up at global_offset + 1
+
+    let chunk1 = resp.bytes_from_str("HELLO_REPL_")
+    b.feed(chunk1.view_of())
+    assert b.global_offset == 11i64
+    assert b.first_byte_offset == 1i64
+    assert b.histlen == 11u64
+    assert b.can_partial_resync(1i64)
+    assert b.can_partial_resync(7i64)
+    assert b.can_partial_resync(12i64) // up-to-date
+    assert !b.can_partial_resync(0i64)
+    assert !b.can_partial_resync(13i64)
+
+    let out = std.bytes.Bytes.new()
+    assert b.read_from(7i64, mut out)
+    assert std.text.from_utf8_lossy(out.view_of()) == "REPL_"
+
+    // Feed > 16 KB to force circular wrap-around
+    let pad = std.bytes.Bytes.with_capacity(10_000u64)
+    for _ in 0u64..10_000u64 { pad.push_byte(65u8) }
+    b.feed(pad.view_of())
+    let tail = resp.bytes_from_str("TAIL_MARKER_99")
+    b.feed(pad.view_of())
+    b.feed(tail.view_of())
+    assert b.histlen == 16_384u64
+    assert b.global_offset == 20_025i64
+    assert b.first_byte_offset == 20_025i64 - 16_384i64 + 1i64
+    // Offset 1 was overwritten
+    assert !b.can_partial_resync(1i64)
+    // Tail slice across wrap boundary reads back exact bytes
+    let tail_out = std.bytes.Bytes.new()
+    assert b.read_from(b.global_offset - 13i64, mut tail_out)
+    assert std.text.from_utf8_lossy(tail_out.view_of()) == "TAIL_MARKER_99"
+}

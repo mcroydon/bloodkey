@@ -42,6 +42,13 @@ priv struct ClientSlot {
     blocked: Option<BlockedWaiter>
     last_active_ms: i64
     closing: bool
+    // Replication (primary-side replica tracking)
+    is_replica: bool
+    replica_online: bool
+    replica_port: u16
+    replica_ip: str
+    replica_ack_offset: i64
+    replica_last_ack_ms: i64
 }
 
 priv fn ClientSlot.empty() -> ClientSlot {
@@ -61,6 +68,12 @@ priv fn ClientSlot.empty() -> ClientSlot {
         blocked: .None
         last_active_ms: 0i64
         closing: false
+        is_replica: false
+        replica_online: false
+        replica_port: 0u16
+        replica_ip: "127.0.0.1"
+        replica_ack_offset: 0i64
+        replica_last_ack_ms: 0i64
     }
 }
 
@@ -126,6 +139,11 @@ priv fn runtime_opts_from_config(cfg: config.Config) -> dispatch.RuntimeOptions 
         appendfsync: cfg.appendfsync.clone()
         maxmemory: cfg.maxmemory
         maxmemory_policy: cfg.maxmemory_policy.clone()
+        repl_master_auth: cfg.masterauth.clone()
+        repl_read_only: cfg.replica_read_only
+        repl_backlog_size: cfg.repl_backlog_size
+        tls_replication: cfg.tls_replication
+        tls_ca_cert_file: cfg.tls_ca_cert_file.clone()
     }
 }
 
@@ -191,6 +209,12 @@ priv fn close_slot(mut poller: std.sys.Poller, mut slot: ClientSlot, mut active_
     slot.is_tls = false
     slot.closing = false
     slot.blocked = .None
+    slot.is_replica = false
+    slot.replica_online = false
+    slot.replica_port = 0u16
+    slot.replica_ip = "127.0.0.1"
+    slot.replica_ack_offset = 0i64
+    slot.replica_last_ack_ms = 0i64
     slot.session.sub_channels = []
     slot.session.sub_patterns = []
     slot.session.monitoring = false
@@ -347,6 +371,9 @@ priv fn process_slot_rx(
     mut st: store.Store,
     mut opts: dispatch.RuntimeOptions,
     mut aof: persist.AofWriter,
+    mut primary: ReplPrimaryState,
+    mut link: ReplicaLink,
+    mut repl_tls: ClientTls,
     limits: resp.Limits,
     mut slots: Vec<ClientSlot>,
     sidx: u64,
@@ -356,7 +383,7 @@ priv fn process_slot_rx(
     mut active_monitors: u32,
     mut blocked_clients: u32,
     mut stop_requested: bool,
-) -> (bool, bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
+) -> (bool, bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
     // Returns (ok_to_keep_open, woken_other_has_rx)
     let processed: u32 = 0u32
     let woken_rx = false
@@ -367,8 +394,8 @@ priv fn process_slot_rx(
         && !slots[sidx].closing
         && (slots[sidx].blocked is .None)
     {
-        // Fast zero-allocation span parse + direct dispatch when no MONITOR is attached
-        if active_monitors == 0u32 {
+        // Fast zero-allocation span parse + direct dispatch when standalone (no MONITOR, no replication active)
+        if active_monitors == 0u32 && primary.connected_replicas == 0u32 && !primary.backlog.active && !link.enabled && !primary.failover_active {
             let fp = resp.parse_command_spans(slots[sidx].rx.view_of(), slots[sidx].rx_off, limits, mut spans)
             match fp {
                 .Incomplete => break
@@ -533,15 +560,71 @@ priv fn process_slot_rx(
                     continue
                 }
 
-                // Persistence & DUMP/RESTORE commands
-                if try_handle_persist_cmd(mut st, mut opts, mut aof, mut slots, sidx, cmd, args.view_of(), now_ms) {
+                // Replica read-only & FAILOVER write-pause gate
+                if slots[sidx].session.authed && !slots[sidx].session.in_multi && !slots[sidx].session.is_subscribed() && !slots[sidx].is_replica {
+                    if link.enabled && opts.repl_read_only && is_repl_write_cmd(cmd) {
+                        resp.encode_error(mut slots[sidx].tx, "READONLY You can't write against a read only replica.")
+                        processed = processed + 1u32
+                        continue
+                    }
+                    if primary.failover_active && is_repl_write_cmd(cmd) {
+                        resp.encode_error(mut slots[sidx].tx, "ERR Primary is paused during coordinated FAILOVER")
+                        processed = processed + 1u32
+                        continue
+                    }
+                }
+
+                // Replication & Migration commands (REPLICAOF, PSYNC, SYNC, REPLCONF, WAIT, FAILOVER, MIGRATE)
+                if try_handle_repl_cmd(
+                    mut st,
+                    mut opts,
+                    mut aof,
+                    mut primary,
+                    mut link,
+                    mut repl_tls,
+                    mut slots,
+                    sidx,
+                    mut poller,
+                    cmd,
+                    args.view_of(),
+                    now_ms,
+                    mut block_seq,
+                    mut blocked_clients,
+                ) {
                     processed = processed + 1u32
                     continue
+                }
+
+                // Persistence & DUMP/RESTORE commands
+                let p_tx_before = slots[sidx].tx.len()
+                let p_db_before = slots[sidx].session.db
+                if try_handle_persist_cmd(mut st, mut opts, mut aof, mut slots, sidx, cmd, args.view_of(), now_ms) {
+                    if cmd == "RESTORE" && slots[sidx].tx.len() > p_tx_before && slots[sidx].tx.view_of()[p_tx_before] != 45u8 {
+                        repl_propagate_cmd(mut primary, mut slots, mut poller, p_db_before, args.view_of())
+                    }
+                    processed = processed + 1u32
+                    continue
+                }
+
+                // Refresh live replication snapshot right before INFO or ROLE
+                if cmd == "INFO" || cmd == "ROLE" {
+                    sync_repl_runtime_opts(mut opts, primary, link, slots.view_of(), now_ms)
                 }
 
                 // Standard Valkey command dispatch
                 let db_before = slots[sidx].session.db
                 let was_in_multi = slots[sidx].session.in_multi
+                let exec_queued: Vec<Vec<std.bytes.Bytes>> = if cmd == "EXEC" && was_in_multi && !slots[sidx].session.multi_dirty && (primary.connected_replicas > 0u32 || primary.backlog.active) {
+                    let copied: Vec<Vec<std.bytes.Bytes>> = []
+                    for qcmd in slots[sidx].session.multi_queue {
+                        let qargs = Vec.with_capacity<std.bytes.Bytes>(qcmd.len())
+                        for qa in qcmd { qargs.push(qa.clone()) }
+                        copied.push(move qargs)
+                    }
+                    copied
+                } else {
+                    []
+                }
                 let tx_before = slots[sidx].tx.len()
                 let may_wake = dispatch.execute_with_mutation(
                     mut st,
@@ -551,10 +634,30 @@ priv fn process_slot_rx(
                     mut slots[sidx].tx,
                 )
                 processed = processed + 1u32
-                if aof.enabled && !was_in_multi && persist.is_aof_write_command(cmd) {
-                    // Only log writes that did not fail with an error reply ('-')
-                    if slots[sidx].tx.len() > tx_before && slots[sidx].tx.view_of()[tx_before] != 45u8 {
-                        aof.append_cmd(db_before, args.view_of(), now_ms)
+                let ok_reply = slots[sidx].tx.len() > tx_before && slots[sidx].tx.view_of()[tx_before] != 45u8
+                if ok_reply {
+                    if !was_in_multi && is_repl_write_cmd(cmd) {
+                        if aof.enabled && persist.is_aof_write_command(cmd) {
+                            aof.append_cmd(db_before, args.view_of(), now_ms)
+                        }
+                        repl_propagate_cmd(mut primary, mut slots, mut poller, db_before, args.view_of())
+                    } else if cmd == "EXEC" && exec_queued.len() > 0u64 {
+                        // Do not propagate aborted WATCH (nil array *-1 or _)
+                        let first_b = slots[sidx].tx.view_of()[tx_before]
+                        let aborted = first_b == 95u8 || (first_b == 42u8 && tx_before + 1u64 < slots[sidx].tx.len() && slots[sidx].tx.view_of()[tx_before + 1u64] == 45u8)
+                        if !aborted {
+                            for qcmd in exec_queued {
+                                if qcmd.len() > 0u64 {
+                                    let qname = resp.bytes_to_ascii_upper(qcmd[0].view_of())
+                                    if is_repl_write_cmd(qname) {
+                                        if aof.enabled && persist.is_aof_write_command(qname) {
+                                            aof.append_cmd(db_before, qcmd.view_of(), now_ms)
+                                        }
+                                        repl_propagate_cmd(mut primary, mut slots, mut poller, db_before, qcmd.view_of())
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 if may_wake && blocked_clients > 0u32 {
@@ -603,7 +706,7 @@ pub fn serve_bounded_with_config(
     max_ticks: u64,
     on_bound: |u16|,
 ) needs {
-    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.TlsRoots
 } fails { Error } {
     serve_bounded_with_ports(initial_config, config_path, max_ticks, |plain_p: u16, tls_p: u16| {
         if plain_p > 0u16 { on_bound(plain_p) } else { on_bound(tls_p) }
@@ -618,7 +721,7 @@ pub fn serve_bounded_with_ports(
     max_ticks: u64,
     on_bound_ports: |u16, u16|,
 ) needs {
-    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.TlsRoots
 } fails { Error } {
     // Load & validate TLS 1.3 identity before binding any ports (fail-fast on bad PEM/key)
     let tls_server_opt: Option<tls.TlsServer> = match initial_config.tls_port {
@@ -631,7 +734,12 @@ pub fn serve_bounded_with_ports(
             }
             let (cert_pem, key_pem) = load_tls_pem_bytes(cert_path, key_path)?
             let build_res: Result<tls.TlsServer, Error> = try {
-                .Ok(build_tls_server_from_pem(cert_pem.view_of(), key_pem.view_of())?)
+                .Ok(build_tls_server_from_pem_opts(
+                    cert_pem.view_of(),
+                    key_pem.view_of(),
+                    initial_config.tls_ciphersuites,
+                    initial_config.tls_alpn,
+                )?)
             } catch {
                 e => .Err(e)
             }
@@ -737,6 +845,28 @@ pub fn serve_bounded_with_ports(
     let ticks: u64 = 0u64
     let last_events: u64 = 0u64
     let has_pending_rx = false
+    let own_adv_port = if initial_config.tls_replication && bound_tls_port > 0u16 {
+        bound_tls_port
+    } else if bound_plain_port > 0u16 {
+        bound_plain_port
+    } else {
+        bound_tls_port
+    }
+    let primary = repl_primary_new(initial_config.repl_backlog_size, boot_ms)
+    let repl_link = replica_link_new(
+        initial_config.replicaof_host,
+        initial_config.replicaof_port,
+        initial_config.tls_replication,
+        initial_config.tls_ca_cert_file,
+        initial_config.masterauth,
+        own_adv_port,
+    )
+    let repl_tls: ClientTls = ClientTls.Plain
+    defer { close_client_tls_direct(move repl_tls) }
+    if repl_link.enabled {
+        repl_link_start_connect(mut poller, mut repl_link, mut repl_tls, boot_ms)
+    }
+    sync_repl_runtime_opts(mut opts, primary, repl_link, slots.view_of(), boot_ms)
 
     let sigs = try {
         std.sys.Signals.open([.Int, .Term, .Hup])?
@@ -846,7 +976,7 @@ pub fn serve_bounded_with_ports(
                     }
                     let before = slots[sidx].rx.len() - slots[sidx].rx_off
                     if before > 0u64 && !slots[sidx].closing {
-                        let (_, woken_rx) = process_slot_rx(mut st, mut opts, mut aof, limits, mut slots, sidx, mut poller, now_ms, mut block_seq, mut active_monitors, mut blocked_clients, mut stop_requested)
+                        let (_, woken_rx) = process_slot_rx(mut st, mut opts, mut aof, mut primary, mut repl_link, mut repl_tls, limits, mut slots, sidx, mut poller, now_ms, mut block_seq, mut active_monitors, mut blocked_clients, mut stop_requested)
                         if woken_rx { has_pending_rx = true }
                     }
                     let drop_c = !flush_slot_io(mut slots[sidx], mut tls_slots[sidx])
@@ -854,6 +984,7 @@ pub fn serve_bounded_with_ports(
                     if drop_c {
                         if slots[sidx].session.monitoring && active_monitors > 0u32 { active_monitors = active_monitors - 1u32 }
                         if (slots[sidx].blocked is .Some(_)) && blocked_clients > 0u32 { blocked_clients = blocked_clients - 1u32 }
+                        if slots[sidx].is_replica && primary.connected_replicas > 0u32 { primary.connected_replicas = primary.connected_replicas - 1u32 }
                         close_slot_with_tls(mut poller, mut slots[sidx], mut tls_slots[sidx], mut active_clients)
                         free_slots.push(sidx)
                     } else {
@@ -926,6 +1057,12 @@ pub fn serve_bounded_with_ports(
                         blocked: .None
                         last_active_ms: now_ms
                         closing: false
+                        is_replica: false
+                        replica_online: false
+                        replica_port: 0u16
+                        replica_ip: "127.0.0.1"
+                        replica_ack_offset: 0i64
+                        replica_last_ack_ms: 0i64
                     }
                     let sidx: u64 = if free_slots.len() > 0u64 {
                         let fi = free_slots.pop() ?? 0u64
@@ -944,6 +1081,20 @@ pub fn serve_bounded_with_ports(
                     update_interest(mut poller, sidx, mut slots[sidx])
                 }
                 let _ = std.os.into_raw(move lfd)
+            } else if tok == TOKEN_REPL_MASTER {
+                repl_link_on_event(
+                    ev,
+                    mut repl_link,
+                    mut repl_tls,
+                    mut st,
+                    mut opts,
+                    mut aof,
+                    mut primary,
+                    mut slots,
+                    mut poller,
+                    limits,
+                    now_ms,
+                )
             } else if tok >= TOKEN_CLIENT_BASE {
                 let sidx = tok - TOKEN_CLIENT_BASE
                 if sidx >= slots.len() || !slots[sidx].active { continue }
@@ -1003,7 +1154,7 @@ pub fn serve_bounded_with_ports(
                             } else if !slot_tls_is_handshaking(tls_slots[sidx]) {
                                 let before_rx = slots[sidx].rx.len() - slots[sidx].rx_off
                                 if before_rx > 0u64 {
-                                    let (_, woken_rx) = process_slot_rx(mut st, mut opts, mut aof, limits, mut slots, sidx, mut poller, now_ms, mut block_seq, mut active_monitors, mut blocked_clients, mut stop_requested)
+                                    let (_, woken_rx) = process_slot_rx(mut st, mut opts, mut aof, mut primary, mut repl_link, mut repl_tls, limits, mut slots, sidx, mut poller, now_ms, mut block_seq, mut active_monitors, mut blocked_clients, mut stop_requested)
                                     if woken_rx { has_pending_rx = true }
                                     let after_rx = slots[sidx].rx.len() - slots[sidx].rx_off
                                     if after_rx > 0u64 && after_rx < before_rx && !slots[sidx].closing && (slots[sidx].blocked is .None) {
@@ -1051,7 +1202,7 @@ pub fn serve_bounded_with_ports(
                             drop_conn = true
                         } else {
                             let before_rx = slots[sidx].rx.len() - slots[sidx].rx_off
-                            let (_, woken_rx) = process_slot_rx(mut st, mut opts, mut aof, limits, mut slots, sidx, mut poller, now_ms, mut block_seq, mut active_monitors, mut blocked_clients, mut stop_requested)
+                            let (_, woken_rx) = process_slot_rx(mut st, mut opts, mut aof, mut primary, mut repl_link, mut repl_tls, limits, mut slots, sidx, mut poller, now_ms, mut block_seq, mut active_monitors, mut blocked_clients, mut stop_requested)
                             if woken_rx { has_pending_rx = true }
                             let after_rx = slots[sidx].rx.len() - slots[sidx].rx_off
                             if after_rx > 0u64 && after_rx < before_rx && !slots[sidx].closing && (slots[sidx].blocked is .None) {
@@ -1080,6 +1231,7 @@ pub fn serve_bounded_with_ports(
                 if drop_conn {
                     if slots[sidx].session.monitoring && active_monitors > 0u32 { active_monitors = active_monitors - 1u32 }
                     if (slots[sidx].blocked is .Some(_)) && blocked_clients > 0u32 { blocked_clients = blocked_clients - 1u32 }
+                    if slots[sidx].is_replica && primary.connected_replicas > 0u32 { primary.connected_replicas = primary.connected_replicas - 1u32 }
                     close_slot_with_tls(mut poller, mut slots[sidx], mut tls_slots[sidx], mut active_clients)
                     free_slots.push(sidx)
                 } else {
@@ -1098,18 +1250,22 @@ pub fn serve_bounded_with_ports(
             for sidx in 0u64..slots.len() {
                 if !slots[sidx].active { continue }
                 let hs_expired = slots[sidx].is_tls && slot_tls_handshake_expired(tls_slots[sidx], now_ms)
-                let idle_expired = opts.timeout_secs > 0u64 && (now_ms - slots[sidx].last_active_ms) >= timeout_ms
+                let idle_expired = !slots[sidx].is_replica && opts.timeout_secs > 0u64 && (now_ms - slots[sidx].last_active_ms) >= timeout_ms
                 if hs_expired || idle_expired {
                     if slots[sidx].session.monitoring && active_monitors > 0u32 { active_monitors = active_monitors - 1u32 }
                     if (slots[sidx].blocked is .Some(_)) && blocked_clients > 0u32 { blocked_clients = blocked_clients - 1u32 }
+                    if slots[sidx].is_replica && primary.connected_replicas > 0u32 { primary.connected_replicas = primary.connected_replicas - 1u32 }
                     close_slot_with_tls(mut poller, mut slots[sidx], mut tls_slots[sidx], mut active_clients)
                     free_slots.push(sidx)
                 }
             }
+            repl_periodic_tick(mut poller, mut repl_link, mut repl_tls, mut primary, mut slots, mut opts, now_ms)
+            sync_repl_runtime_opts(mut opts, primary, repl_link, slots.view_of(), now_ms)
         }
     }
 
-    // Clean shutdown: flush pending AOF buffer before closing sockets
+    // Clean shutdown: disconnect upstream replica link, flush AOF, and close sockets
+    repl_link_disconnect(mut poller, mut repl_link, mut repl_tls, store.now_wall_ms())
     aof.flush(store.now_wall_ms())
     for sidx in 0u64..slots.len() {
         if slots[sidx].active {
@@ -1125,14 +1281,14 @@ pub fn serve_bounded_with_ports(
 
 /// Bind and run for `max_ticks` reactor ticks (helper for tests).
 pub fn serve_bounded(config: config.Config, max_ticks: u64, on_bound: |u16|) needs {
-    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.TlsRoots
 } fails { Error } {
     serve_bounded_with_config(config, .None, max_ticks, on_bound)?
 }
 
 /// Run the server indefinitely until terminated, reloading `config_path` on `SIGHUP`.
 pub fn serve_with_config(config: config.Config, config_path: Option<str>, on_bound: |u16|) needs {
-    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.TlsRoots
 } fails { Error } {
     serve_bounded_with_config(config, config_path, 0u64, on_bound)?
 }
@@ -1140,7 +1296,7 @@ pub fn serve_with_config(config: config.Config, config_path: Option<str>, on_bou
 /// Run either the lock-free single-core reactor (`shards == 1`) or the multi-core sharded reactor
 /// (`shards == 0` auto CPU width, or `shards >= 2`).
 pub fn serve_auto_with_config(config: config.Config, config_path: Option<str>, on_bound: |u16|) needs {
-    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.Unix, std.tasks.Tasks
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.TlsRoots, std.sys.Unix, std.tasks.Tasks
 } fails { Error } {
     let eff: u64 = if config.shards == 0u32 {
         std.tasks.Tasks.width()
@@ -1157,14 +1313,14 @@ pub fn serve_auto_with_config(config: config.Config, config_path: Option<str>, o
 
 /// Run the server indefinitely until terminated.
 pub fn serve(config: config.Config, on_bound: |u16|) needs {
-    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.TlsRoots
 } fails { Error } {
     serve_bounded_with_config(config, .None, 0u64, on_bound)?
 }
 
 /// Run the server indefinitely until terminated, reporting both `(plain_port, tls_port)`.
 pub fn serve_with_ports(config: config.Config, on_bound_ports: |u16, u16|) needs {
-    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.TlsRoots
 } fails { Error } {
     serve_bounded_with_ports(config, .None, 0u64, on_bound_ports)?
 }

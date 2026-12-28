@@ -12,6 +12,7 @@ priv enum BlockedKind {
     BZPopMax
     BZMPop
     XRead
+    WaitRepl
 }
 
 priv struct BlockedWaiter {
@@ -28,6 +29,7 @@ priv struct BlockedWaiter {
     deadline_ms: i64
     stream_ids: Vec<store.StreamId> = []
     stream_count: Option<u64> = .None
+    wait_target_offset: i64 = 0i64
 }
 
 priv fn parse_block_timeout_ms(raw: [u8], now_ms: i64) -> Option<(bool, i64)> {
@@ -242,6 +244,7 @@ priv fn try_fulfill_waiter(
                 }
             }
         }
+        .WaitRepl => 0i8
     }
 }
 
@@ -562,9 +565,19 @@ priv fn expire_blocked_waiters(
             .None => false
         }
         if expired {
-            slots[i].blocked = .None
+            let taken = std.mem.replace(mut slots[i].blocked, .None)
             let p = slots[i].session.proto
-            resp.encode_null_array(mut slots[i].tx, p)
+            match taken {
+                .Some(w) => {
+                    if w.kind == .WaitRepl {
+                        let acked = count_acked_replicas(slots.view_of(), w.wait_target_offset)
+                        resp.encode_int(mut slots[i].tx, acked)
+                    } else {
+                        resp.encode_null_array(mut slots[i].tx, p)
+                    }
+                }
+                .None => resp.encode_null_array(mut slots[i].tx, p)
+            }
             let _ = flush_slot_tx(mut slots[i])
             update_interest(mut poller, i, mut slots[i])
             if slots[i].rx_off < slots[i].rx.len() {

@@ -60,3 +60,21 @@ test "TLS 1.3 config options parse and validate across all four formats" {
     } catch { Error { .. } => true }
     assert bad_same
 }
+
+test "replication and TLS hardening config options parse across all four formats" {
+    let toml_src = "replicaof = \"127.0.0.1:6379\"\nmasterauth = \"pw\"\nreplica_read_only = false\nrepl_backlog_size = \"2mb\"\ntls_replication = true\ntls_ca_cert_file = \"ca.crt\"\ntls_ciphersuites = \"TLS_AES_256_GCM_SHA384\"\n"
+    let yaml_src = "replicaof: \"127.0.0.1 6379\"\nmasterauth: pw\nreplica_read_only: false\nrepl_backlog_size: 2mb\ntls_replication: true\ntls_ca_cert_file: ca.crt\n"
+    let json_src = "{\"replicaof\":\"127.0.0.1:6379\",\"masterauth\":\"pw\",\"replica_read_only\":false,\"repl_backlog_size\":\"2mb\",\"tls_replication\":true,\"tls_ca_cert_file\":\"ca.crt\"}"
+    let conf_src = "replicaof 127.0.0.1 6379\nmasterauth pw\nreplica-read-only no\nrepl-backlog-size 2mb\ntls-replication yes\ntls-ca-cert-file ca.crt\n"
+
+    let a = parse_str(toml_src, .Toml)?
+    let b = parse_str(yaml_src, .Yaml)?
+    let c = parse_str(json_src, .Json)?
+    let d = parse_str(conf_src, .Conf)?
+    assert a.replicaof_host == .Some("127.0.0.1") && a.replicaof_port == 6379u16 && a.masterauth == .Some("pw")
+    assert !a.replica_read_only && a.repl_backlog_size == 2_097_152u64 && a.tls_replication && a.tls_ca_cert_file == .Some("ca.crt")
+    assert a.tls_ciphersuites == .Some("TLS_AES_256_GCM_SHA384")
+    assert b.replicaof_host == .Some("127.0.0.1") && b.replicaof_port == 6379u16 && !b.replica_read_only && b.tls_replication
+    assert c.replicaof_host == .Some("127.0.0.1") && c.replicaof_port == 6379u16 && !c.replica_read_only && c.tls_replication
+    assert d.replicaof_host == .Some("127.0.0.1") && d.replicaof_port == 6379u16 && !d.replica_read_only && d.tls_replication
+}

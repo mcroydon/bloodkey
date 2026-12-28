@@ -126,6 +126,61 @@ priv fn load_tls_pem_bytes(cert_path: str, key_path: str) -> (Vec<u8>, Vec<u8>) 
 
 /// Construct a validated `tls.TlsServer` from PEM certificate chain and private key bytes.
 priv fn build_tls_server_from_pem(cert_pem: [u8], key_pem: [u8]) -> tls.TlsServer fails { Error } {
+    build_tls_server_from_pem_opts(cert_pem, key_pem, .None, .None)?
+}
+
+priv fn split_csv_tokens(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    let n = raw.len()
+    while i < n {
+        while i < n && (raw.byte(i) == 44u8 || raw.byte(i) == 58u8 || raw.byte(i) == 32u8 || raw.byte(i) == 9u8) {
+            i = i + 1u64
+        }
+        let start = i
+        while i < n && raw.byte(i) != 44u8 && raw.byte(i) != 58u8 && raw.byte(i) != 32u8 && raw.byte(i) != 9u8 {
+            i = i + 1u64
+        }
+        if i > start {
+            let b = std.bytes.Bytes.with_capacity(i - start)
+            for k in start..i { b.push_byte(raw.byte(k)) }
+            out.push(std.text.from_utf8_lossy(b.view_of()))
+        }
+    }
+    out
+}
+
+priv fn parse_tls_ciphersuites(spec_opt: Option<str>) -> Vec<tls.CipherSuite> fails { Error } {
+    let suites: Vec<tls.CipherSuite> = []
+    let .Some(spec) = spec_opt else { return suites }
+    let toks = split_csv_tokens(spec)
+    for t in toks {
+        let up = resp.bytes_to_ascii_upper(resp.bytes_from_str(t).view_of())
+        if up == "TLS_AES_128_GCM_SHA256" || up == "AES128" {
+            suites.push(tls.CipherSuite.Aes128GcmSha256)
+        } else if up == "TLS_AES_256_GCM_SHA384" || up == "AES256" {
+            suites.push(tls.CipherSuite.Aes256GcmSha384)
+        } else if up == "TLS_CHACHA20_POLY1305_SHA256" || up == "CHACHA20" {
+            suites.push(tls.CipherSuite.ChaCha20Poly1305Sha256)
+        } else {
+            fail Error { detail: "unsupported TLS 1.3 ciphersuite '${t}'" }
+        }
+    }
+    suites
+}
+
+priv fn parse_tls_alpn(spec_opt: Option<str>) -> Vec<str> {
+    let .Some(spec) = spec_opt else { return [] }
+    split_csv_tokens(spec)
+}
+
+/// Construct a validated `tls.TlsServer` with optional cipher suite & ALPN restrictions.
+priv fn build_tls_server_from_pem_opts(
+    cert_pem: [u8],
+    key_pem: [u8],
+    suites_opt: Option<str>,
+    alpn_opt: Option<str>,
+) -> tls.TlsServer fails { Error } {
     let chain = try { tls.cfg_chain_pem(cert_pem)? } catch {
         err => fail Error { detail: "invalid TLS certificate chain PEM: ${err}" }
     }
@@ -134,6 +189,8 @@ priv fn build_tls_server_from_pem(cert_pem: [u8], key_pem: [u8]) -> tls.TlsServe
     } else {
         []
     }
+    let suites = parse_tls_ciphersuites(suites_opt)?
+    let alpn = parse_tls_alpn(alpn_opt)
     let ident = try { tls.ServerIdentity.from_pem(cert_pem, key_pem, move names)? } catch {
         err => fail Error { detail: "invalid TLS server identity (cert/key mismatch or bad PEM): ${err}" }
     }
@@ -142,9 +199,207 @@ priv fn build_tls_server_from_pem(cert_pem: [u8], key_pem: [u8]) -> tls.TlsServe
     let cfg = tls.ServerConfig {
         identities: move idents
         fallback: .Some(0u64)
+        alpn: move alpn
+        suites: move suites
     }
     try { tls.TlsServer.from_config(move cfg)? } catch {
         err => fail Error { detail: "TLS server configuration failed: ${err}" }
+    }
+}
+
+/// Client-side sans-IO TLS 1.3 state for outbound replica / migrate connections.
+priv linear enum ClientTls {
+    Plain
+    Handshaking { hs: tls.TlsHandshake, started_ms: i64 }
+    Active { session: tls.Session }
+}
+
+priv fn client_tls_close(move st: ClientTls, mut wire_tx: std.bytes.Bytes, clean: bool) {
+    match move st {
+        .Plain => {}
+        .Handshaking { hs, .. } => {
+            let _ = hs.abort()
+        }
+        .Active { session } => {
+            if clean {
+                session.close_notify(mut wire_tx)
+            } else {
+                session.abort()
+            }
+        }
+    }
+}
+
+priv fn client_tls_replace(mut dst: ClientTls, move next: ClientTls, mut wire_tx: std.bytes.Bytes, clean: bool) {
+    let old = std.mem.replace(mut dst, move next)
+    client_tls_close(move old, mut wire_tx, clean)
+}
+
+priv fn client_tls_is_handshaking(st: ClientTls) -> bool {
+    st is .Handshaking { .. }
+}
+
+priv fn client_tls_is_active(st: ClientTls) -> bool {
+    st is .Active { .. }
+}
+
+/// Start a client-side sans-IO TLS 1.3 handshake verifying against `ca_cert_file` (or system roots).
+priv fn start_client_tls_handshake(
+    host: str,
+    ca_cert_file: Option<str>,
+    now_ms: i64,
+) -> Result<ClientTls, str> needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.TlsRoots } {
+    let sname_str = if host == "127.0.0.1" || host == "::1" { "localhost" } else { host.clone() }
+    let sname = try { tls.ServerName.parse(sname_str)? } catch {
+        e => return .Err("invalid TLS server name: ${e}")
+    }
+    let roots = match ca_cert_file {
+        .Some(path) => {
+            let pem = try { std.sys.Fs.read(path)? } catch {
+                e => return .Err("failed to read tls_ca_cert_file '${path}': ${e.kind}")
+            }
+            try { tls.TrustStore.from_pem(pem.view_of())? } catch {
+                e => return .Err("invalid CA PEM '${path}': ${e}")
+            }
+        }
+        .None => {
+            try { tls.TrustStore.system()? } catch {
+                e => return .Err("failed to load system TLS roots: ${e}")
+            }
+        }
+    }
+    let .Some(seed) = random_tls_seed32() else {
+        return .Err("failed to draw random TLS seed")
+    }
+    let client = tls.Client.from_config(tls.ClientConfig {
+        server_name: move sname
+        roots: move roots
+    })
+    let hs = client.handshake(seed, std.sys.Clock.wall())
+    client.close()
+    .Ok(ClientTls.Handshaking { hs: move hs, started_ms: now_ms })
+}
+
+/// Advance client-side TLS 1.3 handshake or decrypt incoming records from `wire_rx` into `plain_rx`.
+/// Returns `(ok_to_keep_open, peer_closed_notify)`.
+priv fn client_tls_process_incoming(
+    mut state: ClientTls,
+    mut wire_rx: std.bytes.Bytes,
+    mut plain_rx: std.bytes.Bytes,
+    mut wire_tx: std.bytes.Bytes,
+) -> (bool, bool) {
+    if state is .Handshaking { .. } {
+        let taken = std.mem.replace(mut state, ClientTls.Plain)
+        match move taken {
+            .Handshaking { hs, started_ms } => {
+                let step_res: Result<tls.Progress, tls.Error> = try {
+                    .Ok(hs.step(mut wire_rx, mut wire_tx)?)
+                } catch {
+                    e => .Err(e)
+                }
+                match move step_res {
+                    .Ok(.NeedMore { hs: next_hs }) => {
+                        client_tls_replace(mut state, ClientTls.Handshaking { hs: move next_hs, started_ms }, mut wire_tx, false)
+                        return (true, false)
+                    }
+                    .Ok(.Established { session, .. }) => {
+                        client_tls_replace(mut state, ClientTls.Active { session: move session }, mut wire_tx, false)
+                    }
+                    .Err(_) => {
+                        return (false, false)
+                    }
+                }
+            }
+            other => {
+                client_tls_replace(mut state, move other, mut wire_tx, false)
+            }
+        }
+    }
+    if state is .Active { .. } {
+        let taken = std.mem.replace(mut state, ClientTls.Plain)
+        match move taken {
+            .Active { session } => {
+                let keep = true
+                let peer_eof = false
+                let opened_n: u32 = 0u32
+                while opened_n < 128u32 {
+                    if wire_rx.len() == 0u64 { break }
+                    let open_res: Result<tls.Opened, tls.Error> = try {
+                        .Ok(session.open(mut wire_rx, mut plain_rx, mut wire_tx)?)
+                    } catch {
+                        e => .Err(e)
+                    }
+                    opened_n = opened_n + 1u32
+                    match open_res {
+                        .Ok(.NeedMore) => break
+                        .Ok(.Data) => {}
+                        .Ok(.Handled) => {}
+                        .Ok(.PeerClosed) => {
+                            peer_eof = true
+                            break
+                        }
+                        .Err(_) => {
+                            keep = false
+                            break
+                        }
+                    }
+                }
+                if !keep {
+                    session.abort()
+                    return (false, false)
+                }
+                client_tls_replace(mut state, ClientTls.Active { session: move session }, mut wire_tx, false)
+                return (true, peer_eof)
+            }
+            other => {
+                client_tls_replace(mut state, move other, mut wire_tx, false)
+            }
+        }
+    }
+    (true, false)
+}
+
+/// Seal pending plaintext in `plain_tx[plain_off..]` into `wire_tx` for a client TLS 1.3 connection.
+priv fn client_tls_seal_pending(
+    mut state: ClientTls,
+    mut plain_tx: std.bytes.Bytes,
+    mut plain_off: u64,
+    mut wire_tx: std.bytes.Bytes,
+) -> bool {
+    if plain_off >= plain_tx.len() { return true }
+    if !(state is .Active { .. }) { return true }
+    let taken = std.mem.replace(mut state, ClientTls.Plain)
+    match move taken {
+        .Active { session } => {
+            let ok = true
+            let total = plain_tx.len()
+            let cur = plain_off
+            while cur < total {
+                let rem = total - cur
+                let n = if rem > TLS_MAX_PLAIN_CHUNK { TLS_MAX_PLAIN_CHUNK } else { rem }
+                let need = tls.sealed_len(n)
+                wire_tx.reserve(need)
+                match session.seal(plain_tx.view_of()[cur..cur + n], mut wire_tx) {
+                    .Ok(_) => { cur = cur + n }
+                    .Err(_) => {
+                        ok = false
+                        break
+                    }
+                }
+            }
+            plain_tx.clear()
+            plain_off = 0u64
+            if !ok {
+                session.abort()
+                return false
+            }
+            client_tls_replace(mut state, ClientTls.Active { session: move session }, mut wire_tx, false)
+            true
+        }
+        other => {
+            client_tls_replace(mut state, move other, mut wire_tx, false)
+            true
+        }
     }
 }
 

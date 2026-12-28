@@ -810,7 +810,15 @@ priv fn execute_extended(
     } else if cmd == "MOVE" {
         handle_move(mut st, sess, args, now_ms, mut out)
     } else if cmd == "ROLE" {
-        handle_role(args, mut out)
+        handle_role(options, args, mut out)
+    } else if cmd == "READONLY" {
+        if args.len() != 1u64 { err_arity(mut out, "readonly"); return true }
+        sess.read_only = true
+        resp.encode_ok(mut out)
+    } else if cmd == "READWRITE" {
+        if args.len() != 1u64 { err_arity(mut out, "readwrite"); return true }
+        sess.read_only = false
+        resp.encode_ok(mut out)
     } else if cmd == "WAIT" {
         handle_wait(args, mut out)
     } else if cmd == "WAITAOF" {

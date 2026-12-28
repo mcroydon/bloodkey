@@ -27,6 +27,13 @@ pub struct SlowRow {
     pub command: str
 }
 
+pub struct ReplicaRow {
+    pub label: str
+    pub state: str
+    pub offset: u64
+    pub lag_sec: u64
+}
+
 pub struct DashboardState {
     pub target_label: str
     pub connected: bool
@@ -43,6 +50,18 @@ pub struct DashboardState {
     pub ops_history: Vec<u64>
     pub dbs: Vec<DbRow>
     pub slowlog: Vec<SlowRow>
+    // Multi-node Replication & Cluster topology
+    pub role: str
+    pub repl_offset: u64
+    pub repl_id: str
+    pub master_host: str
+    pub master_port: u64
+    pub master_link_status: str
+    pub replicas: Vec<ReplicaRow>
+    pub cluster_enabled: bool
+    pub cluster_state: str
+    pub cluster_known_nodes: u64
+    pub cluster_slots_assigned: u64
     pub notice: str
 }
 
@@ -63,6 +82,17 @@ pub fn DashboardState.new(target_label: str) -> DashboardState {
         ops_history: []
         dbs: []
         slowlog: []
+        role: "master"
+        repl_offset: 0u64
+        repl_id: ""
+        master_host: ""
+        master_port: 0u64
+        master_link_status: "down"
+        replicas: []
+        cluster_enabled: false
+        cluster_state: ""
+        cluster_known_nodes: 0u64
+        cluster_slots_assigned: 0u64
         notice: "live (500ms refresh)"
     }
 }
@@ -99,6 +129,7 @@ priv fn find_byte(buf: [u8], ch: u8) -> Option<u64> {
 pub fn DashboardState.apply_info(mut s: DashboardState, info_text: str, now_ms: u64) {
     s.connected = true
     s.dbs = []
+    s.replicas = []
     let raw = std.bytes.of_str(info_text)
     let bv = raw.view_of()
     let pos: u64 = 0u64
@@ -126,6 +157,55 @@ pub fn DashboardState.apply_info(mut s: DashboardState, info_text: str, now_ms: 
                     s.keyspace_misses = parse_u64_prefix(v)
                 } else if k == "expired_keys" {
                     s.expired_keys = parse_u64_prefix(v)
+                } else if k == "role" {
+                    s.role = std.text.from_utf8_lossy(v)
+                } else if k == "master_repl_offset" {
+                    s.repl_offset = parse_u64_prefix(v)
+                } else if k == "master_replid" {
+                    s.repl_id = std.text.from_utf8_lossy(v)
+                } else if k == "master_host" {
+                    s.master_host = std.text.from_utf8_lossy(v)
+                } else if k == "master_port" {
+                    s.master_port = parse_u64_prefix(v)
+                } else if k == "master_link_status" {
+                    s.master_link_status = std.text.from_utf8_lossy(v)
+                } else if k == "cluster_enabled" {
+                    s.cluster_enabled = parse_u64_prefix(v) != 0u64
+                } else if k == "cluster_state" {
+                    s.cluster_state = std.text.from_utf8_lossy(v)
+                } else if k == "cluster_known_nodes" {
+                    s.cluster_known_nodes = parse_u64_prefix(v)
+                } else if k == "cluster_slots_assigned" {
+                    s.cluster_slots_assigned = parse_u64_prefix(v)
+                } else if line.len() >= 6u64 && line[0] == 115u8 && line[1] == 108u8 && line[2] == 97u8 && line[3] == 118u8 && line[4] == 101u8 && line[5] >= 48u8 && line[5] <= 57u8 {
+                    // slave0:ip=127.0.0.1,port=6380,state=online,offset=120,lag=0
+                    let r_ip = "127.0.0.1"
+                    let r_port: u64 = 0u64
+                    let r_state = "online"
+                    let r_off: u64 = 0u64
+                    let r_lag: u64 = 0u64
+                    let p0: u64 = 0u64
+                    while p0 < v.len() {
+                        let p1 = p0
+                        while p1 < v.len() && v[p1] != 44u8 { p1 = p1 + 1u64 }
+                        let seg = v[p0..p1]
+                        if find_byte(seg, 61u8) is .Some(eq) {
+                            let sk = std.text.from_utf8_lossy(seg[0u64..eq])
+                            let sv = seg[(eq + 1u64)..seg.len()]
+                            if sk == "ip" { r_ip = std.text.from_utf8_lossy(sv) }
+                            else if sk == "port" { r_port = parse_u64_prefix(sv) }
+                            else if sk == "state" { r_state = std.text.from_utf8_lossy(sv) }
+                            else if sk == "offset" { r_off = parse_u64_prefix(sv) }
+                            else if sk == "lag" { r_lag = parse_u64_prefix(sv) }
+                        }
+                        p0 = p1 + 1u64
+                    }
+                    s.replicas.push(ReplicaRow {
+                        label: "${r_ip}:${r_port}"
+                        state: r_state
+                        offset: r_off
+                        lag_sec: r_lag
+                    })
                 } else if line.len() >= 3u64 && line[0] == 100u8 && line[1] == 98u8 && line[2] >= 48u8 && line[2] <= 57u8 {
                     // db0:keys=12,expires=3
                     let keys_v: u64 = 0u64
@@ -204,6 +284,8 @@ pub fn draw_bloodkey_dashboard(st: DashboardState, mut v: tui.View<DashMsg>) {
             v.row(tui.Box { gap: 2u8 }) { mut v =>
                 v.text("bloodkey --tui", tui.TextOptions { foreground: th.title.foreground, bold: true })
                 v.text_untrusted("v${st.version}", tui.TextOptions { foreground: th.quiet.foreground })
+                let role_badge = if st.role == "slave" { "REPLICA" } else { "PRIMARY" }
+                v.text(role_badge, tui.TextOptions { foreground: th.accent.foreground, bold: true })
             }
             v.row(tui.Box { gap: 2u8 }) { mut v =>
                 v.text_untrusted(st.target_label, tui.TextOptions { foreground: th.accent.foreground })
@@ -239,22 +321,59 @@ pub fn draw_bloodkey_dashboard(st: DashboardState, mut v: tui.View<DashMsg>) {
 
         // 3. Keyspace & Slowlog Split
         v.row(tui.Box { width: .Fill, height: .Fill, gap: 1u8 }) { mut v =>
-            // Keyspace panel
+            // Keyspace & Topology column
             v.col(tui.Box {
-                width: .Fixed { cells: 30u16 },
+                width: .Fixed { cells: 36u16 },
                 height: .Fill,
-                border: .Rounded,
-                padding: tui.Insets.xy(1u8, 0u8),
+                gap: 1u8,
             }) { mut v =>
-                v.text("KEYSPACE", tui.TextOptions { foreground: th.title.foreground, bold: true })
-                if st.dbs.len() == 0u64 {
-                    v.text("(empty)", tui.TextOptions { foreground: th.quiet.foreground })
-                } else {
-                    for db in st.dbs {
-                        v.row(tui.Box { width: .Fill, justify: .SpaceBetween }) { mut v =>
-                            v.text_untrusted(db.name, tui.TextOptions { foreground: th.accent.foreground, bold: true })
-                            v.text("${db.keys} keys (${db.expires} exp)", tui.TextOptions { foreground: th.text.foreground })
+                // Keyspace panel
+                v.col(tui.Box {
+                    width: .Fill,
+                    border: .Rounded,
+                    padding: tui.Insets.xy(1u8, 0u8),
+                }) { mut v =>
+                    v.text("KEYSPACE", tui.TextOptions { foreground: th.title.foreground, bold: true })
+                    if st.dbs.len() == 0u64 {
+                        v.text("(empty)", tui.TextOptions { foreground: th.quiet.foreground })
+                    } else {
+                        for db in st.dbs {
+                            v.row(tui.Box { width: .Fill, justify: .SpaceBetween }) { mut v =>
+                                v.text_untrusted(db.name, tui.TextOptions { foreground: th.accent.foreground, bold: true })
+                                v.text("${db.keys} keys (${db.expires} exp)", tui.TextOptions { foreground: th.text.foreground })
+                            }
                         }
+                    }
+                }
+
+                // Multi-Node Replication / Cluster Topology panel
+                v.col(tui.Box {
+                    width: .Fill,
+                    height: .Fill,
+                    border: .Rounded,
+                    padding: tui.Insets.xy(1u8, 0u8),
+                }) { mut v =>
+                    v.text("TOPOLOGY", tui.TextOptions { foreground: th.title.foreground, bold: true })
+                    if st.role == "slave" {
+                        let link_fg = if st.master_link_status == "up" { th.ok.foreground } else { th.danger.foreground }
+                        v.text_untrusted("upstream ${st.master_host}:${st.master_port}", tui.TextOptions { foreground: th.accent.foreground })
+                        v.text_untrusted("link ${st.master_link_status}  off=${st.repl_offset}", tui.TextOptions { foreground: link_fg })
+                    } else {
+                        v.text("offset ${st.repl_offset}  replicas=${st.replicas.len()}", tui.TextOptions { foreground: th.text.foreground })
+                        if st.replicas.len() == 0u64 {
+                            v.text("(standalone primary)", tui.TextOptions { foreground: th.quiet.foreground })
+                        } else {
+                            for rep in st.replicas {
+                                let lag_b = if st.repl_offset >= rep.offset { st.repl_offset - rep.offset } else { 0u64 }
+                                v.row(tui.Box { width: .Fill, justify: .SpaceBetween }) { mut v =>
+                                    v.text_untrusted(rep.label, tui.TextOptions { foreground: th.ok.foreground })
+                                    v.text("lag=${lag_b}B/${rep.lag_sec}s", tui.TextOptions { foreground: th.quiet.foreground })
+                                }
+                            }
+                        }
+                    }
+                    if st.cluster_enabled {
+                        v.text_untrusted("cluster ${st.cluster_state} ${st.cluster_known_nodes}n ${st.cluster_slots_assigned}/16384", tui.TextOptions { foreground: th.accent.foreground })
                     }
                 }
             }
@@ -479,7 +598,7 @@ pub fn run_tui_dashboard(host: str, port: u16, password: str) -> u8 needs {
 
 test "bloodkey --tui parses INFO and renders cleanly via tui.TestApp" {
     let info1 = "# Server\r\nbloodkey_version:0.3.0\r\nuptime_in_seconds:42\r\n# Clients\r\nconnected_clients:5\r\n# Stats\r\ntotal_commands_processed:1000\r\nexpired_keys:7\r\nkeyspace_hits:80\r\nkeyspace_misses:20\r\n# Keyspace\r\ndb0:keys=125,expires=12\r\n"
-    let info2 = "# Server\r\nbloodkey_version:0.3.0\r\nuptime_in_seconds:43\r\n# Clients\r\nconnected_clients:6\r\n# Stats\r\ntotal_commands_processed:1500\r\nexpired_keys:8\r\nkeyspace_hits:90\r\nkeyspace_misses:10\r\n# Keyspace\r\ndb0:keys=130,expires=10\r\n"
+    let info2 = "# Server\r\nbloodkey_version:0.7.0\r\nuptime_in_seconds:43\r\n# Clients\r\nconnected_clients:6\r\n# Stats\r\ntotal_commands_processed:1500\r\nexpired_keys:8\r\nkeyspace_hits:90\r\nkeyspace_misses:10\r\n# Replication\r\nrole:master\r\nconnected_slaves:1\r\nslave0:ip=127.0.0.1,port=6380,state=online,offset=420,lag=0\r\nmaster_repl_offset:420\r\n# Keyspace\r\ndb0:keys=130,expires=10\r\n"
 
     let st = DashboardState.new("127.0.0.1:6379")
     st.apply_info(info1, 1000u64)
@@ -489,11 +608,14 @@ test "bloodkey --tui parses INFO and renders cleanly via tui.TestApp" {
     st.apply_info(info2, 1500u64)
     assert st.ops_per_sec == 1000u64
     assert st.hit_rate_pct() == 90u64
+    assert st.replicas.len() == 1u64
     st.slowlog.push(SlowRow { id: 1i64, duration_us: 1450i64, command: "SORT biglist" })
 
     let app = tui.TestApp.new<DashMsg>(100u16, 26u16)
     let _ = app.draw { mut v => draw_bloodkey_dashboard(st, mut v) }
     assert app.contains("bloodkey --tui")
+    assert app.contains("PRIMARY")
+    assert app.contains("127.0.0.1:6380")
     assert app.contains("ONLINE")
     assert app.contains("1000")
     assert app.contains("90%")

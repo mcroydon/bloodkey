@@ -51,6 +51,16 @@ pub struct Config {
     pub tls_port: Option<u16> = .None
     pub tls_cert_file: Option<str> = .None
     pub tls_key_file: Option<str> = .None
+    pub tls_ca_cert_file: Option<str> = .None
+    pub tls_replication: bool = false
+    pub tls_ciphersuites: Option<str> = .None
+    pub tls_alpn: Option<str> = .None
+    // Replication (v0.7.0)
+    pub replicaof_host: Option<str> = .None
+    pub replicaof_port: u16 = 0u16
+    pub masterauth: Option<str> = .None
+    pub replica_read_only: bool = true
+    pub repl_backlog_size: u64 = 1_048_576u64
 }
 
 pub fn Config.default() -> Config {
@@ -239,6 +249,51 @@ pub fn validate(config: Config) fails { Error } {
     {
         fail Error { detail: "config error: unsupported maxmemory_policy '${mp}'" }
     }
+    if config.repl_backlog_size < 16_384u64 || config.repl_backlog_size > 134_217_728u64 {
+        fail Error { detail: "config error: repl_backlog_size must be between 16KB and 128MB" }
+    }
+    if config.replicaof_host is .Some(h) {
+        if h.len() == 0u64 || config.replicaof_port == 0u16 {
+            fail Error { detail: "config error: replicaof requires a non-empty host and port 1..65535" }
+        }
+    }
+}
+
+/// Parse `"host port"` or `"host:port"` (or `"no one"` to clear).
+pub fn parse_replicaof_str(raw: str) -> Option<(Option<str>, u16)> {
+    let trimmed = std.bytes.Bytes.new()
+    let s: u64 = 0u64
+    let e = raw.len()
+    while s < e && (raw.byte(s) == 32u8 || raw.byte(s) == 9u8) { s = s + 1u64 }
+    while e > s && (raw.byte(e - 1u64) == 32u8 || raw.byte(e - 1u64) == 9u8) { e = e - 1u64 }
+    for i in s..e { trimmed.push_byte(raw.byte(i)) }
+    let t = std.text.from_utf8_lossy(trimmed.view_of())
+    if t.len() == 0u64 { return .Some((.None, 0u16)) }
+    let lower = to_ascii_lower(t)
+    if lower == "no one" || lower == "none" { return .Some((.None, 0u16)) }
+    // Find separator: last space or last colon
+    let sep_idx: Option<u64> = .None
+    for i in 0u64..t.len() {
+        let c = t.byte(i)
+        if c == 32u8 || c == 9u8 || c == 58u8 {
+            sep_idx = .Some(i)
+        }
+    }
+    let .Some(idx) = sep_idx else { return .None }
+    let hb = std.bytes.Bytes.new()
+    let he = idx
+    while he > 0u64 && (t.byte(he - 1u64) == 32u8 || t.byte(he - 1u64) == 9u8) { he = he - 1u64 }
+    for i in 0u64..he { hb.push_byte(t.byte(i)) }
+    let pb = std.bytes.Bytes.new()
+    let ps = idx + 1u64
+    while ps < t.len() && (t.byte(ps) == 32u8 || t.byte(ps) == 9u8) { ps = ps + 1u64 }
+    for i in ps..t.len() { pb.push_byte(t.byte(i)) }
+    let host_s = std.text.from_utf8_lossy(hb.view_of())
+    let port_s = std.text.from_utf8_lossy(pb.view_of())
+    if host_s.len() == 0u64 || port_s.len() == 0u64 { return .None }
+    let .Some(pv) = parse_u64_strict(port_s) else { return .None }
+    if pv == 0u64 || pv > 65535u64 { return .None }
+    .Some((.Some(host_s), pv.to_u16()))
 }
 
 // ---------------------------------------------------------------------------
@@ -284,6 +339,9 @@ priv fn apply_kv_int(mut cfg: Config, key: str, v: i64) fails { Error } {
     } else if key == "shards" || key == "io_threads" || key == "io-threads" {
         if v < 0i64 || v > 128i64 { fail Error { detail: "invalid shards: ${v}" } }
         cfg.shards = v.to_u32()
+    } else if key == "repl_backlog_size" || key == "repl-backlog-size" {
+        if v < 16_384i64 { fail Error { detail: "invalid repl_backlog_size: ${v}" } }
+        cfg.repl_backlog_size = v.to_u64()
     } else {
         fail Error { detail: "unknown integer config key '${key}'" }
     }
@@ -300,6 +358,10 @@ priv fn apply_kv_bool(mut cfg: Config, key: str, v: bool) fails { Error } {
         }
     } else if key == "appendonly" {
         cfg.appendonly = v
+    } else if key == "replica_read_only" || key == "replica-read-only" || key == "slave-read-only" {
+        cfg.replica_read_only = v
+    } else if key == "tls_replication" || key == "tls-replication" {
+        cfg.tls_replication = v
     } else {
         fail Error { detail: "unknown boolean config key '${key}'" }
     }
@@ -353,6 +415,31 @@ priv fn apply_kv_str(mut cfg: Config, key: str, v: str) fails { Error } {
         if v.len() == 0u64 { cfg.tls_cert_file = .None } else { cfg.tls_cert_file = .Some(v.clone()) }
     } else if key == "tls_key_file" || key == "tls-key-file" {
         if v.len() == 0u64 { cfg.tls_key_file = .None } else { cfg.tls_key_file = .Some(v.clone()) }
+    } else if key == "tls_ca_cert_file" || key == "tls-ca-cert-file" {
+        if v.len() == 0u64 { cfg.tls_ca_cert_file = .None } else { cfg.tls_ca_cert_file = .Some(v.clone()) }
+    } else if key == "tls_ciphersuites" || key == "tls-ciphersuites" {
+        if v.len() == 0u64 { cfg.tls_ciphersuites = .None } else { cfg.tls_ciphersuites = .Some(v.clone()) }
+    } else if key == "tls_alpn" || key == "tls-alpn" {
+        if v.len() == 0u64 { cfg.tls_alpn = .None } else { cfg.tls_alpn = .Some(v.clone()) }
+    } else if key == "tls_replication" || key == "tls-replication" {
+        let lv = to_ascii_lower(v)
+        cfg.tls_replication = lv == "yes" || lv == "true" || lv == "1"
+    } else if key == "replica_read_only" || key == "replica-read-only" || key == "slave-read-only" {
+        let lv = to_ascii_lower(v)
+        cfg.replica_read_only = lv == "yes" || lv == "true" || lv == "1"
+    } else if key == "masterauth" {
+        if v.len() == 0u64 { cfg.masterauth = .None } else { cfg.masterauth = .Some(v.clone()) }
+    } else if key == "replicaof" || key == "slaveof" {
+        let .Some((h, p)) = parse_replicaof_str(v) else {
+            fail Error { detail: "invalid replicaof '${v}' (expected 'host port' or 'host:port')" }
+        }
+        cfg.replicaof_host = h
+        cfg.replicaof_port = p
+    } else if key == "repl_backlog_size" || key == "repl-backlog-size" {
+        let .Some(sz) = parse_byte_size(v) else {
+            fail Error { detail: "invalid byte size for '${key}': '${v}'" }
+        }
+        cfg.repl_backlog_size = sz
     } else {
         fail Error { detail: "unknown string config key '${key}'" }
     }
@@ -393,11 +480,13 @@ priv fn parse_yaml_config(text: str) -> Config fails { Error } {
         validate(cfg)?
         return cfg
     }
-    let str_keys: [str; 16] = [
+    let str_keys: [str; 25] = [
         "bind", "log_level", "loglevel", "requirepass",
         "dir", "dbfilename", "snapshot_format", "snapshot-format",
         "appendfilename", "appendfsync", "maxmemory_policy", "maxmemory-policy",
         "tls_cert_file", "tls-cert-file", "tls_key_file", "tls-key-file",
+        "tls_ca_cert_file", "tls-ca-cert-file", "tls_ciphersuites", "tls-ciphersuites",
+        "tls_alpn", "tls-alpn", "masterauth", "replicaof", "slaveof",
     ]
     for k in str_keys {
         if doc.get(root, k) is .Some(nid) {
@@ -408,7 +497,11 @@ priv fn parse_yaml_config(text: str) -> Config fails { Error } {
             }
         }
     }
-    let bool_keys: [str; 3] = ["valkey_compat", "valkey-compat", "appendonly"]
+    let bool_keys: [str; 8] = [
+        "valkey_compat", "valkey-compat", "appendonly",
+        "replica_read_only", "replica-read-only", "slave-read-only",
+        "tls_replication", "tls-replication",
+    ]
     for k in bool_keys {
         if doc.get(root, k) is .Some(nid) {
             if doc.as_bool(nid) is .Some(bv) {
@@ -425,13 +518,14 @@ priv fn parse_yaml_config(text: str) -> Config fails { Error } {
             apply_kv_str(mut cfg, "maxmemory", sv)?
         }
     }
-    let int_keys: [str; 21] = [
+    let int_keys: [str; 23] = [
         "port", "tls_port", "tls-port", "databases", "timeout_secs", "timeout",
         "tcp_keepalive_secs", "tcp-keepalive", "max_clients", "maxclients",
         "proto_max_bulk_len", "proto-max-bulk-len",
         "client_query_buffer_limit", "client-query-buffer-limit",
         "max_resp_depth", "slowlog_log_slower_than_us", "slowlog-log-slower-than",
         "slowlog_max_len", "shards", "io_threads", "io-threads",
+        "repl_backlog_size", "repl-backlog-size",
     ]
     for k in int_keys {
         if doc.get(root, k) is .Some(nid) {
@@ -505,11 +599,31 @@ priv fn parse_json_config(text: str) -> Config fails { Error } {
                             if sv.len() == 0u64 { cfg.tls_cert_file = .None } else { cfg.tls_cert_file = .Some(sv) }
                         } else if key == "tls_key_file" || key == "tls-key-file" {
                             if sv.len() == 0u64 { cfg.tls_key_file = .None } else { cfg.tls_key_file = .Some(sv) }
+                        } else if key == "tls_ca_cert_file" || key == "tls-ca-cert-file" {
+                            if sv.len() == 0u64 { cfg.tls_ca_cert_file = .None } else { cfg.tls_ca_cert_file = .Some(sv) }
+                        } else if key == "tls_ciphersuites" || key == "tls-ciphersuites" {
+                            if sv.len() == 0u64 { cfg.tls_ciphersuites = .None } else { cfg.tls_ciphersuites = .Some(sv) }
+                        } else if key == "tls_alpn" || key == "tls-alpn" {
+                            if sv.len() == 0u64 { cfg.tls_alpn = .None } else { cfg.tls_alpn = .Some(sv) }
+                        } else if key == "masterauth" {
+                            if sv.len() == 0u64 { cfg.masterauth = .None } else { cfg.masterauth = .Some(sv) }
+                        } else if key == "replicaof" || key == "slaveof" {
+                            if parse_replicaof_str(sv) is .Some((h, p)) {
+                                cfg.replicaof_host = h
+                                cfg.replicaof_port = p
+                            } else {
+                                err_msg = .Some("invalid replicaof: '${sv}'")
+                            }
+                        } else if key == "repl_backlog_size" || key == "repl-backlog-size" {
+                            if parse_byte_size(sv) is .Some(sz) { cfg.repl_backlog_size = sz }
+                            else { err_msg = .Some("invalid byte size for '${key}': '${sv}'") }
                         }
                     }
                     .Bool => {
                         let bv = f.value.as_bool()?
                         if key == "appendonly" { cfg.appendonly = bv }
+                        else if key == "replica_read_only" || key == "replica-read-only" || key == "slave-read-only" { cfg.replica_read_only = bv }
+                        else if key == "tls_replication" || key == "tls-replication" { cfg.tls_replication = bv }
                         else if key == "valkey_compat" || key == "valkey-compat" {
                             cfg.valkey_compat = bv
                             if !bv && cfg.snapshot_format == "rdb" {
@@ -535,6 +649,7 @@ priv fn parse_json_config(text: str) -> Config fails { Error } {
                         else if key == "slowlog_log_slower_than_us" || key == "slowlog-log-slower-than" { cfg.slowlog_log_slower_than_us = iv }
                         else if (key == "slowlog_max_len" || key == "slowlog-max-len") && iv >= 0i64 { cfg.slowlog_max_len = iv.to_u64() }
                         else if key == "maxmemory" && iv >= 0i64 { cfg.maxmemory = iv.to_u64() }
+                        else if (key == "repl_backlog_size" || key == "repl-backlog-size") && iv >= 16_384i64 { cfg.repl_backlog_size = iv.to_u64() }
                     }
                     .Null => {
                         if key == "requirepass" { cfg.requirepass = .None }
@@ -638,6 +753,49 @@ priv fn parse_conf_config(text: str) -> Config fails { Error } {
                 if val.len() == 0u64 { cfg.tls_cert_file = .None } else { cfg.tls_cert_file = .Some(val) }
             } else if key == "tls-key-file" || key == "tls_key_file" {
                 if val.len() == 0u64 { cfg.tls_key_file = .None } else { cfg.tls_key_file = .Some(val) }
+            } else if key == "tls-ca-cert-file" || key == "tls_ca_cert_file" {
+                if val.len() == 0u64 { cfg.tls_ca_cert_file = .None } else { cfg.tls_ca_cert_file = .Some(val) }
+            } else if key == "tls-ciphersuites" || key == "tls_ciphersuites" {
+                if val.len() == 0u64 { cfg.tls_ciphersuites = .None } else { cfg.tls_ciphersuites = .Some(val) }
+            } else if key == "tls-alpn" || key == "tls_alpn" {
+                if val.len() == 0u64 { cfg.tls_alpn = .None } else { cfg.tls_alpn = .Some(val) }
+            } else if key == "tls-replication" || key == "tls_replication" {
+                let lv = to_ascii_lower(val)
+                cfg.tls_replication = lv == "yes" || lv == "true" || lv == "1"
+            } else if key == "replica-read-only" || key == "replica_read_only" || key == "slave-read-only" {
+                let lv = to_ascii_lower(val)
+                cfg.replica_read_only = lv == "yes" || lv == "true" || lv == "1"
+            } else if key == "masterauth" {
+                if val.len() == 0u64 { cfg.masterauth = .None } else { cfg.masterauth = .Some(val) }
+            } else if key == "repl-backlog-size" || key == "repl_backlog_size" {
+                let .Some(sz) = parse_byte_size(val) else {
+                    fail Error { detail: "valkey.conf line ${line_no}: invalid repl-backlog-size '${val}'" }
+                }
+                cfg.repl_backlog_size = sz
+            } else if key == "replicaof" || key == "slaveof" {
+                if toks.len() >= 3u64 {
+                    let h_low = to_ascii_lower(toks[1])
+                    let p_low = to_ascii_lower(toks[2])
+                    if h_low == "no" && p_low == "one" {
+                        cfg.replicaof_host = .None
+                        cfg.replicaof_port = 0u16
+                    } else {
+                        let .Some(pv) = parse_u64_strict(toks[2]) else {
+                            fail Error { detail: "valkey.conf line ${line_no}: invalid replicaof port '${toks[2]}'" }
+                        }
+                        if pv == 0u64 || pv > 65535u64 {
+                            fail Error { detail: "valkey.conf line ${line_no}: replicaof port out of range" }
+                        }
+                        cfg.replicaof_host = .Some(toks[1].clone())
+                        cfg.replicaof_port = pv.to_u16()
+                    }
+                } else {
+                    let .Some((h, p)) = parse_replicaof_str(val) else {
+                        fail Error { detail: "valkey.conf line ${line_no}: invalid replicaof '${val}'" }
+                    }
+                    cfg.replicaof_host = h
+                    cfg.replicaof_port = p
+                }
             } else if key == "databases" {
                 let .Some(d) = parse_u64_strict(val) else {
                     fail Error { detail: "valkey.conf line ${line_no}: invalid databases '${val}'" }

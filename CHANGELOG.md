@@ -5,6 +5,27 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.7.0] — 2026-12-28
+
+Multi-node **Primary ↔ Replica Replication**, **TLS 1.3 Encrypted Replication**, coordinated **`FAILOVER`**, live **`MIGRATE`**, **bidirectional `valkey-server` 8.1 replication interop**, and a **Multi-Node Topology TUI** (**51/51** security probes, **5/5** multi-node + Valkey interop suites, **43/43** Blood tests).
+
+### Added
+- **Valkey-Compatible Replication Engine (`pkg/server/replication.blood`, `pkg/server/server.blood`)**:
+  - Full `REPLICAOF`/`SLAVEOF`, `PSYNC`/`SYNC`, `REPLCONF` (`listening-port`, `ip-address`, `capa`, `ACK`, `GETACK`), `READONLY`/`READWRITE`, live `ROLE`, and full `# Replication` section in `INFO`.
+  - Circular replication backlog (`ReplBacklog`, default 1 MB) with 1-based Valkey byte offsets, `replid` + `replid2` / `second_repl_offset` promotion history, and true zero-RDB partial resync (`+CONTINUE`).
+  - Non-blocking reactor-driven `ReplicaLink` supporting both plaintext TCP and pure-Blood zero-FFI **TLS 1.3 encrypted replication** (`--tls-replication`, `--tls-ca-cert-file`, `--tls-ciphersuites`, `--tls-alpn`), plus Valkey diskless `$EOF:<marker>` and length-prefixed `$<len>` RDB sync.
+  - Real blocking **`WAIT <numreplicas> <timeout>`** waking immediately on `REPLCONF ACK` quorum, coordinated **`FAILOVER [TO host port] [TIMEOUT ms] [ABORT]`**, and live **`MIGRATE`** (`COPY`, `REPLACE`, `AUTH`, `AUTH2`, `KEYS`, cross-DB).
+- **Real Valkey 8.1 RDB Interop (`pkg/persist/rdb.blood`)**:
+  - Added LZF string decompression, Intset, Listpack (Hash/Set/ZSet), Quicklist2 (List), and `FREQ`/`IDLE` RDB opcode decoding so `bloodkey` replicates live bidirectionally with real `valkey-server 8.1.0`.
+- **Multi-Node Topology TUI (`app/bloodkey/dashboard.blood`)**:
+  - Upgraded `bloodkey --tui` with live `PRIMARY`/`REPLICA` header badge and `TOPOLOGY` panel displaying replication offset, connected replica lag, upstream link status, and cluster summary.
+- **Multi-Node & Valkey Interop Conformance Suite (`tools/conformance/multinode_suite.py`, `pkg/server/repl_tests.blood`)**:
+  - Tests 3-node Primary + 2 Replicas (RDB sync, live stream, `ROLE`, `READONLY`, `WAIT`, `PSYNC` partial resync, promotion), coordinated `FAILOVER`, `MIGRATE`, encrypted TLS 1.3 replication, and bidirectional `valkey-server 8.1` ↔ `bloodkey` replication. Wired into GitHub Actions CI.
+
+### Security
+- **Replication Hardening**: Strict `REPLCONF ip-address` & `REPLICAOF`/`MIGRATE` hostname validation (preventing CRLF/comma `INFO` injection), admin ACL v2 gating on `REPLICAOF`/`PSYNC`/`FAILOVER`, protected `CONFIG SET tls-ca-cert-file`, 256 MB inbound RDB cap, and 10k key cap on `MIGRATE KEYS`.
+- **Security Probes (`tools/conformance/security_probe.py`)**: Expanded from 48 to **51/51** passing probes.
+
 ## [0.6.0] — 2026-12-28
 
 Pure-Blood, zero-FFI **TLS 1.3 (`rediss://`)** transport across both single-core and multi-core sharded reactors, plus deep security & performance hardening (**48/48** security probes, **45/45** `valkey-py` suites, **41/41** Blood tests, **2.48M ops/sec over TLS 1.3**, and **+36% `HSET`** / **5.00M `ZADD`** plaintext wins).

@@ -1,6 +1,6 @@
 Package {
     name: "bloodkey_cli"
-    version: "0.6.0"
+    version: "0.7.0"
     entry: "bloodkey_cli.main"
     caps: [.Clock, .Env, .Fs, .Net, .Random, .Stdio]
     test_caps: [.Clock, .Env, .Fs, .Net, .Random, .Stdio]

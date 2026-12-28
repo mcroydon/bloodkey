@@ -1,0 +1,1886 @@
+/// Valkey-compatible Primary <-> Replica Replication Engine (`REPLICAOF`/`SLAVEOF`, `PSYNC`/`SYNC`,
+/// `REPLCONF`, `WAIT`, `FAILOVER`, `MIGRATE`) with circular partial-resync backlog and pure-Blood
+/// sans-IO TLS 1.3 replication support.
+namespace server
+
+priv const TOKEN_REPL_MASTER: u64 = 4u64
+priv const REPL_RECONNECT_BACKOFF_MS: i64 = 500i64
+priv const REPL_ACK_INTERVAL_MS: i64 = 1_000i64
+priv const REPL_PING_INTERVAL_MS: i64 = 5_000i64
+priv const REPL_MAX_RDB_BYTES: u64 = 268_435_456u64 // 256 MB safety cap on inbound RDB transfer
+
+/// Generate a 40-character lowercase hex Valkey replication ID via CSPRNG.
+priv fn generate_replid() -> str needs { std.sys.Random } {
+    let raw_res: Result<Vec<u8>, std.os.Errno> = try {
+        .Ok(std.sys.Random.bytes(20u64)?)
+    } catch {
+        e => .Err(e)
+    }
+    let hex_chars = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(40u64)
+    match raw_res {
+        .Ok(raw) => {
+            for i in 0u64..20u64 {
+                let b = if i < raw.len() { raw[i] } else { 0u8 }
+                out.push_byte(hex_chars.byte(((b >> 4u8) & 15u8).to_u64()))
+                out.push_byte(hex_chars.byte((b & 15u8).to_u64()))
+            }
+        }
+        .Err(_) => {
+            for _ in 0u64..40u64 { out.push_byte(48u8) }
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// Circular Replication Backlog (1-based Valkey PSYNC byte offset semantics)
+// ---------------------------------------------------------------------------
+
+pub struct ReplBacklog {
+    pub active: bool
+    pub capacity: u64
+    pub buf: Vec<u8>
+    pub write_pos: u64
+    pub histlen: u64
+    pub first_byte_offset: i64
+    pub global_offset: i64
+}
+
+pub fn ReplBacklog.new(capacity: u64) -> ReplBacklog {
+    let cap = if capacity < 16_384u64 { 16_384u64 } else { capacity }
+    ReplBacklog {
+        active: false
+        capacity: cap
+        buf: []
+        write_pos: 0u64
+        histlen: 0u64
+        first_byte_offset: 1i64
+        global_offset: 0i64
+    }
+}
+
+pub fn ReplBacklog.activate(mut b: ReplBacklog) {
+    if b.active { return }
+    b.active = true
+    if b.buf.len() != b.capacity {
+        let v = Vec.with_capacity<u8>(b.capacity)
+        for _ in 0u64..b.capacity { v.push(0u8) }
+        b.buf = move v
+    }
+    b.write_pos = 0u64
+    b.histlen = 0u64
+    b.first_byte_offset = b.global_offset + 1i64
+}
+
+pub fn ReplBacklog.resize(mut b: ReplBacklog, new_cap: u64) {
+    let cap = if new_cap < 16_384u64 { 16_384u64 } else { new_cap }
+    if cap == b.capacity { return }
+    b.capacity = cap
+    if b.active {
+        let v = Vec.with_capacity<u8>(cap)
+        for _ in 0u64..cap { v.push(0u8) }
+        b.buf = move v
+        b.write_pos = 0u64
+        b.histlen = 0u64
+        b.first_byte_offset = b.global_offset + 1i64
+    }
+}
+
+/// Append propagated wire bytes into the circular backlog and advance `global_offset`.
+pub fn ReplBacklog.feed(mut b: ReplBacklog, data: [u8]) {
+    let n = data.len()
+    if n == 0u64 { return }
+    if !b.active {
+        b.activate()
+    }
+    if n >= b.capacity {
+        // Data fills or exceeds ring buffer: keep only the last `capacity` bytes
+        let skip = n - b.capacity
+        for i in 0u64..b.capacity {
+            b.buf[i] = data[skip + i]
+        }
+        b.write_pos = 0u64
+        b.histlen = b.capacity
+        b.global_offset = b.global_offset + n.to_i64()
+        b.first_byte_offset = b.global_offset - b.capacity.to_i64() + 1i64
+        return
+    }
+    let first_chunk = b.capacity - b.write_pos
+    if n <= first_chunk {
+        for i in 0u64..n {
+            b.buf[b.write_pos + i] = data[i]
+        }
+        b.write_pos = b.write_pos + n
+        if b.write_pos == b.capacity { b.write_pos = 0u64 }
+    } else {
+        for i in 0u64..first_chunk {
+            b.buf[b.write_pos + i] = data[i]
+        }
+        let rem = n - first_chunk
+        for i in 0u64..rem {
+            b.buf[i] = data[first_chunk + i]
+        }
+        b.write_pos = rem
+    }
+    b.global_offset = b.global_offset + n.to_i64()
+    if b.histlen + n <= b.capacity {
+        if b.histlen == 0u64 {
+            b.first_byte_offset = b.global_offset - n.to_i64() + 1i64
+        }
+        b.histlen = b.histlen + n
+    } else {
+        b.histlen = b.capacity
+        b.first_byte_offset = b.global_offset - b.capacity.to_i64() + 1i64
+    }
+}
+
+/// Returns `true` if `req_offset` (the next byte offset desired by a replica) can be served from the backlog.
+pub fn ReplBacklog.can_partial_resync(b: ReplBacklog, req_offset: i64) -> bool {
+    if !b.active { return false }
+    if req_offset == b.global_offset + 1i64 { return true }
+    if b.histlen == 0u64 { return false }
+    req_offset >= b.first_byte_offset && req_offset <= b.global_offset
+}
+
+/// Copy bytes `[req_offset ..= global_offset]` from the backlog into `out`.
+pub fn ReplBacklog.read_from(b: ReplBacklog, req_offset: i64, mut out: std.bytes.Bytes) -> bool {
+    if !b.can_partial_resync(req_offset) { return false }
+    if req_offset == b.global_offset + 1i64 { return true }
+    let skip_from_oldest = (req_offset - b.first_byte_offset).to_u64()
+    let to_copy = (b.global_offset - req_offset + 1i64).to_u64()
+    let oldest_pos = if b.write_pos >= b.histlen {
+        b.write_pos - b.histlen
+    } else {
+        b.capacity - (b.histlen - b.write_pos)
+    }
+    let start_pos = (oldest_pos + skip_from_oldest) % b.capacity
+    out.reserve(to_copy)
+    let first_part = b.capacity - start_pos
+    if to_copy <= first_part {
+        for i in 0u64..to_copy {
+            out.push_byte(b.buf[start_pos + i])
+        }
+    } else {
+        for i in 0u64..first_part {
+            out.push_byte(b.buf[start_pos + i])
+        }
+        let rem = to_copy - first_part
+        for i in 0u64..rem {
+            out.push_byte(b.buf[i])
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Primary Replication State & Coordinated Failover State
+// ---------------------------------------------------------------------------
+
+priv struct ReplPrimaryState {
+    replid: str
+    replid2: str
+    second_repl_offset: i64
+    backlog: ReplBacklog
+    last_prop_db: u64
+    connected_replicas: u32
+    sync_full: u64
+    sync_partial_ok: u64
+    sync_partial_err: u64
+    last_ping_ms: i64
+    // Coordinated FAILOVER state
+    failover_active: bool
+    failover_target_sidx: Option<u64>
+    failover_target_offset: i64
+    failover_deadline_ms: i64
+    failover_target_host: str
+    failover_target_port: u16
+}
+
+priv fn repl_primary_new(backlog_size: u64, now_ms: i64) -> ReplPrimaryState needs { std.sys.Random } {
+    ReplPrimaryState {
+        replid: generate_replid()
+        replid2: "0000000000000000000000000000000000000000"
+        second_repl_offset: -1i64
+        backlog: ReplBacklog.new(backlog_size)
+        last_prop_db: 0u64
+        connected_replicas: 0u32
+        sync_full: 0u64
+        sync_partial_ok: 0u64
+        sync_partial_err: 0u64
+        last_ping_ms: now_ms
+        failover_active: false
+        failover_target_sidx: .None
+        failover_target_offset: 0i64
+        failover_deadline_ms: 0i64
+        failover_target_host: ""
+        failover_target_port: 0u16
+    }
+}
+
+priv fn encode_resp_array_bytes(args: [std.bytes.Bytes], mut out: std.bytes.Bytes) {
+    resp.encode_array_header(mut out, args.len())
+    for a in args {
+        resp.encode_bulk_slice(mut out, a.view_of())
+    }
+}
+
+/// Propagate a mutating command to the circular backlog and all online replicas.
+priv fn repl_propagate_cmd(
+    mut primary: ReplPrimaryState,
+    mut slots: Vec<ClientSlot>,
+    mut poller: std.sys.Poller,
+    db: u64,
+    args: [std.bytes.Bytes],
+) needs { std.sys.Net, std.sys.Poll } {
+    if primary.connected_replicas == 0u32 && !primary.backlog.active {
+        return
+    }
+    let wire = std.bytes.Bytes.with_capacity(128u64)
+    if db != primary.last_prop_db {
+        resp.encode_command_args(mut wire, ["SELECT", "${db}"])
+        primary.last_prop_db = db
+    }
+    encode_resp_array_bytes(args, mut wire)
+    primary.backlog.feed(wire.view_of())
+    if primary.connected_replicas == 0u32 { return }
+    for i in 0u64..slots.len() {
+        if slots[i].active && slots[i].is_replica && slots[i].replica_online {
+            slots[i].tx.push_bytes(wire.view_of())
+            let _ = flush_slot_tx(mut slots[i])
+            update_interest(mut poller, i, mut slots[i])
+        }
+    }
+}
+
+/// Propagate a raw command list (e.g. `REPLCONF GETACK *` or `PING`) through the replication stream.
+priv fn repl_propagate_str_args(
+    mut primary: ReplPrimaryState,
+    mut slots: Vec<ClientSlot>,
+    mut poller: std.sys.Poller,
+    cmd_args: [str],
+) needs { std.sys.Net, std.sys.Poll } {
+    if primary.connected_replicas == 0u32 { return }
+    let wire = std.bytes.Bytes.with_capacity(64u64)
+    resp.encode_command_args(mut wire, cmd_args)
+    primary.backlog.feed(wire.view_of())
+    for i in 0u64..slots.len() {
+        if slots[i].active && slots[i].is_replica && slots[i].replica_online {
+            slots[i].tx.push_bytes(wire.view_of())
+            let _ = flush_slot_tx(mut slots[i])
+            update_interest(mut poller, i, mut slots[i])
+        }
+    }
+}
+
+/// Count how many online replicas have ACKed at least `target_offset`.
+priv fn count_acked_replicas(slots: [ClientSlot], target_offset: i64) -> i64 {
+    let n: i64 = 0i64
+    for s in slots {
+        if s.active && s.is_replica && s.replica_online && s.replica_ack_offset >= target_offset {
+            n = n + 1i64
+        }
+    }
+    n
+}
+
+/// Wake any clients blocked on `WAIT` whose replica ACK quorum has now been met.
+priv fn wake_wait_repl_clients(
+    mut slots: Vec<ClientSlot>,
+    mut poller: std.sys.Poller,
+) -> u32 needs { std.sys.Net, std.sys.Poll } {
+    let woken: u32 = 0u32
+    for i in 0u64..slots.len() {
+        if !slots[i].active { continue }
+        let ready_acked: Option<i64> = match slots[i].blocked {
+            .Some(w) => {
+                if w.kind == .WaitRepl {
+                    let acked = count_acked_replicas(slots.view_of(), w.wait_target_offset)
+                    if acked >= w.count.to_i64() { .Some(acked) } else { .None }
+                } else {
+                    .None
+                }
+            }
+            .None => .None
+        }
+        if ready_acked is .Some(acked) {
+            slots[i].blocked = .None
+            resp.encode_int(mut slots[i].tx, acked)
+            let _ = flush_slot_tx(mut slots[i])
+            update_interest(mut poller, i, mut slots[i])
+            woken = woken + 1u32
+        }
+    }
+    woken
+}
+
+/// Refresh `RuntimeOptions` replication fields from live `ReplPrimaryState` + `ReplicaLink` + `slots`.
+priv fn sync_repl_runtime_opts(
+    mut opts: dispatch.RuntimeOptions,
+    primary: ReplPrimaryState,
+    link: ReplicaLink,
+    slots: [ClientSlot],
+    now_ms: i64,
+) {
+    opts.repl_is_replica = link.enabled
+    opts.repl_master_host = link.master_host.clone()
+    opts.repl_master_port = link.master_port
+    opts.repl_link_status = if link.phase is .Online { "up" } else { "down" }
+    opts.repl_role_state = match link.phase {
+        .Online => "connected"
+        .WaitRdbHeader | .ReceivingRdbLen { .. } | .ReceivingRdbEof { .. } => "sync"
+        _ => "connect"
+    }
+    if link.enabled {
+        opts.repl_id = link.master_replid.clone()
+        opts.repl_offset = if link.master_repl_offset < 0i64 { 0i64 } else { link.master_repl_offset }
+    } else {
+        opts.repl_id = primary.replid.clone()
+        opts.repl_offset = primary.backlog.global_offset
+    }
+    opts.repl_id2 = primary.replid2.clone()
+    opts.repl_second_offset = primary.second_repl_offset
+    opts.repl_backlog_active = primary.backlog.active
+    opts.repl_backlog_size = primary.backlog.capacity
+    opts.repl_backlog_first_offset = primary.backlog.first_byte_offset
+    opts.repl_backlog_histlen = primary.backlog.histlen
+    opts.repl_sync_full = primary.sync_full
+    opts.repl_sync_partial_ok = primary.sync_partial_ok
+    opts.repl_sync_partial_err = primary.sync_partial_err
+
+    let rlist: Vec<dispatch.ReplicaInfo> = []
+    for s in slots {
+        if s.active && s.is_replica {
+            let lag = if now_ms > s.replica_last_ack_ms {
+                (now_ms - s.replica_last_ack_ms) / 1000i64
+            } else {
+                0i64
+            }
+            rlist.push(dispatch.ReplicaInfo {
+                ip: s.replica_ip.clone()
+                port: s.replica_port
+                state: if s.replica_online { "online" } else { "wait_bgsave" }
+                offset: s.replica_ack_offset
+                lag_sec: lag
+            })
+        }
+    }
+    opts.repl_replicas = move rlist
+}
+
+// ---------------------------------------------------------------------------
+// Replica Upstream Link State Machine (Non-Blocking Poll, Plaintext & TLS 1.3)
+// ---------------------------------------------------------------------------
+
+priv enum ReplicaPhase {
+    Disconnected
+    Connecting
+    TlsHandshaking
+    WaitAuth
+    WaitPing
+    WaitReplconf1
+    WaitReplconf2
+    WaitPsync
+    WaitRdbHeader
+    ReceivingRdbLen { rem: u64 }
+    ReceivingRdbEof { marker: std.bytes.Bytes }
+    Online
+}
+
+priv struct ReplicaLink {
+    enabled: bool
+    master_host: str
+    master_port: u16
+    use_tls: bool
+    ca_cert_file: Option<str>
+    master_auth: Option<str>
+    own_listen_port: u16
+    fd: i32
+    interest: u8
+    phase: ReplicaPhase
+    rx: std.bytes.Bytes
+    rx_off: u64
+    tx: std.bytes.Bytes
+    tx_off: u64
+    wire_rx: std.bytes.Bytes
+    wire_tx: std.bytes.Bytes
+    wire_tx_off: u64
+    rdb_buf: std.bytes.Bytes
+    repl_session: dispatch.Session
+    master_replid: str
+    master_repl_offset: i64
+    next_reconnect_ms: i64
+    last_ack_sent_ms: i64
+}
+
+priv fn replica_link_new(
+    host_opt: Option<str>,
+    port: u16,
+    use_tls: bool,
+    ca_cert_file: Option<str>,
+    master_auth: Option<str>,
+    own_listen_port: u16,
+) -> ReplicaLink {
+    let (en, h, p) = match host_opt {
+        .Some(mh) => (mh.len() > 0u64 && port > 0u16, mh.clone(), port)
+        .None => (false, "", 0u16)
+    }
+    ReplicaLink {
+        enabled: en
+        master_host: h
+        master_port: p
+        use_tls
+        ca_cert_file: ca_cert_file.clone()
+        master_auth: master_auth.clone()
+        own_listen_port
+        fd: -1i32
+        interest: INTEREST_NONE
+        phase: .Disconnected
+        rx: std.bytes.Bytes.new()
+        rx_off: 0u64
+        tx: std.bytes.Bytes.new()
+        tx_off: 0u64
+        wire_rx: std.bytes.Bytes.new()
+        wire_tx: std.bytes.Bytes.new()
+        wire_tx_off: 0u64
+        rdb_buf: std.bytes.Bytes.new()
+        repl_session: dispatch.Session.new(0u64, false)
+        master_replid: "?"
+        master_repl_offset: -1i64
+        next_reconnect_ms: 0i64
+        last_ack_sent_ms: 0i64
+    }
+}
+
+priv fn repl_link_has_pending_write(link: ReplicaLink) -> bool {
+    if link.use_tls {
+        link.tx_off < link.tx.len() || link.wire_tx_off < link.wire_tx.len()
+    } else {
+        link.tx_off < link.tx.len()
+    }
+}
+
+priv fn repl_link_update_interest(mut poller: std.sys.Poller, mut link: ReplicaLink) needs { std.sys.Poll } {
+    if link.fd < 0i32 { return }
+    let need_w = (link.phase is .Connecting) || repl_link_has_pending_write(link)
+    let want: u8 = if need_w { INTEREST_RW } else { INTEREST_R }
+    if want == link.interest { return }
+    let intr = if need_w {
+        std.sys.Interest.of(.Readable).with(.Writable)
+    } else {
+        std.sys.Interest.of(.Readable)
+    }
+    let tok = std.sys.Token { raw: TOKEN_REPL_MASTER }
+    let ok = if link.interest == INTEREST_NONE {
+        try { std.sys.Poll.register(mut poller, link.fd, tok, intr)?; true } catch { std.sys.IoError { .. } => false }
+    } else {
+        try { std.sys.Poll.modify(mut poller, link.fd, tok, intr)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    if ok { link.interest = want }
+}
+
+priv fn close_client_tls_direct(move st: ClientTls) {
+    let d = std.bytes.Bytes.new()
+    client_tls_close(move st, mut d, false)
+}
+
+priv fn is_repl_write_cmd(cmd: str) -> bool {
+    persist.is_aof_write_command(cmd)
+        || cmd == "EVAL" || cmd == "EVALSHA" || cmd == "FCALL"
+        || cmd == "RESTORE" || cmd == "MIGRATE"
+        || cmd == "BLPOP" || cmd == "BRPOP" || cmd == "BLMOVE" || cmd == "BRPOPLPUSH" || cmd == "BLMPOP"
+        || cmd == "BZPOPMIN" || cmd == "BZPOPMAX" || cmd == "BZMPOP"
+        || cmd == "XGROUP" || cmd == "XACK" || cmd == "XCLAIM" || cmd == "XAUTOCLAIM"
+}
+
+priv fn repl_link_disconnect(
+    mut poller: std.sys.Poller,
+    mut link: ReplicaLink,
+    mut repl_tls: ClientTls,
+    now_ms: i64,
+) needs { std.sys.Fs, std.sys.Poll } {
+    let dummy_tx = std.bytes.Bytes.new()
+    client_tls_replace(mut repl_tls, ClientTls.Plain, mut dummy_tx, false)
+    if link.fd >= 0i32 {
+        if link.interest != INTEREST_NONE {
+            let _ = try { std.sys.Poll.deregister(mut poller, link.fd)?; true } catch { std.sys.IoError { .. } => false }
+        }
+        close_raw_fd(link.fd)
+    }
+    link.fd = -1i32
+    link.interest = INTEREST_NONE
+    link.phase = .Disconnected
+    link.rx.clear()
+    link.rx_off = 0u64
+    link.tx.clear()
+    link.tx_off = 0u64
+    link.wire_rx.clear()
+    link.wire_tx.clear()
+    link.wire_tx_off = 0u64
+    link.rdb_buf.clear()
+    link.next_reconnect_ms = now_ms + REPL_RECONNECT_BACKOFF_MS
+}
+
+priv fn repl_link_flush_io(mut link: ReplicaLink, mut repl_tls: ClientTls) -> bool needs { std.sys.Net } {
+    if link.fd < 0i32 { return false }
+    if link.use_tls {
+        if client_tls_is_active(repl_tls) && link.tx_off < link.tx.len() {
+            if !client_tls_seal_pending(mut repl_tls, mut link.tx, mut link.tx_off, mut link.wire_tx) {
+                return false
+            }
+        }
+        if link.wire_tx_off >= link.wire_tx.len() {
+            link.wire_tx.clear()
+            link.wire_tx_off = 0u64
+            return true
+        }
+        let f = std.os.from_raw(link.fd)
+        let ok = true
+        while link.wire_tx_off < link.wire_tx.len() {
+            let r = try {
+                let n = std.sys.Net.send_from(f, link.wire_tx, link.wire_tx_off)?
+                if n == 0u64 { 0i8 } else { link.wire_tx_off = link.wire_tx_off + n; 1i8 }
+            } catch {
+                err => if is_would_block(err) { 0i8 } else { -1i8 }
+            }
+            if r == 0i8 { break }
+            if r < 0i8 { ok = false; break }
+        }
+        let _ = std.os.into_raw(move f)
+        if link.wire_tx_off >= link.wire_tx.len() {
+            link.wire_tx.clear()
+            link.wire_tx_off = 0u64
+        }
+        return ok
+    }
+    if link.tx_off >= link.tx.len() {
+        link.tx.clear()
+        link.tx_off = 0u64
+        return true
+    }
+    let f = std.os.from_raw(link.fd)
+    let ok = true
+    while link.tx_off < link.tx.len() {
+        let r = try {
+            let n = std.sys.Net.send_from(f, link.tx, link.tx_off)?
+            if n == 0u64 { 0i8 } else { link.tx_off = link.tx_off + n; 1i8 }
+        } catch {
+            err => if is_would_block(err) { 0i8 } else { -1i8 }
+        }
+        if r == 0i8 { break }
+        if r < 0i8 { ok = false; break }
+    }
+    let _ = std.os.into_raw(move f)
+    if link.tx_off >= link.tx.len() {
+        link.tx.clear()
+        link.tx_off = 0u64
+    }
+    ok
+}
+
+priv fn repl_link_queue_initial_handshake(mut link: ReplicaLink) {
+    let auth_opt = link.master_auth.clone()
+    if auth_opt is .Some(pw) {
+        resp.encode_command_args(mut link.tx, ["AUTH", pw])
+        link.phase = .WaitAuth
+    } else {
+        resp.encode_command_args(mut link.tx, ["PING"])
+        link.phase = .WaitPing
+    }
+}
+
+priv fn repl_link_start_connect(
+    mut poller: std.sys.Poller,
+    mut link: ReplicaLink,
+    mut repl_tls: ClientTls,
+    now_ms: i64,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    if !link.enabled || link.fd >= 0i32 { return }
+    let connect_host = if link.master_host == "localhost" { "127.0.0.1" } else { link.master_host.clone() }
+    let addr_res: Result<std.sys.SocketAddr, Error> = try {
+        .Ok(parse_socket_addr(connect_host, link.master_port)?)
+    } catch {
+        e => .Err(e)
+    }
+    let .Ok(addr) = addr_res else {
+        link.next_reconnect_ms = now_ms + REPL_RECONNECT_BACKOFF_MS
+        return
+    }
+    let start_res: Result<std.os.TcpConnectStart, std.sys.IoError> = try {
+        .Ok(std.sys.Net.connect_start(addr)?)
+    } catch {
+        e => .Err(e)
+    }
+    match move start_res {
+        .Err(_) => {
+            link.next_reconnect_ms = now_ms + REPL_RECONNECT_BACKOFF_MS
+        }
+        .Ok(.Connected { fd }) => {
+            link.fd = std.os.into_raw(move fd)
+            if link.use_tls {
+                match start_client_tls_handshake(link.master_host, link.ca_cert_file, now_ms) {
+                    .Ok(ctls) => {
+                        client_tls_replace(mut repl_tls, move ctls, mut link.wire_tx, false)
+                        link.phase = .TlsHandshaking
+                        let (ok, _) = client_tls_process_incoming(mut repl_tls, mut link.wire_rx, mut link.rx, mut link.wire_tx)
+                        if !ok {
+                            repl_link_disconnect(mut poller, mut link, mut repl_tls, now_ms)
+                            return
+                        }
+                        let _ = repl_link_flush_io(mut link, mut repl_tls)
+                    }
+                    .Err(_) => {
+                        repl_link_disconnect(mut poller, mut link, mut repl_tls, now_ms)
+                        return
+                    }
+                }
+            } else {
+                repl_link_queue_initial_handshake(mut link)
+                let _ = repl_link_flush_io(mut link, mut repl_tls)
+            }
+            repl_link_update_interest(mut poller, mut link)
+        }
+        .Ok(.InProgress { fd }) => {
+            link.fd = std.os.into_raw(move fd)
+            link.phase = .Connecting
+            repl_link_update_interest(mut poller, mut link)
+        }
+    }
+}
+
+priv fn find_crlf_from(buf: [u8], off: u64) -> Option<u64> {
+    if off + 1u64 >= buf.len() { return .None }
+    for i in off..(buf.len() - 1u64) {
+        if buf[i] == 13u8 && buf[i + 1u64] == 10u8 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn repl_link_advance_rx(mut link: ReplicaLink, consumed: u64) {
+    link.rx_off = link.rx_off + consumed
+    if link.rx_off >= link.rx.len() {
+        link.rx.clear()
+        link.rx_off = 0u64
+    } else if link.rx_off >= 65_536u64 {
+        let rem = link.rx.len() - link.rx_off
+        let next = std.bytes.Bytes.with_capacity(if rem < 4096u64 { 4096u64 } else { rem })
+        next.push_bytes(link.rx.view_of()[link.rx_off..link.rx.len()])
+        link.rx = move next
+        link.rx_off = 0u64
+    }
+}
+
+priv fn find_subslice(hay: [u8], start: u64, needle: [u8]) -> Option<u64> {
+    let nlen = needle.len()
+    if nlen == 0u64 || start + nlen > hay.len() { return .None }
+    let limit = hay.len() - nlen
+    let i = start
+    while i <= limit {
+        if hay[i] == needle[0] {
+            let matched = for j in 1u64..nlen {
+                if hay[i + j] != needle[j] { break false }
+            } else {
+                true
+            }
+            if matched { return .Some(i) }
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn repl_link_send_ack(mut link: ReplicaLink, now_ms: i64) {
+    let off = if link.master_repl_offset < 0i64 { 0i64 } else { link.master_repl_offset }
+    resp.encode_command_args(mut link.tx, ["REPLCONF", "ACK", "${off}"])
+    link.last_ack_sent_ms = now_ms
+}
+
+/// Process plaintext bytes received from the primary according to `link.phase`.
+/// Returns `false` if the link encountered a protocol error and must reconnect.
+priv fn repl_link_process_rx(
+    mut link: ReplicaLink,
+    mut st: store.Store,
+    mut opts: dispatch.RuntimeOptions,
+    mut aof: persist.AofWriter,
+    mut primary: ReplPrimaryState,
+    mut slots: Vec<ClientSlot>,
+    mut poller: std.sys.Poller,
+    limits: resp.Limits,
+    now_ms: i64,
+) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    loop {
+        if link.rx_off >= link.rx.len() { break }
+        match link.phase {
+            .WaitAuth => {
+                let .Some(eol) = find_crlf_from(link.rx.view_of(), link.rx_off) else { break }
+                let line = link.rx.view_of()[link.rx_off..eol]
+                let ok = line.len() > 0u64 && line[0] == 43u8 // '+'
+                repl_link_advance_rx(mut link, (eol - link.rx_off) + 2u64)
+                if !ok { return false }
+                resp.encode_command_args(mut link.tx, ["PING"])
+                link.phase = .WaitPing
+            }
+            .WaitPing => {
+                let .Some(eol) = find_crlf_from(link.rx.view_of(), link.rx_off) else { break }
+                let line = link.rx.view_of()[link.rx_off..eol]
+                let ok = line.len() > 0u64 && line[0] == 43u8
+                repl_link_advance_rx(mut link, (eol - link.rx_off) + 2u64)
+                if !ok { return false }
+                resp.encode_command_args(mut link.tx, ["REPLCONF", "listening-port", "${link.own_listen_port}"])
+                link.phase = .WaitReplconf1
+            }
+            .WaitReplconf1 => {
+                let .Some(eol) = find_crlf_from(link.rx.view_of(), link.rx_off) else { break }
+                let line = link.rx.view_of()[link.rx_off..eol]
+                let ok = line.len() > 0u64 && line[0] == 43u8
+                repl_link_advance_rx(mut link, (eol - link.rx_off) + 2u64)
+                if !ok { return false }
+                resp.encode_command_args(mut link.tx, ["REPLCONF", "capa", "eof", "capa", "psync2"])
+                link.phase = .WaitReplconf2
+            }
+            .WaitReplconf2 => {
+                let .Some(eol) = find_crlf_from(link.rx.view_of(), link.rx_off) else { break }
+                let line = link.rx.view_of()[link.rx_off..eol]
+                let ok = line.len() > 0u64 && line[0] == 43u8
+                repl_link_advance_rx(mut link, (eol - link.rx_off) + 2u64)
+                if !ok { return false }
+                let req_off = if link.master_replid == "?" || link.master_repl_offset < 0i64 {
+                    -1i64
+                } else {
+                    link.master_repl_offset + 1i64
+                }
+                resp.encode_command_args(mut link.tx, ["PSYNC", link.master_replid.clone(), "${req_off}"])
+                link.phase = .WaitPsync
+            }
+            .WaitPsync => {
+                // Skip leading '\n' keepalive bytes Valkey sends during repl-diskless-sync-delay
+                while link.rx_off < link.rx.len() && link.rx.view_of()[link.rx_off] == 10u8 {
+                    repl_link_advance_rx(mut link, 1u64)
+                }
+                if link.rx_off >= link.rx.len() { break }
+                let .Some(eol) = find_crlf_from(link.rx.view_of(), link.rx_off) else { break }
+                let line_str = std.text.from_utf8_lossy(link.rx.view_of()[link.rx_off..eol])
+                repl_link_advance_rx(mut link, (eol - link.rx_off) + 2u64)
+                if line_str.len() < 9u64 || line_str.byte(0u64) != 43u8 {
+                    return false
+                }
+                // Parse "+FULLRESYNC <replid> <offset>" or "+CONTINUE [new_replid]"
+                let toks = split_ws_str(line_str)
+                if toks.len() >= 3u64 && toks[0] == "+FULLRESYNC" {
+                    let .Some(off) = resp.parse_i64_strict(resp.bytes_from_str(toks[2]).view_of()) else {
+                        return false
+                    }
+                    link.master_replid = toks[1].clone()
+                    link.master_repl_offset = off
+                    link.rdb_buf.clear()
+                    link.phase = .WaitRdbHeader
+                } else if toks.len() >= 1u64 && toks[0] == "+CONTINUE" {
+                    if toks.len() >= 2u64 && toks[1].len() == 40u64 {
+                        link.master_replid = toks[1].clone()
+                    }
+                    link.phase = .Online
+                    repl_link_send_ack(mut link, now_ms)
+                } else {
+                    return false
+                }
+            }
+            .WaitRdbHeader => {
+                // Skip leading '\n' keepalive bytes sent by Valkey while generating RDB
+                while link.rx_off < link.rx.len() && link.rx.view_of()[link.rx_off] == 10u8 {
+                    repl_link_advance_rx(mut link, 1u64)
+                }
+                if link.rx_off >= link.rx.len() { break }
+                let .Some(eol) = find_crlf_from(link.rx.view_of(), link.rx_off) else { break }
+                let hdr_copy = std.bytes.Bytes.with_capacity(eol - link.rx_off)
+                hdr_copy.push_bytes(link.rx.view_of()[link.rx_off..eol])
+                repl_link_advance_rx(mut link, (eol - link.rx_off) + 2u64)
+                let hdr = hdr_copy.view_of()
+                if hdr.len() < 2u64 || hdr[0] != 36u8 { return false } // must start with '$'
+                let hdr_body = hdr[1u64..hdr.len()]
+                if hdr_body.len() > 4u64 && hdr_body[0] == 69u8 && hdr_body[1] == 79u8 && hdr_body[2] == 70u8 && hdr_body[3] == 58u8 {
+                    // Diskless "$EOF:<40-byte-marker>\r\n"
+                    let marker = std.bytes.Bytes.with_capacity(hdr_body.len() - 4u64)
+                    marker.push_bytes(hdr_body[4u64..hdr_body.len()])
+                    link.rdb_buf.clear()
+                    link.phase = .ReceivingRdbEof { marker: move marker }
+                } else {
+                    let .Some(rdb_len_i) = resp.parse_i64_strict(hdr_body) else { return false }
+                    if rdb_len_i < 0i64 || rdb_len_i.to_u64() > REPL_MAX_RDB_BYTES { return false }
+                    let rdb_len = rdb_len_i.to_u64()
+                    link.rdb_buf.clear()
+                    if rdb_len == 0u64 {
+                        st.flush_all()
+                        link.repl_session.db = 0u64
+                        link.phase = .Online
+                        repl_link_send_ack(mut link, now_ms)
+                    } else {
+                        link.rdb_buf.reserve(rdb_len)
+                        link.phase = .ReceivingRdbLen { rem: rdb_len }
+                    }
+                }
+            }
+            .ReceivingRdbLen { rem } => {
+                let avail = link.rx.len() - link.rx_off
+                let take = if avail < rem { avail } else { rem }
+                link.rdb_buf.push_bytes(link.rx.view_of()[link.rx_off..link.rx_off + take])
+                repl_link_advance_rx(mut link, take)
+                let next_rem = rem - take
+                if next_rem == 0u64 {
+                    st.flush_all()
+                    match persist.decode_rdb(mut st, link.rdb_buf.view_of(), now_ms) {
+                        .Ok(()) => {
+                            link.rdb_buf.clear()
+                            link.repl_session.db = 0u64
+                            link.phase = .Online
+                            repl_link_send_ack(mut link, now_ms)
+                        }
+                        .Err(_) => {
+                            link.rdb_buf.clear()
+                            return false
+                        }
+                    }
+                } else {
+                    link.phase = .ReceivingRdbLen { rem: next_rem }
+                    break
+                }
+            }
+            .ReceivingRdbEof { marker } => {
+                let avail = link.rx.len() - link.rx_off
+                if link.rdb_buf.len() + avail > REPL_MAX_RDB_BYTES { return false }
+                let mcopy = marker.clone()
+                let mlen = mcopy.len()
+                let prev_len = link.rdb_buf.len()
+                link.rdb_buf.push_bytes(link.rx.view_of()[link.rx_off..link.rx.len()])
+                repl_link_advance_rx(mut link, avail)
+                let search_from = if prev_len > mlen { prev_len - mlen } else { 0u64 }
+                if find_subslice(link.rdb_buf.view_of(), search_from, mcopy.view_of()) is .Some(mpos) {
+                    let after_marker = mpos + mlen
+                    // Preserve any pipelined commands that arrived right after the EOF marker
+                    let trailing = std.bytes.Bytes.new()
+                    if after_marker < link.rdb_buf.len() {
+                        trailing.push_bytes(link.rdb_buf.view_of()[after_marker..link.rdb_buf.len()])
+                    }
+                    st.flush_all()
+                    match persist.decode_rdb(mut st, link.rdb_buf.view_of()[0u64..mpos], now_ms) {
+                        .Ok(()) => {
+                            link.rdb_buf.clear()
+                            link.repl_session.db = 0u64
+                            link.phase = .Online
+                            repl_link_send_ack(mut link, now_ms)
+                            if trailing.len() > 0u64 {
+                                link.rx = move trailing
+                                link.rx_off = 0u64
+                            }
+                        }
+                        .Err(_) => {
+                            link.rdb_buf.clear()
+                            return false
+                        }
+                    }
+                } else {
+                    break
+                }
+            }
+            .Online => {
+                let parsed = resp.parse_command(link.rx.view_of()[link.rx_off..link.rx.len()], limits)
+                match parsed {
+                    .Incomplete => break
+                    .Empty { consumed } => {
+                        link.master_repl_offset = link.master_repl_offset + consumed.to_i64()
+                        repl_link_advance_rx(mut link, consumed)
+                    }
+                    .Error { .. } => return false
+                    .Command { args, consumed } => {
+                        link.master_repl_offset = link.master_repl_offset + consumed.to_i64()
+                        repl_link_advance_rx(mut link, consumed)
+                        if args.len() == 0u64 { continue }
+                        let cmd = resp.bytes_to_ascii_upper(args[0].view_of())
+                        if cmd == "REPLCONF" {
+                            if args.len() >= 2u64 && resp.bytes_eq_ascii_ci(args[1].view_of(), "GETACK") {
+                                repl_link_send_ack(mut link, now_ms)
+                            }
+                        } else if cmd == "PING" {
+                            // Keepalive only; offset already updated above
+                        } else {
+                            let scratch_out = std.bytes.Bytes.new()
+                            let db_before = link.repl_session.db
+                            if cmd == "RESTORE" && args.len() >= 4u64 {
+                                let _ = apply_restore_direct(mut st, link.repl_session.db, args.view_of(), now_ms)
+                            } else {
+                                let _ = dispatch.execute_with_mutation(
+                                    mut st,
+                                    mut link.repl_session,
+                                    mut opts,
+                                    args.view_of(),
+                                    mut scratch_out,
+                                )
+                            }
+                            if aof.enabled && persist.is_aof_write_command(cmd) {
+                                aof.append_cmd(db_before, args.view_of(), now_ms)
+                            }
+                            // Support chained replicas (replica-of-a-replica)
+                            if primary.connected_replicas > 0u32 && persist.is_aof_write_command(cmd) {
+                                repl_propagate_cmd(mut primary, mut slots, mut poller, db_before, args.view_of())
+                            }
+                        }
+                    }
+                }
+            }
+            _ => break
+        }
+    }
+    true
+}
+
+priv fn split_ws_str(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n {
+        while i < n && (s.byte(i) == 32u8 || s.byte(i) == 9u8) { i = i + 1u64 }
+        let start = i
+        while i < n && s.byte(i) != 32u8 && s.byte(i) != 9u8 { i = i + 1u64 }
+        if i > start {
+            let b = std.bytes.Bytes.with_capacity(i - start)
+            for k in start..i { b.push_byte(s.byte(k)) }
+            out.push(std.text.from_utf8_lossy(b.view_of()))
+        }
+    }
+    out
+}
+
+priv fn apply_restore_direct(mut st: store.Store, db: u64, args: [std.bytes.Bytes], now_ms: i64) -> bool {
+    if args.len() < 4u64 { return false }
+    let .Some(ttl) = resp.parse_i64_strict(args[2].view_of()) else { return false }
+    if ttl < 0i64 { return false }
+    let absttl = false
+    for i in 4u64..args.len() {
+        if resp.bytes_eq_ascii_ci(args[i].view_of(), "ABSTTL") { absttl = true }
+    }
+    match persist.dump_decode(args[3].view_of()) {
+        .Err(_) => false
+        .Ok(payload) => {
+            let exp_opt: Option<i64> = if ttl == 0i64 {
+                .None
+            } else {
+                match dispatch.checked_expire_at_ms(ttl, now_ms, if absttl { .AbsMs } else { .RelMs }) {
+                    .Some(at_ms) => .Some(at_ms)
+                    .None => return false
+                }
+            }
+            st.import_entry(db, store.SnapshotEntry {
+                key: args[1].clone()
+                expire_at_ms: exp_opt
+                payload: move payload
+            }, now_ms)
+            true
+        }
+    }
+}
+
+/// Handle a `PollEvent` for `TOKEN_REPL_MASTER`.
+priv fn repl_link_on_event(
+    ev: std.sys.PollEvent,
+    mut link: ReplicaLink,
+    mut repl_tls: ClientTls,
+    mut st: store.Store,
+    mut opts: dispatch.RuntimeOptions,
+    mut aof: persist.AofWriter,
+    mut primary: ReplPrimaryState,
+    mut slots: Vec<ClientSlot>,
+    mut poller: std.sys.Poller,
+    limits: resp.Limits,
+    now_ms: i64,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    if !link.enabled || link.fd < 0i32 { return }
+    if ev.error {
+        repl_link_disconnect(mut poller, mut link, mut repl_tls, now_ms)
+        return
+    }
+    if link.phase is .Connecting {
+        let f = std.os.from_raw(link.fd)
+        let fin_ok = try {
+            std.sys.Net.connect_finish(f)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        let _ = std.os.into_raw(move f)
+        if !fin_ok {
+            repl_link_disconnect(mut poller, mut link, mut repl_tls, now_ms)
+            return
+        }
+        if link.use_tls {
+            match start_client_tls_handshake(link.master_host, link.ca_cert_file, now_ms) {
+                .Ok(ctls) => {
+                    client_tls_replace(mut repl_tls, move ctls, mut link.wire_tx, false)
+                    link.phase = .TlsHandshaking
+                    let (ok, _) = client_tls_process_incoming(mut repl_tls, mut link.wire_rx, mut link.rx, mut link.wire_tx)
+                    if !ok {
+                        repl_link_disconnect(mut poller, mut link, mut repl_tls, now_ms)
+                        return
+                    }
+                    let _ = repl_link_flush_io(mut link, mut repl_tls)
+                }
+                .Err(_) => {
+                    repl_link_disconnect(mut poller, mut link, mut repl_tls, now_ms)
+                    return
+                }
+            }
+        } else {
+            repl_link_queue_initial_handshake(mut link)
+            let _ = repl_link_flush_io(mut link, mut repl_tls)
+        }
+        repl_link_update_interest(mut poller, mut link)
+        return
+    }
+
+    if ev.readable {
+        let f = std.os.from_raw(link.fd)
+        let peer_eof = false
+        let read_ok = true
+        for _ in 0u32..8u32 {
+            let got: i64 = if link.use_tls {
+                try {
+                    let n = std.sys.Net.recv_upto(f, mut link.wire_rx, IO_READ_CHUNK)?
+                    n.to_i64()
+                } catch {
+                    err => if is_would_block(err) { -2i64 } else { -1i64 }
+                }
+            } else {
+                try {
+                    let n = std.sys.Net.recv_upto(f, mut link.rx, IO_READ_CHUNK)?
+                    n.to_i64()
+                } catch {
+                    err => if is_would_block(err) { -2i64 } else { -1i64 }
+                }
+            }
+            if got == 0i64 { peer_eof = true; break }
+            else if got == -2i64 { break }
+            else if got < 0i64 { read_ok = false; break }
+            if got < IO_READ_CHUNK.to_i64() { break }
+        }
+        let _ = std.os.into_raw(move f)
+        if !read_ok {
+            repl_link_disconnect(mut poller, mut link, mut repl_tls, now_ms)
+            return
+        }
+        if link.use_tls {
+            let was_hs = client_tls_is_handshaking(repl_tls)
+            let (ok, tls_eof) = client_tls_process_incoming(mut repl_tls, mut link.wire_rx, mut link.rx, mut link.wire_tx)
+            if tls_eof { peer_eof = true }
+            if !ok {
+                repl_link_disconnect(mut poller, mut link, mut repl_tls, now_ms)
+                return
+            }
+            if was_hs && client_tls_is_active(repl_tls) {
+                repl_link_queue_initial_handshake(mut link)
+            }
+        }
+        if !(link.phase is .TlsHandshaking) {
+            if !repl_link_process_rx(mut link, mut st, mut opts, mut aof, mut primary, mut slots, mut poller, limits, now_ms) {
+                repl_link_disconnect(mut poller, mut link, mut repl_tls, now_ms)
+                return
+            }
+        }
+        if peer_eof {
+            repl_link_disconnect(mut poller, mut link, mut repl_tls, now_ms)
+            return
+        }
+    }
+
+    if ev.writable || repl_link_has_pending_write(link) {
+        if !repl_link_flush_io(mut link, mut repl_tls) {
+            repl_link_disconnect(mut poller, mut link, mut repl_tls, now_ms)
+            return
+        }
+    }
+    if ev.hangup {
+        repl_link_disconnect(mut poller, mut link, mut repl_tls, now_ms)
+        return
+    }
+    repl_link_update_interest(mut poller, mut link)
+}
+
+/// Periodic 100ms replication maintenance: reconnect backoff, periodic replica ACK, primary keepalive PING, failover timeout/completion.
+priv fn repl_periodic_tick(
+    mut poller: std.sys.Poller,
+    mut link: ReplicaLink,
+    mut repl_tls: ClientTls,
+    mut primary: ReplPrimaryState,
+    mut slots: Vec<ClientSlot>,
+    mut opts: dispatch.RuntimeOptions,
+    now_ms: i64,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    // Sync dynamic CONFIG SET changes
+    link.master_auth = opts.repl_master_auth.clone()
+    if primary.backlog.capacity != opts.repl_backlog_size {
+        primary.backlog.resize(opts.repl_backlog_size)
+    }
+
+    // Replica reconnect or periodic ACK
+    if link.enabled {
+        if link.fd < 0i32 && now_ms >= link.next_reconnect_ms {
+            repl_link_start_connect(mut poller, mut link, mut repl_tls, now_ms)
+        } else if (link.phase is .Online) && (now_ms - link.last_ack_sent_ms) >= REPL_ACK_INTERVAL_MS {
+            repl_link_send_ack(mut link, now_ms)
+            if !repl_link_flush_io(mut link, mut repl_tls) {
+                repl_link_disconnect(mut poller, mut link, mut repl_tls, now_ms)
+            } else {
+                repl_link_update_interest(mut poller, mut link)
+            }
+        }
+    }
+
+    // Primary keepalive PING to replicas
+    if !link.enabled && primary.connected_replicas > 0u32 && (now_ms - primary.last_ping_ms) >= REPL_PING_INTERVAL_MS {
+        primary.last_ping_ms = now_ms
+        repl_propagate_str_args(mut primary, mut slots, mut poller, ["PING"])
+    }
+
+    // Check coordinated FAILOVER completion or timeout
+    if primary.failover_active {
+        let caught_up = match primary.failover_target_sidx {
+            .Some(tidx) => {
+                tidx < slots.len()
+                    && slots[tidx].active
+                    && slots[tidx].is_replica
+                    && slots[tidx].replica_online
+                    && slots[tidx].replica_ack_offset >= primary.failover_target_offset
+            }
+            .None => false
+        }
+        if caught_up {
+            let thost = primary.failover_target_host.clone()
+            let tport = primary.failover_target_port
+            primary.failover_active = false
+            primary.failover_target_sidx = .None
+            // Promote target replica via REPLICAOF NO ONE and demote self
+            if send_remote_replicaof_no_one(thost, tport, opts.requirepass, opts.tls_replication, opts.tls_ca_cert_file, now_ms) {
+                repl_link_disconnect(mut poller, mut link, mut repl_tls, now_ms)
+                link.enabled = true
+                link.master_host = thost
+                link.master_port = tport
+                link.master_replid = "?"
+                link.master_repl_offset = -1i64
+                link.next_reconnect_ms = now_ms
+                repl_link_start_connect(mut poller, mut link, mut repl_tls, now_ms)
+            }
+        } else if primary.failover_deadline_ms > 0i64 && now_ms >= primary.failover_deadline_ms {
+            primary.failover_active = false
+            primary.failover_target_sidx = .None
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Command Handlers: REPLICAOF, SLAVEOF, REPLCONF, PSYNC, SYNC, WAIT, FAILOVER, MIGRATE
+// ---------------------------------------------------------------------------
+
+priv fn promote_to_primary(
+    mut poller: std.sys.Poller,
+    mut link: ReplicaLink,
+    mut repl_tls: ClientTls,
+    mut primary: ReplPrimaryState,
+    now_ms: i64,
+) needs { std.sys.Fs, std.sys.Poll, std.sys.Random } {
+    if link.enabled {
+        // Save previous primary's replid into replid2 for seamless partial resync of sibling replicas
+        if link.master_replid != "?" && link.master_replid.len() == 40u64 {
+            primary.replid2 = link.master_replid.clone()
+            primary.second_repl_offset = if link.master_repl_offset >= 0i64 {
+                link.master_repl_offset + 1i64
+            } else {
+                1i64
+            }
+            if link.master_repl_offset > primary.backlog.global_offset {
+                primary.backlog.global_offset = link.master_repl_offset
+            }
+        }
+        primary.replid = generate_replid()
+        primary.backlog.activate()
+    }
+    link.enabled = false
+    link.master_host = ""
+    link.master_port = 0u16
+    repl_link_disconnect(mut poller, mut link, mut repl_tls, now_ms)
+}
+
+priv fn is_valid_host_token(raw: [u8]) -> bool {
+    if raw.len() == 0u64 || raw.len() > 255u64 { return false }
+    for i in 0u64..raw.len() {
+        let c = raw[i]
+        let ok = (c >= 48u8 && c <= 57u8)
+            || (c >= 65u8 && c <= 90u8)
+            || (c >= 97u8 && c <= 122u8)
+            || c == 45u8 || c == 46u8 || c == 58u8 || c == 95u8
+        if !ok { return false }
+    }
+    true
+}
+
+/// Returns `true` if `cmd` was handled as a replication or migration command.
+priv fn try_handle_repl_cmd(
+    mut st: store.Store,
+    mut opts: dispatch.RuntimeOptions,
+    mut aof: persist.AofWriter,
+    mut primary: ReplPrimaryState,
+    mut link: ReplicaLink,
+    mut repl_tls: ClientTls,
+    mut slots: Vec<ClientSlot>,
+    sidx: u64,
+    mut poller: std.sys.Poller,
+    cmd: str,
+    args: [std.bytes.Bytes],
+    now_ms: i64,
+    mut block_seq: u64,
+    mut blocked_clients: u32,
+) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    if !slots[sidx].session.authed || slots[sidx].session.in_multi || slots[sidx].session.is_subscribed() {
+        return false
+    }
+
+    if cmd == "REPLICAOF" || cmd == "SLAVEOF" {
+        if args.len() != 3u64 {
+            resp.encode_error(mut slots[sidx].tx, "ERR wrong number of arguments for '${cmd}' command")
+            return true
+        }
+        if resp.bytes_eq_ascii_ci(args[1].view_of(), "NO") && resp.bytes_eq_ascii_ci(args[2].view_of(), "ONE") {
+            promote_to_primary(mut poller, mut link, mut repl_tls, mut primary, now_ms)
+            sync_repl_runtime_opts(mut opts, primary, link, slots.view_of(), now_ms)
+            resp.encode_ok(mut slots[sidx].tx)
+            return true
+        }
+        let host_raw = args[1].view_of()
+        let host = resp.bytes_to_str_lossy(host_raw)
+        let .Some(port_i) = resp.parse_i64_strict(args[2].view_of()) else {
+            resp.encode_error(mut slots[sidx].tx, "ERR Invalid master port")
+            return true
+        }
+        if !is_valid_host_token(host_raw) || port_i <= 0i64 || port_i > 65535i64 {
+            resp.encode_error(mut slots[sidx].tx, "ERR Invalid master host or port")
+            return true
+        }
+        let new_port = port_i.to_u16()
+        if !link.enabled || link.master_host != host || link.master_port != new_port {
+            link.master_replid = "?"
+            link.master_repl_offset = -1i64
+        }
+        repl_link_disconnect(mut poller, mut link, mut repl_tls, now_ms)
+        link.enabled = true
+        link.master_host = host
+        link.master_port = new_port
+        link.master_auth = opts.repl_master_auth.clone()
+        link.next_reconnect_ms = now_ms
+        repl_link_start_connect(mut poller, mut link, mut repl_tls, now_ms)
+        sync_repl_runtime_opts(mut opts, primary, link, slots.view_of(), now_ms)
+        resp.encode_ok(mut slots[sidx].tx)
+        return true
+    }
+
+    if cmd == "REPLCONF" {
+        let i: u64 = 1u64
+        let is_ack = false
+        let is_getack = false
+        while i + 1u64 < args.len() {
+            let opt = args[i].view_of()
+            let val = args[i + 1u64].view_of()
+            if resp.bytes_eq_ascii_ci(opt, "listening-port") {
+                if resp.parse_i64_strict(val) is .Some(pv) {
+                    if pv >= 0i64 && pv <= 65535i64 {
+                        slots[sidx].replica_port = pv.to_u16()
+                    }
+                }
+            } else if resp.bytes_eq_ascii_ci(opt, "ip-address") {
+                if !is_valid_host_token(val) || val.len() > 64u64 {
+                    resp.encode_error(mut slots[sidx].tx, "ERR Invalid ip-address in REPLCONF")
+                    return true
+                }
+                slots[sidx].replica_ip = resp.bytes_to_str_lossy(val)
+            } else if resp.bytes_eq_ascii_ci(opt, "ACK") {
+                is_ack = true
+                if resp.parse_i64_strict(val) is .Some(off) {
+                    slots[sidx].replica_ack_offset = off
+                    slots[sidx].replica_last_ack_ms = now_ms
+                }
+            } else if resp.bytes_eq_ascii_ci(opt, "GETACK") {
+                is_getack = true
+            }
+            i = i + 2u64
+        }
+        if is_ack {
+            // Valkey primary does not reply to REPLCONF ACK; wake any blocked WAIT clients
+            let woken = wake_wait_repl_clients(mut slots, mut poller)
+            if woken > 0u32 {
+                let rem_b: u32 = 0u32
+                for bi in 0u64..slots.len() {
+                    if slots[bi].active && (slots[bi].blocked is .Some(_)) { rem_b = rem_b + 1u32 }
+                }
+                blocked_clients = rem_b
+            }
+            return true
+        }
+        if is_getack {
+            let off = if link.enabled {
+                if link.master_repl_offset < 0i64 { 0i64 } else { link.master_repl_offset }
+            } else {
+                primary.backlog.global_offset
+            }
+            resp.encode_command_args(mut slots[sidx].tx, ["REPLCONF", "ACK", "${off}"])
+            return true
+        }
+        resp.encode_ok(mut slots[sidx].tx)
+        return true
+    }
+
+    if cmd == "PSYNC" || cmd == "SYNC" {
+        let req_id = if cmd == "PSYNC" && args.len() >= 3u64 {
+            resp.bytes_to_str_lossy(args[1].view_of())
+        } else {
+            "?"
+        }
+        let req_off: i64 = if cmd == "PSYNC" && args.len() >= 3u64 {
+            resp.parse_i64_strict(args[2].view_of()) ?? -1i64
+        } else {
+            -1i64
+        }
+        let id_matches_primary = req_id == primary.replid
+        let id_matches_second = req_id == primary.replid2
+            && primary.second_repl_offset >= 0i64
+            && req_off <= primary.second_repl_offset
+        let can_partial = cmd == "PSYNC"
+            && (id_matches_primary || id_matches_second)
+            && primary.backlog.can_partial_resync(req_off)
+
+        if !slots[sidx].is_replica {
+            slots[sidx].is_replica = true
+            primary.connected_replicas = primary.connected_replicas + 1u32
+        }
+        slots[sidx].replica_online = true
+        slots[sidx].replica_last_ack_ms = now_ms
+
+        if can_partial {
+            primary.sync_partial_ok = primary.sync_partial_ok + 1u64
+            resp.encode_simple(mut slots[sidx].tx, "CONTINUE ${primary.replid}")
+            let _ = primary.backlog.read_from(req_off, mut slots[sidx].tx)
+            slots[sidx].replica_ack_offset = req_off - 1i64
+        } else {
+            primary.sync_full = primary.sync_full + 1u64
+            if cmd == "PSYNC" && req_id != "?" {
+                primary.sync_partial_err = primary.sync_partial_err + 1u64
+            }
+            primary.backlog.activate()
+            let rdb = persist.encode_rdb(mut st, now_ms)
+            if cmd == "PSYNC" {
+                resp.encode_simple(mut slots[sidx].tx, "FULLRESYNC ${primary.replid} ${primary.backlog.global_offset}")
+            }
+            // Valkey RDB bulk transfer: "$<len>\r\n<raw_bytes>" (NO trailing \r\n!)
+            slots[sidx].tx.push_byte(36u8)
+            slots[sidx].tx.push_str("${rdb.len()}\r\n")
+            slots[sidx].tx.push_bytes(rdb.view_of())
+            slots[sidx].replica_ack_offset = primary.backlog.global_offset
+        }
+        sync_repl_runtime_opts(mut opts, primary, link, slots.view_of(), now_ms)
+        return true
+    }
+
+    if cmd == "WAIT" {
+        if args.len() != 3u64 {
+            resp.encode_error(mut slots[sidx].tx, "ERR wrong number of arguments for 'wait' command")
+            return true
+        }
+        let .Some(nr) = resp.parse_i64_strict(args[1].view_of()) else {
+            resp.encode_error(mut slots[sidx].tx, "ERR value is not an integer or out of range")
+            return true
+        }
+        let .Some(to_ms) = resp.parse_i64_strict(args[2].view_of()) else {
+            resp.encode_error(mut slots[sidx].tx, "ERR value is not an integer or out of range")
+            return true
+        }
+        if nr < 0i64 || to_ms < 0i64 {
+            resp.encode_error(mut slots[sidx].tx, "ERR timeout or numreplicas is negative")
+            return true
+        }
+        if link.enabled || primary.connected_replicas == 0u32 {
+            resp.encode_int(mut slots[sidx].tx, 0i64)
+            return true
+        }
+        let target_off = primary.backlog.global_offset
+        let acked = count_acked_replicas(slots.view_of(), target_off)
+        if nr == 0i64 || acked >= nr {
+            resp.encode_int(mut slots[sidx].tx, acked)
+            return true
+        }
+        // Prompt connected replicas for immediate ACK and park client until quorum or timeout
+        repl_propagate_str_args(mut primary, mut slots, mut poller, ["REPLCONF", "GETACK", "*"])
+        block_seq = block_seq + 1u64
+        slots[sidx].blocked = .Some(BlockedWaiter {
+            seq: block_seq
+            kind: .WaitRepl
+            db: 0u64
+            keys: []
+            dst_key: std.bytes.Bytes.new()
+            src_side: .Left
+            dst_side: .Left
+            max_side: false
+            count: nr.to_u64()
+            has_deadline: to_ms > 0i64
+            deadline_ms: if to_ms > 0i64 { now_ms + to_ms } else { 0i64 }
+            wait_target_offset: target_off
+        })
+        blocked_clients = blocked_clients + 1u32
+        return true
+    }
+
+    if cmd == "FAILOVER" {
+        let do_abort = false
+        let do_force = false
+        let to_host: Option<str> = .None
+        let to_port: u16 = 0u16
+        let timeout_ms: i64 = 10_000i64
+        let i: u64 = 1u64
+        while i < args.len() {
+            let tok = args[i].view_of()
+            if resp.bytes_eq_ascii_ci(tok, "ABORT") {
+                do_abort = true
+                i = i + 1u64
+            } else if resp.bytes_eq_ascii_ci(tok, "FORCE") {
+                do_force = true
+                i = i + 1u64
+            } else if resp.bytes_eq_ascii_ci(tok, "TO") {
+                if i + 2u64 >= args.len() {
+                    resp.encode_error(mut slots[sidx].tx, "ERR syntax error")
+                    return true
+                }
+                to_host = .Some(resp.bytes_to_str_lossy(args[i + 1u64].view_of()))
+                let .Some(pv) = resp.parse_i64_strict(args[i + 2u64].view_of()) else {
+                    resp.encode_error(mut slots[sidx].tx, "ERR Invalid FAILOVER port")
+                    return true
+                }
+                if pv <= 0i64 || pv > 65535i64 {
+                    resp.encode_error(mut slots[sidx].tx, "ERR Invalid FAILOVER port")
+                    return true
+                }
+                to_port = pv.to_u16()
+                i = i + 3u64
+            } else if resp.bytes_eq_ascii_ci(tok, "TIMEOUT") {
+                if i + 1u64 >= args.len() {
+                    resp.encode_error(mut slots[sidx].tx, "ERR syntax error")
+                    return true
+                }
+                let .Some(tm) = resp.parse_i64_strict(args[i + 1u64].view_of()) else {
+                    resp.encode_error(mut slots[sidx].tx, "ERR value is not an integer or out of range")
+                    return true
+                }
+                if tm <= 0i64 {
+                    resp.encode_error(mut slots[sidx].tx, "ERR FAILOVER timeout must be positive")
+                    return true
+                }
+                timeout_ms = tm
+                i = i + 2u64
+            } else {
+                resp.encode_error(mut slots[sidx].tx, "ERR syntax error")
+                return true
+            }
+        }
+        if do_abort {
+            if !primary.failover_active {
+                resp.encode_error(mut slots[sidx].tx, "ERR No failover in progress.")
+            } else {
+                primary.failover_active = false
+                primary.failover_target_sidx = .None
+                resp.encode_ok(mut slots[sidx].tx)
+            }
+            return true
+        }
+        if do_force && (to_host is .None) {
+            resp.encode_error(mut slots[sidx].tx, "ERR FAILOVER with FORCE option requires both a TIMEOUT and target HOST and PORT.")
+            return true
+        }
+        if link.enabled || primary.connected_replicas == 0u32 {
+            resp.encode_error(mut slots[sidx].tx, "ERR FAILOVER requires connected replicas.")
+            return true
+        }
+        // Pick matching target replica or highest-offset online replica
+        let chosen: Option<u64> = .None
+        let best_off: i64 = -1i64
+        for ri in 0u64..slots.len() {
+            if !slots[ri].active || !slots[ri].is_replica || !slots[ri].replica_online { continue }
+            if to_host is .Some(th) {
+                if slots[ri].replica_port == to_port && (slots[ri].replica_ip == th || th == "127.0.0.1" || th == "localhost") {
+                    chosen = .Some(ri)
+                    break
+                }
+            } else if slots[ri].replica_ack_offset >= best_off && slots[ri].replica_port > 0u16 {
+                best_off = slots[ri].replica_ack_offset
+                chosen = .Some(ri)
+            }
+        }
+        let .Some(tidx) = chosen else {
+            resp.encode_error(mut slots[sidx].tx, "ERR FAILOVER target host and port is not a connected replica.")
+            return true
+        }
+        let thost = match to_host { .Some(h) => h, .None => slots[tidx].replica_ip.clone() }
+        let tport = if to_port > 0u16 { to_port } else { slots[tidx].replica_port }
+        let target_off = primary.backlog.global_offset
+        primary.failover_active = true
+        primary.failover_target_sidx = .Some(tidx)
+        primary.failover_target_offset = target_off
+        primary.failover_deadline_ms = now_ms + timeout_ms
+        primary.failover_target_host = thost
+        primary.failover_target_port = tport
+        repl_propagate_str_args(mut primary, mut slots, mut poller, ["REPLCONF", "GETACK", "*"])
+        resp.encode_ok(mut slots[sidx].tx)
+        return true
+    }
+
+    if cmd == "MIGRATE" {
+        handle_migrate_cmd(mut st, mut opts, mut aof, mut primary, mut slots, sidx, mut poller, args, now_ms)
+        return true
+    }
+
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Outbound Synchronous Helper for FAILOVER & MIGRATE (Plaintext & TLS 1.3)
+// ---------------------------------------------------------------------------
+
+priv fn remote_send_recv_resp_cmds(
+    host: str,
+    port: u16,
+    use_tls: bool,
+    ca_cert_file: Option<str>,
+    cmds: [Vec<std.bytes.Bytes>],
+    timeout_ms: i64,
+    now_ms: i64,
+) -> Result<Vec<std.bytes.Bytes>, str> needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.TlsRoots } {
+    let connect_host = if host == "localhost" { "127.0.0.1" } else { host.clone() }
+    let addr = try { parse_socket_addr(connect_host, port)? } catch {
+        e => return .Err("IOERR invalid target address: ${e.detail}")
+    }
+    let to_clamped = if timeout_ms <= 0i64 { 5_000i64 } else if timeout_ms > 30_000i64 { 30_000i64 } else { timeout_ms }
+    let ts = std.os.Timespec {
+        sec: to_clamped / 1000i64
+        nsec: (to_clamped % 1000i64) * 1_000_000i64
+    }
+    let fd = try { std.sys.Net.connect(addr, .Some(ts))? } catch {
+        e => return .Err("IOERR error or timeout connecting to target instance: ${e.kind}")
+    }
+    let raw_fd = std.os.into_raw(move fd)
+    defer close_raw_fd(raw_fd)
+
+    let plain_tx = std.bytes.Bytes.new()
+    for c in cmds {
+        encode_resp_array_bytes(c.view_of(), mut plain_tx)
+    }
+
+    let plain_rx = std.bytes.Bytes.new()
+    let f = std.os.from_raw(raw_fd)
+    let _ = try { std.sys.Net.set_nonblocking(f, false)?; true } catch { std.sys.IoError { .. } => false }
+    let _ = std.os.into_raw(move f)
+
+    if use_tls {
+        let ctls = match start_client_tls_handshake(host, ca_cert_file, now_ms) {
+            .Ok(c) => c
+            .Err(m) => return .Err("IOERR TLS handshake init failed: ${m}")
+        }
+        let wire_rx = std.bytes.Bytes.new()
+        let wire_tx = std.bytes.Bytes.new()
+        let ok_hs = true
+        while client_tls_is_handshaking(ctls) {
+            let (step_ok, _) = client_tls_process_incoming(mut ctls, mut wire_rx, mut plain_rx, mut wire_tx)
+            if !step_ok { ok_hs = false; break }
+            if wire_tx.len() > 0u64 {
+                let sf = std.os.from_raw(raw_fd)
+                let sent_ok = send_all_blocking(sf, wire_tx.view_of())
+                let _ = std.os.into_raw(move sf)
+                wire_tx.clear()
+                if !sent_ok { ok_hs = false; break }
+            }
+            if client_tls_is_handshaking(ctls) {
+                let rf = std.os.from_raw(raw_fd)
+                let got = try { std.sys.Net.recv_upto(rf, mut wire_rx, 16_384u64)? } catch { std.sys.IoError { .. } => 0u64 }
+                let _ = std.os.into_raw(move rf)
+                if got == 0u64 { ok_hs = false; break }
+            }
+        }
+        if !ok_hs || !client_tls_is_active(ctls) {
+            let d = std.bytes.Bytes.new()
+            client_tls_close(move ctls, mut d, false)
+            return .Err("IOERR TLS handshake with target instance failed")
+        }
+        let p_off: u64 = 0u64
+        if !client_tls_seal_pending(mut ctls, mut plain_tx, mut p_off, mut wire_tx) {
+            let d = std.bytes.Bytes.new()
+            client_tls_close(move ctls, mut d, false)
+            return .Err("IOERR TLS seal failed")
+        }
+        let sf = std.os.from_raw(raw_fd)
+        let sent_ok = send_all_blocking(sf, wire_tx.view_of())
+        let _ = std.os.into_raw(move sf)
+        wire_tx.clear()
+        if !sent_ok {
+            let d = std.bytes.Bytes.new()
+            client_tls_close(move ctls, mut d, false)
+            return .Err("IOERR writing to target instance")
+        }
+        let replies = read_n_resp_lines_tls(raw_fd, mut ctls, mut wire_rx, mut plain_rx, mut wire_tx, cmds.len())
+        let d = std.bytes.Bytes.new()
+        client_tls_close(move ctls, mut d, true)
+        return replies
+    }
+
+    let sf = std.os.from_raw(raw_fd)
+    let sent_ok = send_all_blocking(sf, plain_tx.view_of())
+    let _ = std.os.into_raw(move sf)
+    if !sent_ok {
+        return .Err("IOERR writing to target instance")
+    }
+    read_n_resp_lines_plain(raw_fd, mut plain_rx, cmds.len())
+}
+
+priv fn send_all_blocking(fd: std.os.Fd, data: [u8]) -> bool needs { std.sys.Net } {
+    let off: u64 = 0u64
+    let buf = std.bytes.Bytes.with_capacity(data.len())
+    buf.push_bytes(data)
+    while off < buf.len() {
+        let n = try { std.sys.Net.send_from(fd, buf, off)? } catch { std.sys.IoError { .. } => 0u64 }
+        if n == 0u64 { return false }
+        off = off + n
+    }
+    true
+}
+
+priv fn read_n_resp_lines_plain(raw_fd: i32, mut rx: std.bytes.Bytes, count: u64) -> Result<Vec<std.bytes.Bytes>, str> needs { std.sys.Net } {
+    let out: Vec<std.bytes.Bytes> = []
+    let pos: u64 = 0u64
+    while out.len() < count {
+        if find_crlf_from(rx.view_of(), pos) is .Some(eol) {
+            let line = std.bytes.Bytes.with_capacity(eol - pos)
+            line.push_bytes(rx.view_of()[pos..eol])
+            out.push(move line)
+            pos = eol + 2u64
+            continue
+        }
+        let rf = std.os.from_raw(raw_fd)
+        let got = try { std.sys.Net.recv_upto(rf, mut rx, 4096u64)? } catch { std.sys.IoError { .. } => 0u64 }
+        let _ = std.os.into_raw(move rf)
+        if got == 0u64 { return .Err("IOERR target instance closed connection") }
+    }
+    .Ok(move out)
+}
+
+priv fn read_n_resp_lines_tls(
+    raw_fd: i32,
+    mut ctls: ClientTls,
+    mut wire_rx: std.bytes.Bytes,
+    mut plain_rx: std.bytes.Bytes,
+    mut wire_tx: std.bytes.Bytes,
+    count: u64,
+) -> Result<Vec<std.bytes.Bytes>, str> needs { std.sys.Net } {
+    let out: Vec<std.bytes.Bytes> = []
+    let pos: u64 = 0u64
+    while out.len() < count {
+        if find_crlf_from(plain_rx.view_of(), pos) is .Some(eol) {
+            let line = std.bytes.Bytes.with_capacity(eol - pos)
+            line.push_bytes(plain_rx.view_of()[pos..eol])
+            out.push(move line)
+            pos = eol + 2u64
+            continue
+        }
+        let rf = std.os.from_raw(raw_fd)
+        let got = try { std.sys.Net.recv_upto(rf, mut wire_rx, 16_384u64)? } catch { std.sys.IoError { .. } => 0u64 }
+        let _ = std.os.into_raw(move rf)
+        if got == 0u64 { return .Err("IOERR target instance closed TLS connection") }
+        let (ok, _) = client_tls_process_incoming(mut ctls, mut wire_rx, mut plain_rx, mut wire_tx)
+        if !ok { return .Err("IOERR TLS decrypt error from target instance") }
+    }
+    .Ok(move out)
+}
+
+priv fn make_str_cmd(parts: [str]) -> Vec<std.bytes.Bytes> {
+    let v = Vec.with_capacity<std.bytes.Bytes>(parts.len())
+    for p in parts { v.push(resp.bytes_from_str(p)) }
+    v
+}
+
+priv fn send_remote_replicaof_no_one(
+    host: str,
+    port: u16,
+    pass_opt: Option<str>,
+    use_tls: bool,
+    ca_cert_file: Option<str>,
+    now_ms: i64,
+) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.TlsRoots } {
+    let cmds: Vec<Vec<std.bytes.Bytes>> = []
+    if pass_opt is .Some(pw) {
+        cmds.push(make_str_cmd(["AUTH", pw.clone()]))
+    }
+    cmds.push(make_str_cmd(["REPLICAOF", "NO", "ONE"]))
+    match remote_send_recv_resp_cmds(host, port, use_tls, ca_cert_file, cmds.view_of(), 5_000i64, now_ms) {
+        .Ok(replies) => {
+            replies.len() > 0u64 && replies[replies.len() - 1u64].len() > 0u64 && replies[replies.len() - 1u64].view_of()[0] == 43u8
+        }
+        .Err(_) => false
+    }
+}
+
+/// `MIGRATE host port key|"" destination-db timeout [COPY] [REPLACE] [AUTH pw] [AUTH2 user pw] [KEYS k1 ...]`
+priv fn handle_migrate_cmd(
+    mut st: store.Store,
+    mut opts: dispatch.RuntimeOptions,
+    mut aof: persist.AofWriter,
+    mut primary: ReplPrimaryState,
+    mut slots: Vec<ClientSlot>,
+    sidx: u64,
+    mut poller: std.sys.Poller,
+    args: [std.bytes.Bytes],
+    now_ms: i64,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    if args.len() < 6u64 {
+        resp.encode_error(mut slots[sidx].tx, "ERR wrong number of arguments for 'migrate' command")
+        return
+    }
+    let host_raw = args[1].view_of()
+    if !is_valid_host_token(host_raw) {
+        resp.encode_error(mut slots[sidx].tx, "ERR Invalid MIGRATE host")
+        return
+    }
+    let host = resp.bytes_to_str_lossy(host_raw)
+    let .Some(port_i) = resp.parse_i64_strict(args[2].view_of()) else {
+        resp.encode_error(mut slots[sidx].tx, "ERR value is not an integer or out of range")
+        return
+    }
+    if port_i <= 0i64 || port_i > 65535i64 {
+        resp.encode_error(mut slots[sidx].tx, "ERR Invalid MIGRATE port")
+        return
+    }
+    let .Some(dst_db) = resp.parse_i64_strict(args[4].view_of()) else {
+        resp.encode_error(mut slots[sidx].tx, "ERR value is not an integer or out of range")
+        return
+    }
+    let .Some(timeout_ms) = resp.parse_i64_strict(args[5].view_of()) else {
+        resp.encode_error(mut slots[sidx].tx, "ERR value is not an integer or out of range")
+        return
+    }
+    if dst_db < 0i64 || timeout_ms < 0i64 {
+        resp.encode_error(mut slots[sidx].tx, "ERR Invalid MIGRATE db or timeout")
+        return
+    }
+    let copy_mode = false
+    let replace_mode = false
+    let auth_user: Option<str> = .None
+    let auth_pass: Option<str> = .None
+    let keys: Vec<std.bytes.Bytes> = []
+    if args[3].len() > 0u64 {
+        keys.push(args[3].clone())
+    }
+    let i: u64 = 6u64
+    while i < args.len() {
+        let tok = args[i].view_of()
+        if resp.bytes_eq_ascii_ci(tok, "COPY") {
+            copy_mode = true
+            i = i + 1u64
+        } else if resp.bytes_eq_ascii_ci(tok, "REPLACE") {
+            replace_mode = true
+            i = i + 1u64
+        } else if resp.bytes_eq_ascii_ci(tok, "AUTH") {
+            if i + 1u64 >= args.len() { resp.encode_error(mut slots[sidx].tx, "ERR syntax error"); return }
+            auth_pass = .Some(resp.bytes_to_str_lossy(args[i + 1u64].view_of()))
+            i = i + 2u64
+        } else if resp.bytes_eq_ascii_ci(tok, "AUTH2") {
+            if i + 2u64 >= args.len() { resp.encode_error(mut slots[sidx].tx, "ERR syntax error"); return }
+            auth_user = .Some(resp.bytes_to_str_lossy(args[i + 1u64].view_of()))
+            auth_pass = .Some(resp.bytes_to_str_lossy(args[i + 2u64].view_of()))
+            i = i + 3u64
+        } else if resp.bytes_eq_ascii_ci(tok, "KEYS") {
+            i = i + 1u64
+            while i < args.len() {
+                if keys.len() >= 10_000u64 {
+                    resp.encode_error(mut slots[sidx].tx, "ERR MIGRATE KEYS limit exceeded")
+                    return
+                }
+                keys.push(args[i].clone())
+                i = i + 1u64
+            }
+        } else {
+            resp.encode_error(mut slots[sidx].tx, "ERR syntax error")
+            return
+        }
+    }
+    let db = slots[sidx].session.db
+    let cmds: Vec<Vec<std.bytes.Bytes>> = []
+    let present_keys: Vec<std.bytes.Bytes> = []
+    if auth_pass is .Some(pw) {
+        if auth_user is .Some(u) {
+            cmds.push(make_str_cmd(["AUTH", u, pw]))
+        } else {
+            cmds.push(make_str_cmd(["AUTH", pw]))
+        }
+    }
+    cmds.push(make_str_cmd(["SELECT", "${dst_db}"]))
+    let prefix_count = cmds.len()
+
+    for kb in keys {
+        match st.export_key(db, store.Key.from_slice(kb.view_of()), now_ms) {
+            .Some(ent) => {
+                let pttl_ms: i64 = match ent.expire_at_ms {
+                    .Some(exp) => if exp > now_ms { exp - now_ms } else { 1i64 }
+                    .None => 0i64
+                }
+                let dumped = persist.dump_encode(ent)
+                let rc: Vec<std.bytes.Bytes> = [
+                    resp.bytes_from_str("RESTORE"),
+                    kb.clone(),
+                    resp.bytes_from_str("${pttl_ms}"),
+                    move dumped,
+                ]
+                if replace_mode {
+                    rc.push(resp.bytes_from_str("REPLACE"))
+                }
+                cmds.push(move rc)
+                present_keys.push(kb.clone())
+            }
+            .None => {}
+        }
+    }
+    if present_keys.len() == 0u64 {
+        resp.encode_simple(mut slots[sidx].tx, "NOKEY")
+        return
+    }
+    match remote_send_recv_resp_cmds(host, port_i.to_u16(), opts.tls_replication, opts.tls_ca_cert_file, cmds.view_of(), timeout_ms, now_ms) {
+        .Err(emsg) => {
+            resp.encode_error(mut slots[sidx].tx, emsg)
+        }
+        .Ok(replies) => {
+            for ri in 0u64..replies.len() {
+                let r = replies[ri].view_of()
+                if r.len() == 0u64 || r[0] == 45u8 {
+                    let detail = if r.len() > 1u64 {
+                        std.text.from_utf8_lossy(r[1u64..r.len()])
+                    } else {
+                        "ERR Target instance replied with error"
+                    }
+                    let _ = prefix_count
+                    resp.encode_error(mut slots[sidx].tx, detail)
+                    return
+                }
+            }
+            if !copy_mode {
+                let del_args: Vec<std.bytes.Bytes> = [resp.bytes_from_str("DEL")]
+                for pk in present_keys {
+                    let _ = st.del_key(db, store.Key.from_slice(pk.view_of()), now_ms)
+                    del_args.push(pk.clone())
+                }
+                if aof.enabled {
+                    aof.append_cmd(db, del_args.view_of(), now_ms)
+                }
+                repl_propagate_cmd(mut primary, mut slots, mut poller, db, del_args.view_of())
+            }
+            resp.encode_ok(mut slots[sidx].tx)
+        }
+    }
+}

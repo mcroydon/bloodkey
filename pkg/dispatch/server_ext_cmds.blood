@@ -61,12 +61,27 @@ priv fn handle_move(
     resp.encode_int(mut out, if moved { 1i64 } else { 0i64 })
 }
 
-priv fn handle_role(args: [std.bytes.Bytes], mut out: std.bytes.Bytes) {
+priv fn handle_role(opts: RuntimeOptions, args: [std.bytes.Bytes], mut out: std.bytes.Bytes) {
     if args.len() != 1u64 { err_arity(mut out, "role"); return }
-    resp.encode_array_header(mut out, 3u64)
-    resp.encode_bulk_str(mut out, "master")
-    resp.encode_int(mut out, 0i64)
-    resp.encode_array_header(mut out, 0u64)
+    if opts.repl_is_replica {
+        resp.encode_array_header(mut out, 5u64)
+        resp.encode_bulk_str(mut out, "slave")
+        resp.encode_bulk_str(mut out, opts.repl_master_host)
+        resp.encode_int(mut out, opts.repl_master_port.to_i64())
+        resp.encode_bulk_str(mut out, opts.repl_role_state)
+        resp.encode_int(mut out, opts.repl_offset)
+    } else {
+        resp.encode_array_header(mut out, 3u64)
+        resp.encode_bulk_str(mut out, "master")
+        resp.encode_int(mut out, opts.repl_offset)
+        resp.encode_array_header(mut out, opts.repl_replicas.len())
+        for r in opts.repl_replicas {
+            resp.encode_array_header(mut out, 3u64)
+            resp.encode_bulk_str(mut out, r.ip)
+            resp.encode_bulk_str(mut out, "${r.port}")
+            resp.encode_bulk_str(mut out, "${r.offset}")
+        }
+    }
 }
 
 priv fn handle_wait(args: [std.bytes.Bytes], mut out: std.bytes.Bytes) {

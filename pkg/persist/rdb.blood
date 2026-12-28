@@ -1,6 +1,8 @@
 /// Valkey-compatible RDB v11 binary encoder/decoder and `DUMP`/`RESTORE` serializer.
 namespace persist
 
+priv const RDB_OP_FREQ: u8 = 248u8       // 0xF8
+priv const RDB_OP_IDLE: u8 = 249u8       // 0xF9
 priv const RDB_OP_AUX: u8 = 250u8        // 0xFA
 priv const RDB_OP_RESIZEDB: u8 = 251u8   // 0xFB
 priv const RDB_OP_EXPIRE_MS: u8 = 252u8  // 0xFC
@@ -13,6 +15,11 @@ priv const RDB_TYPE_LIST: u8 = 1u8
 priv const RDB_TYPE_SET: u8 = 2u8
 priv const RDB_TYPE_HASH: u8 = 4u8
 priv const RDB_TYPE_ZSET_2: u8 = 5u8
+priv const RDB_TYPE_SET_INTSET: u8 = 11u8
+priv const RDB_TYPE_HASH_LISTPACK: u8 = 16u8
+priv const RDB_TYPE_ZSET_LISTPACK: u8 = 17u8
+priv const RDB_TYPE_LIST_QUICKLIST_2: u8 = 18u8
+priv const RDB_TYPE_SET_LISTPACK: u8 = 20u8
 priv const RDB_TYPE_STREAM_BK: u8 = 21u8
 
 priv const RDB_VERSION_U16: u16 = 11u16
@@ -105,9 +112,146 @@ priv fn rdb_read_string(buf: [u8], mut pos: u64) -> Option<std.bytes.Bytes> {
         let out = std.bytes.Bytes.new()
         out.push_i64(iv)
         .Some(move out)
+    } else if val == 3u64 {
+        // LZF-compressed string (Valkey RDB_ENC_LZF)
+        let .Some((ce, clen)) = rdb_read_len(buf, mut pos) else { return .None }
+        let .Some((ue, ulen)) = rdb_read_len(buf, mut pos) else { return .None }
+        if ce || ue || pos > buf.len() || clen > buf.len() - pos || ulen > 134_217_728u64 { return .None }
+        let comp = buf[pos..(pos + clen)]
+        pos = pos + clen
+        let out = std.bytes.Bytes.with_capacity(ulen)
+        let ip: u64 = 0u64
+        while ip < comp.len() {
+            let ctrl = comp[ip].to_u64()
+            ip = ip + 1u64
+            if ctrl < 32u64 {
+                let lit = ctrl + 1u64
+                if ip + lit > comp.len() || out.len() + lit > ulen { return .None }
+                out.push_bytes(comp[ip..(ip + lit)])
+                ip = ip + lit
+            } else {
+                let len = ctrl >> 5u64
+                if ip >= comp.len() { return .None }
+                let ref_off = ((ctrl & 31u64) << 8u64) + comp[ip].to_u64() + 1u64
+                ip = ip + 1u64
+                if len == 7u64 {
+                    if ip >= comp.len() { return .None }
+                    len = len + comp[ip].to_u64()
+                    ip = ip + 1u64
+                }
+                len = len + 2u64
+                if ref_off > out.len() || out.len() + len > ulen { return .None }
+                let src_idx = out.len() - ref_off
+                for k in 0u64..len {
+                    let b = out.view_of()[src_idx + k]
+                    out.push_byte(b)
+                }
+            }
+        }
+        .Some(move out)
     } else {
         .None
     }
+}
+
+/// Decode all entries from a Valkey Listpack binary blob (used by Hash/Set/ZSet/Quicklist2 RDB types).
+priv fn lp_decode_entries(lp: [u8]) -> Option<Vec<std.bytes.Bytes>> {
+    // Listpack header: 4-byte total-bytes LE + 2-byte num-elements LE, terminated by 0xFF
+    if lp.len() < 7u64 { return .None }
+    let out: Vec<std.bytes.Bytes> = []
+    let p: u64 = 6u64
+    while p < lp.len() {
+        let b0 = lp[p]
+        if b0 == 255u8 { break }
+        if (b0 & 128u8) == 0u8 {
+            // 7-bit unsigned int: 0xxxxxxx
+            let item = std.bytes.Bytes.new()
+            item.push_i64((b0 & 127u8).to_i64())
+            out.push(move item)
+            p = p + 1u64
+        } else if (b0 & 192u8) == 128u8 {
+            // 6-bit string: 10xxxxxx + data
+            let slen = (b0 & 63u8).to_u64()
+            p = p + 1u64
+            if p + slen > lp.len() { return .None }
+            let item = std.bytes.Bytes.with_capacity(slen)
+            item.push_bytes(lp[p..(p + slen)])
+            out.push(move item)
+            p = p + slen
+        } else if (b0 & 224u8) == 192u8 {
+            // 13-bit signed int: 110xxxxx yyyyyyyy
+            if p + 2u64 > lp.len() { return .None }
+            let raw = (((b0 & 31u8).to_u64()) << 8u64) | lp[p + 1u64].to_u64()
+            let iv: i64 = if raw >= 4096u64 { raw.to_i64() - 8192i64 } else { raw.to_i64() }
+            let item = std.bytes.Bytes.new()
+            item.push_i64(iv)
+            out.push(move item)
+            p = p + 2u64
+        } else if (b0 & 240u8) == 224u8 {
+            // 12-bit string: 1110xxxx yyyyyyyy + data
+            if p + 2u64 > lp.len() { return .None }
+            let slen = (((b0 & 15u8).to_u64()) << 8u64) | lp[p + 1u64].to_u64()
+            p = p + 2u64
+            if p + slen > lp.len() { return .None }
+            let item = std.bytes.Bytes.with_capacity(slen)
+            item.push_bytes(lp[p..(p + slen)])
+            out.push(move item)
+            p = p + slen
+        } else if b0 == 240u8 {
+            // 32-bit string: 0xF0 + u32 LE len + data
+            let .Some(slen32) = read_u32_le(lp, p + 1u64) else { return .None }
+            p = p + 5u64
+            let slen = slen32.to_u64()
+            if p + slen > lp.len() { return .None }
+            let item = std.bytes.Bytes.with_capacity(slen)
+            item.push_bytes(lp[p..(p + slen)])
+            out.push(move item)
+            p = p + slen
+        } else if b0 == 241u8 {
+            // 16-bit signed int LE
+            let .Some(raw) = read_u16_le(lp, p + 1u64) else { return .None }
+            let iv: i64 = if raw >= 32768u16 { raw.to_i64() - 65536i64 } else { raw.to_i64() }
+            let item = std.bytes.Bytes.new()
+            item.push_i64(iv)
+            out.push(move item)
+            p = p + 3u64
+        } else if b0 == 242u8 {
+            // 24-bit signed int LE
+            if p + 4u64 > lp.len() { return .None }
+            let raw = lp[p + 1u64].to_u64() | (lp[p + 2u64].to_u64() << 8u64) | (lp[p + 3u64].to_u64() << 16u64)
+            let iv: i64 = if raw >= 8_388_608u64 { raw.to_i64() - 16_777_216i64 } else { raw.to_i64() }
+            let item = std.bytes.Bytes.new()
+            item.push_i64(iv)
+            out.push(move item)
+            p = p + 4u64
+        } else if b0 == 243u8 {
+            // 32-bit signed int LE
+            let .Some(raw) = read_u32_le(lp, p + 1u64) else { return .None }
+            let iv: i64 = if raw >= 2_147_483_648u32 { raw.to_i64() - 4_294_967_296i64 } else { raw.to_i64() }
+            let item = std.bytes.Bytes.new()
+            item.push_i64(iv)
+            out.push(move item)
+            p = p + 5u64
+        } else if b0 == 244u8 {
+            // 64-bit signed int LE
+            let .Some(raw) = read_u64_le(lp, p + 1u64) else { return .None }
+            let item = std.bytes.Bytes.new()
+            item.push_i64(raw.to_i64())
+            out.push(move item)
+            p = p + 9u64
+        } else {
+            return .None
+        }
+        // Skip variable-length backlen (1..5 bytes; ends at first byte with MSB == 0)
+        let back_cnt: u64 = 0u64
+        while p < lp.len() && back_cnt < 5u64 {
+            let bb = lp[p]
+            p = p + 1u64
+            back_cnt = back_cnt + 1u64
+            if (bb & 128u8) == 0u8 { break }
+        }
+    }
+    .Some(move out)
 }
 
 priv fn rdb_encode_payload(mut out: std.bytes.Bytes, payload: store.SnapshotPayload) {
@@ -207,6 +351,75 @@ priv fn rdb_decode_payload(buf: [u8], mut pos: u64, type_byte: u8) -> Option<sto
             items.push((move m, f64.from_bits(bits)))
         }
         .Some(.ZSet { items: move items })
+    } else if type_byte == RDB_TYPE_SET_INTSET {
+        let .Some(raw) = rdb_read_string(buf, mut pos) else { return .None }
+        let iv = raw.view_of()
+        if iv.len() < 8u64 { return .None }
+        let .Some(enc) = read_u32_le(iv, 0u64) else { return .None }
+        let .Some(cnt) = read_u32_le(iv, 4u64) else { return .None }
+        if enc != 2u32 && enc != 4u32 && enc != 8u32 { return .None }
+        let stride = enc.to_u64()
+        if 8u64 + cnt.to_u64() * stride > iv.len() { return .None }
+        let members = Vec.with_capacity<std.bytes.Bytes>(cnt.to_u64())
+        for i in 0u64..cnt.to_u64() {
+            let off = 8u64 + i * stride
+            let num: i64 = if enc == 2u32 {
+                let r = read_u16_le(iv, off) ?? 0u16
+                if r >= 32768u16 { r.to_i64() - 65536i64 } else { r.to_i64() }
+            } else if enc == 4u32 {
+                let r = read_u32_le(iv, off) ?? 0u32
+                if r >= 2_147_483_648u32 { r.to_i64() - 4_294_967_296i64 } else { r.to_i64() }
+            } else {
+                (read_u64_le(iv, off) ?? 0u64).to_i64()
+            }
+            let mb = std.bytes.Bytes.new()
+            mb.push_i64(num)
+            members.push(move mb)
+        }
+        .Some(.Set { members: move members })
+    } else if type_byte == RDB_TYPE_HASH_LISTPACK {
+        let .Some(raw) = rdb_read_string(buf, mut pos) else { return .None }
+        let .Some(elems) = lp_decode_entries(raw.view_of()) else { return .None }
+        let entries = Vec.with_capacity<(std.bytes.Bytes, std.bytes.Bytes, Option<i64>)>(elems.len() / 2u64)
+        let i: u64 = 0u64
+        while i + 1u64 < elems.len() {
+            entries.push((elems[i].clone(), elems[i + 1u64].clone(), .None))
+            i = i + 2u64
+        }
+        .Some(.Hash { entries: move entries })
+    } else if type_byte == RDB_TYPE_ZSET_LISTPACK {
+        let .Some(raw) = rdb_read_string(buf, mut pos) else { return .None }
+        let .Some(elems) = lp_decode_entries(raw.view_of()) else { return .None }
+        let items = Vec.with_capacity<(std.bytes.Bytes, f64)>(elems.len() / 2u64)
+        let i: u64 = 0u64
+        while i + 1u64 < elems.len() {
+            let sc = resp.parse_f64_valkey(elems[i + 1u64].view_of()) ?? 0.0
+            items.push((elems[i].clone(), sc))
+            i = i + 2u64
+        }
+        .Some(.ZSet { items: move items })
+    } else if type_byte == RDB_TYPE_SET_LISTPACK {
+        let .Some(raw) = rdb_read_string(buf, mut pos) else { return .None }
+        let .Some(elems) = lp_decode_entries(raw.view_of()) else { return .None }
+        .Some(.Set { members: move elems })
+    } else if type_byte == RDB_TYPE_LIST_QUICKLIST_2 {
+        let .Some((is_enc, cnt)) = rdb_read_len(buf, mut pos) else { return .None }
+        if is_enc { return .None }
+        let items: Vec<std.bytes.Bytes> = []
+        for _ in 0u64..cnt {
+            let .Some((ce, container)) = rdb_read_len(buf, mut pos) else { return .None }
+            if ce { return .None }
+            let .Some(node_raw) = rdb_read_string(buf, mut pos) else { return .None }
+            if container == 1u64 {
+                items.push(move node_raw)
+            } else if container == 2u64 {
+                let .Some(elems) = lp_decode_entries(node_raw.view_of()) else { return .None }
+                for el in elems { items.push(el.clone()) }
+            } else {
+                return .None
+            }
+        }
+        .Some(.List { items: move items })
     } else if type_byte == RDB_TYPE_STREAM_BK {
         let .Some(lms) = read_u64_le(buf, pos) else { return .None }
         pos = pos + 8u64
@@ -357,6 +570,11 @@ pub fn decode_rdb(mut st: store.Store, data: [u8], now_ms: i64) -> Result<(), st
         pos = pos + 1u64
         if op == RDB_OP_EOF {
             break
+        } else if op == RDB_OP_FREQ {
+            if pos >= body_len { return .Err("corrupt RDB FREQ") }
+            pos = pos + 1u64
+        } else if op == RDB_OP_IDLE {
+            let .Some(_) = rdb_read_len(data, mut pos) else { return .Err("corrupt RDB IDLE") }
         } else if op == RDB_OP_AUX {
             let .Some(_) = rdb_read_string(data, mut pos) else { return .Err("corrupt RDB AUX key") }
             let .Some(_) = rdb_read_string(data, mut pos) else { return .Err("corrupt RDB AUX val") }

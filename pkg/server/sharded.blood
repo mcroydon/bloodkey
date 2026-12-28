@@ -668,6 +668,12 @@ priv fn run_shard_worker(
                         blocked: .None
                         last_active_ms: now_ms
                         closing: false
+                        is_replica: false
+                        replica_online: false
+                        replica_port: 0u16
+                        replica_ip: "127.0.0.1"
+                        replica_ack_offset: 0i64
+                        replica_last_ack_ms: 0i64
                     }
                     let sidx: u64 = if free_slots.len() > 0u64 {
                         let fi = free_slots.pop() ?? 0u64
@@ -923,7 +929,12 @@ pub fn serve_sharded_bounded(
             let build_err: Option<Error> = .None
             for _ in 0u64..worker_count {
                 let res: Result<tls.TlsServer, Error> = try {
-                    .Ok(build_tls_server_from_pem(cp.view_of(), kp.view_of())?)
+                    .Ok(build_tls_server_from_pem_opts(
+                        cp.view_of(),
+                        kp.view_of(),
+                        initial_config.tls_ciphersuites,
+                        initial_config.tls_alpn,
+                    )?)
                 } catch {
                     e => .Err(e)
                 }

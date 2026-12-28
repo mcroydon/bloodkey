@@ -41,6 +41,11 @@
 - Adversarial security hardening (**48/48** security probes: pre-handshake 256 KB TLS cap, 64-record per-wake decrypt budget, in-loop amplification caps, structural plaintext-leak guard, `FUNCTION LOAD` duplicate/>256 caps, atomic `FUNCTION RESTORE FLUSH`).
 - Zero-alloc `Map.find` + `with_value_mut` large-hash `HSET`/`HGET` (**+36%** to **2.95M ops/sec**) and `ZADD` (**5.00M ops/sec**).
 
-## v0.7.x+ — Distributed HA & Cluster
-- Replication (`REPLICAOF`/`SLAVEOF`, `PSYNC`/`SYNC`, `REPLCONF`, `FAILOVER`, `MIGRATE`)
-- Valkey Cluster slot routing (`CLUSTER`, `ASKING`, `READONLY`, `READWRITE`, `RESTORE-ASKING`)
+## v0.7.0 — Multi-Node Replication, FAILOVER, MIGRATE, TLS 1.3 Replication & Multi-Node TUI ✅ (Current)
+- Full Primary ↔ Replica replication (`REPLICAOF`/`SLAVEOF`, `PSYNC`/`SYNC`, `REPLCONF`, circular backlog partial resync, `replid2` promotion, real blocking `WAIT`, live `ROLE` & `INFO replication`, `READONLY`/`READWRITE`)
+- Coordinated `FAILOVER`, live `MIGRATE` (`COPY`/`REPLACE`/`AUTH`/`KEYS`), and pure-Blood **TLS 1.3 encrypted replication** (`--tls-replication`, `--tls-ca-cert-file`, `--tls-ciphersuites`, `--tls-alpn`)
+- Bidirectional live replication interop with real `valkey-server 8.1.0` (LZF/Intset/Listpack/Quicklist2 RDB v11/v12 decode)
+- Multi-node `TOPOLOGY` panel in `bloodkey --tui` and live multi-node CI test suite (`tools/conformance/multinode_suite.py`)
+
+## v0.8.0 — Valkey Cluster (Next)
+- Valkey Cluster 16,384 hash-slot routing (`CLUSTER`, `ASKING`, `RESTORE-ASKING`, `MOVED`/`ASK`, `CROSSSLOT`, gossip heartbeats, automatic replica election, and 6-node `ValkeyCluster` suite)

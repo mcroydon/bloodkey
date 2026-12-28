@@ -303,6 +303,9 @@ priv fn handle_config(mut opts: RuntimeOptions, args: [std.bytes.Bytes], mut out
             ("appendfsync", opts.appendfsync.clone())
             ("maxmemory", "${opts.maxmemory}")
             ("maxmemory-policy", opts.maxmemory_policy.clone())
+            ("replica-read-only", if opts.repl_read_only { "yes" } else { "no" })
+            ("repl-backlog-size", "${opts.repl_backlog_size}")
+            ("tls-replication", if opts.tls_replication { "yes" } else { "no" })
         ]
         let compat_keys: [str; 17] = [
             "save", "appendonly", "activerehashing",
@@ -422,6 +425,28 @@ priv fn handle_config(mut opts: RuntimeOptions, args: [std.bytes.Bytes], mut out
                     return
                 }
                 opts.appendfsync = fs
+            } else if resp.bytes_eq_ascii_ci(k, "replica-read-only") || resp.bytes_eq_ascii_ci(k, "slave-read-only") {
+                if resp.bytes_eq_ascii_ci(v, "yes") || resp.bytes_eq_ascii_ci(v, "true") || resp.bytes_eq_ascii_ci(v, "1") {
+                    opts.repl_read_only = true
+                } else if resp.bytes_eq_ascii_ci(v, "no") || resp.bytes_eq_ascii_ci(v, "false") || resp.bytes_eq_ascii_ci(v, "0") {
+                    opts.repl_read_only = false
+                } else {
+                    resp.encode_error(mut out, "ERR Invalid argument for CONFIG SET 'replica-read-only'")
+                    return
+                }
+            } else if resp.bytes_eq_ascii_ci(k, "masterauth") {
+                let sv = resp.bytes_to_str_lossy(v)
+                if sv.len() == 0u64 { opts.repl_master_auth = .None } else { opts.repl_master_auth = .Some(sv) }
+            } else if resp.bytes_eq_ascii_ci(k, "repl-backlog-size") {
+                let .Some(sz) = resp.parse_i64_strict(v) else {
+                    resp.encode_error(mut out, "ERR Invalid argument for CONFIG SET 'repl-backlog-size'")
+                    return
+                }
+                if sz < 16_384i64 || sz > 134_217_728i64 {
+                    resp.encode_error(mut out, "ERR Invalid argument for CONFIG SET 'repl-backlog-size'")
+                    return
+                }
+                opts.repl_backlog_size = sz.to_u64()
             } else if is_compat_config_key(k) {
                 let kn = resp.bytes_to_str_lossy(k)
                 // Normalize ASCII lowercase
@@ -475,6 +500,38 @@ priv fn handle_info(mut st: store.Store, opts: RuntimeOptions, mut out: std.byte
     body.push_str("evicted_keys:${st.evicted_keys}\r\n")
     body.push_str("keyspace_hits:${st.keyspace_hits}\r\n")
     body.push_str("keyspace_misses:${st.keyspace_misses}\r\n")
+    body.push_str("sync_full:${opts.repl_sync_full}\r\n")
+    body.push_str("sync_partial_ok:${opts.repl_sync_partial_ok}\r\n")
+    body.push_str("sync_partial_err:${opts.repl_sync_partial_err}\r\n")
+    body.push_str("\r\n# Replication\r\n")
+    if opts.repl_is_replica {
+        body.push_str("role:slave\r\n")
+        body.push_str("master_host:${opts.repl_master_host}\r\n")
+        body.push_str("master_port:${opts.repl_master_port}\r\n")
+        body.push_str("master_link_status:${opts.repl_link_status}\r\n")
+        body.push_str("master_replid:${opts.repl_id}\r\n")
+        body.push_str("master_replid2:${opts.repl_id2}\r\n")
+        body.push_str("master_repl_offset:${opts.repl_offset}\r\n")
+        body.push_str("second_repl_offset:${opts.repl_second_offset}\r\n")
+        body.push_str("slave_repl_offset:${opts.repl_offset}\r\n")
+        body.push_str("slave_read_only:${if opts.repl_read_only { 1u8 } else { 0u8 }}\r\n")
+        body.push_str("connected_slaves:${opts.repl_replicas.len()}\r\n")
+    } else {
+        body.push_str("role:master\r\n")
+        body.push_str("connected_slaves:${opts.repl_replicas.len()}\r\n")
+        for ri in 0u64..opts.repl_replicas.len() {
+            let r = opts.repl_replicas[ri]
+            body.push_str("slave${ri}:ip=${r.ip},port=${r.port},state=${r.state},offset=${r.offset},lag=${r.lag_sec}\r\n")
+        }
+        body.push_str("master_replid:${opts.repl_id}\r\n")
+        body.push_str("master_replid2:${opts.repl_id2}\r\n")
+        body.push_str("master_repl_offset:${opts.repl_offset}\r\n")
+        body.push_str("second_repl_offset:${opts.repl_second_offset}\r\n")
+        body.push_str("repl_backlog_active:${if opts.repl_backlog_active { 1u8 } else { 0u8 }}\r\n")
+        body.push_str("repl_backlog_size:${opts.repl_backlog_size}\r\n")
+        body.push_str("repl_backlog_first_byte_offset:${opts.repl_backlog_first_offset}\r\n")
+        body.push_str("repl_backlog_histlen:${opts.repl_backlog_histlen}\r\n")
+    }
     body.push_str("\r\n# Keyspace\r\n")
     for i in 0u64..st.dbs.len() {
         if st.dbs[i].live_count > 0u64 {

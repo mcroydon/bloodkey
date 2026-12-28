@@ -513,10 +513,11 @@ def run_probes(binary: str) -> int:
         # 14w. Protected TLS config keys rejected via CONFIG SET
         r_cfg_tls1 = send_raw(port, resp_cmd(b"CONFIG", b"SET", b"tls-key-file", b"/etc/passwd"))
         r_cfg_tls2 = send_raw(port, resp_cmd(b"CONFIG", b"SET", b"tls-cert-file", b"/etc/passwd"))
+        r_cfg_tls3 = send_raw(port, resp_cmd(b"CONFIG", b"SET", b"tls-ca-cert-file", b"/etc/passwd"))
         check(
-            "CONFIG SET rejects tls-key-file and tls-cert-file",
-            r_cfg_tls1.startswith(b"-ERR") and r_cfg_tls2.startswith(b"-ERR"),
-            repr((r_cfg_tls1, r_cfg_tls2)),
+            "CONFIG SET rejects tls-key-file, tls-cert-file, and tls-ca-cert-file",
+            r_cfg_tls1.startswith(b"-ERR") and r_cfg_tls2.startswith(b"-ERR") and r_cfg_tls3.startswith(b"-ERR"),
+            repr((r_cfg_tls1, r_cfg_tls2, r_cfg_tls3)),
         )
 
         # 14x. FUNCTION LOAD duplicate fn / >256 fn flood & atomic FUNCTION RESTORE FLUSH
@@ -542,6 +543,53 @@ def run_probes(binary: str) -> int:
             "FUNCTION LOAD blocks duplicate/>256 fns & corrupt RESTORE FLUSH preserves existing libs",
             r_fdup.startswith(b"-ERR") and r_fflood.startswith(b"-ERR") and r_ftrunc.startswith(b"-ERR") and r_fstill == b":7\r\n",
             repr((r_fdup, r_fflood, r_ftrunc, r_fstill)),
+        )
+
+        # 14y. Replication security: REPLCONF ip-address CRLF/comma injection rejected
+        r_rc_inj1 = send_raw(port, resp_cmd(b"REPLCONF", b"ip-address", b"1.2.3.4\r\nrole:slave"))
+        r_rc_inj2 = send_raw(port, resp_cmd(b"REPLCONF", b"ip-address", b"1.2.3.4,port=9999"))
+        check(
+            "REPLCONF ip-address rejects CRLF and comma injection",
+            r_rc_inj1.startswith(b"-ERR") and r_rc_inj2.startswith(b"-ERR"),
+            repr((r_rc_inj1, r_rc_inj2)),
+        )
+
+        # 14z. Replication admin ACL gate: non-admin user blocked from REPLICAOF, PSYNC, FAILOVER
+        with socket.create_connection(("127.0.0.1", auth_port), timeout=2.0) as s_ra:
+            s_ra.sendall(
+                resp_cmd(b"AUTH", b"hunter2")
+                + resp_cmd(b"ACL", b"SETUSER", b"repl_low", b"on", b">lowpw", b"~*", b"+@read", b"+@write", b"-@admin")
+                + resp_cmd(b"AUTH", b"repl_low", b"lowpw")
+                + resp_cmd(b"REPLICAOF", b"127.0.0.1", b"6379")
+                + resp_cmd(b"PSYNC", b"?", b"-1")
+                + resp_cmd(b"FAILOVER")
+            )
+            r_ra = b""
+            s_ra.settimeout(0.5)
+            try:
+                while True:
+                    ch = s_ra.recv(4096)
+                    if not ch:
+                        break
+                    r_ra += ch
+                    if r_ra.count(b"NOPERM") >= 3:
+                        break
+            except OSError:
+                pass
+        check(
+            "Non-admin ACL user blocked from REPLICAOF, PSYNC, and FAILOVER",
+            r_ra.count(b"-NOPERM") >= 3,
+            repr(r_ra),
+        )
+
+        # 14aa. FAILOVER & REPLICAOF malformed inputs rejected cleanly
+        r_fo1 = send_raw(port, resp_cmd(b"FAILOVER"))
+        r_fo2 = send_raw(port, resp_cmd(b"FAILOVER", b"ABORT"))
+        r_fo3 = send_raw(port, resp_cmd(b"REPLICAOF", b"bad\r\nhost", b"6379"))
+        check(
+            "FAILOVER/REPLICAOF reject no-replicas, no-op ABORT, and CRLF hosts cleanly",
+            r_fo1.startswith(b"-ERR") and r_fo2.startswith(b"-ERR") and r_fo3.startswith(b"-ERR"),
+            repr((r_fo1, r_fo2, r_fo3)),
         )
 
         # 15. Process health check (zero traps)
