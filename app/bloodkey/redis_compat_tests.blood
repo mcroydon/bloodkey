@@ -516,6 +516,7 @@ test "pkg/redis TLS 1.3 (rediss:// VerifyFull + custom CA roots, RESP2 + RESP3)"
         let srv_key = "${dir}/srv.key"
         let srv_csr = "${dir}/srv.csr"
         let srv_crt = "${dir}/srv.crt"
+        let ca_cnf = "${dir}/ca.cnf"
         let ext_cnf = "${dir}/ext.cnf"
         let srl_path = "${dir}/ca.srl"
         defer {
@@ -524,10 +525,16 @@ test "pkg/redis TLS 1.3 (rediss:// VerifyFull + custom CA roots, RESP2 + RESP3)"
             let _ = try { std.sys.Fs.remove(srv_key)?; true } catch { std.sys.IoError { .. } => false }
             let _ = try { std.sys.Fs.remove(srv_csr)?; true } catch { std.sys.IoError { .. } => false }
             let _ = try { std.sys.Fs.remove(srv_crt)?; true } catch { std.sys.IoError { .. } => false }
+            let _ = try { std.sys.Fs.remove(ca_cnf)?; true } catch { std.sys.IoError { .. } => false }
             let _ = try { std.sys.Fs.remove(ext_cnf)?; true } catch { std.sys.IoError { .. } => false }
             let _ = try { std.sys.Fs.remove(srl_path)?; true } catch { std.sys.IoError { .. } => false }
             let _ = try { std.sys.Fs.remove(dir)?; true } catch { std.sys.IoError { .. } => false }
         }
+
+        let ca_cnf_str = "[req]\ndistinguished_name=dn\nx509_extensions=v3_ca\nprompt=no\n[dn]\nCN=bloodkey-test-ca\n[v3_ca]\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\nsubjectKeyIdentifier=hash\n"
+        let ca_cnf_vec: Vec<u8> = Vec.with_capacity(ca_cnf_str.len())
+        for bi in 0u64..ca_cnf_str.len() { ca_cnf_vec.push(ca_cnf_str.byte(bi)) }
+        std.sys.Fs.write(ca_cnf, ca_cnf_vec)?
 
         let ext_str = "basicConstraints=CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid,issuer\nsubjectAltName=DNS:localhost,IP:127.0.0.1\n"
         let ext_vec: Vec<u8> = Vec.with_capacity(ext_str.len())
@@ -538,16 +545,14 @@ test "pkg/redis TLS 1.3 (rediss:// VerifyFull + custom CA roots, RESP2 + RESP3)"
             "-pkeyopt", "ec_paramgen_curve:prime256v1",
             "-pkeyopt", "ec_param_enc:named_curve",
             "-sha256", "-nodes", "-keyout", ca_key.clone(), "-out", ca_crt.clone(), "-days", "2",
-            "-subj", "/CN=bloodkey-test-ca",
-            "-addext", "basicConstraints=critical,CA:TRUE",
-            "-addext", "keyUsage=critical,keyCertSign,cRLSign",
-            "-addext", "subjectKeyIdentifier=hash",
+            "-config", ca_cnf.clone(),
         ])?
         run_openssl([
             "req", "-newkey", "ec",
             "-pkeyopt", "ec_paramgen_curve:prime256v1",
             "-pkeyopt", "ec_param_enc:named_curve",
-            "-sha256", "-nodes", "-keyout", srv_key.clone(), "-out", srv_csr.clone(), "-subj", "/CN=localhost",
+            "-sha256", "-nodes", "-keyout", srv_key.clone(), "-out", srv_csr.clone(),
+            "-config", ca_cnf.clone(), "-subj", "/CN=localhost",
         ])?
         run_openssl([
             "x509", "-req", "-sha256", "-in", srv_csr.clone(), "-CA", ca_crt.clone(), "-CAkey", ca_key.clone(),

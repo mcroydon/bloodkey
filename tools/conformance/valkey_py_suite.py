@@ -606,7 +606,21 @@ def make_ephemeral_tls_certs(tmpdir: str) -> tuple[str, str, str]:
     srv_key = os.path.join(tmpdir, "srv.key")
     srv_csr = os.path.join(tmpdir, "srv.csr")
     srv_crt = os.path.join(tmpdir, "srv.crt")
+    ca_cfg = os.path.join(tmpdir, "ca.cnf")
     ext_cfg = os.path.join(tmpdir, "ext.cnf")
+    with open(ca_cfg, "w", encoding="utf-8") as f:
+        f.write(
+            "[req]\n"
+            "distinguished_name=dn\n"
+            "x509_extensions=v3_ca\n"
+            "prompt=no\n"
+            "[dn]\n"
+            "CN=bloodkey-test-ca\n"
+            "[v3_ca]\n"
+            "basicConstraints=critical,CA:TRUE\n"
+            "keyUsage=critical,keyCertSign,cRLSign\n"
+            "subjectKeyIdentifier=hash\n"
+        )
     with open(ext_cfg, "w", encoding="utf-8") as f:
         f.write(
             "basicConstraints=CA:FALSE\n"
@@ -622,10 +636,7 @@ def make_ephemeral_tls_certs(tmpdir: str) -> tuple[str, str, str]:
             "-pkeyopt", "ec_paramgen_curve:prime256v1",
             "-pkeyopt", "ec_param_enc:named_curve",
             "-sha256", "-nodes", "-keyout", ca_key, "-out", ca_crt, "-days", "2",
-            "-subj", "/CN=bloodkey-test-ca",
-            "-addext", "basicConstraints=critical,CA:TRUE",
-            "-addext", "keyUsage=critical,keyCertSign,cRLSign",
-            "-addext", "subjectKeyIdentifier=hash",
+            "-config", ca_cfg,
         ],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
@@ -635,7 +646,7 @@ def make_ephemeral_tls_certs(tmpdir: str) -> tuple[str, str, str]:
             "-pkeyopt", "ec_paramgen_curve:prime256v1",
             "-pkeyopt", "ec_param_enc:named_curve",
             "-sha256", "-nodes", "-keyout", srv_key, "-out", srv_csr,
-            "-subj", "/CN=localhost",
+            "-config", ca_cfg, "-subj", "/CN=localhost",
         ],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )

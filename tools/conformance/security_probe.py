@@ -380,7 +380,21 @@ def run_probes(binary: str) -> int:
             srv_key = os.path.join(tls_dir, "srv.key")
             srv_csr = os.path.join(tls_dir, "srv.csr")
             srv_crt = os.path.join(tls_dir, "srv.crt")
+            ca_cnf = os.path.join(tls_dir, "ca.cnf")
             ext_cnf = os.path.join(tls_dir, "ext.cnf")
+            with open(ca_cnf, "w", encoding="utf-8") as cf:
+                cf.write(
+                    "[req]\n"
+                    "distinguished_name=dn\n"
+                    "x509_extensions=v3_ca\n"
+                    "prompt=no\n"
+                    "[dn]\n"
+                    "CN=bk-sec-ca\n"
+                    "[v3_ca]\n"
+                    "basicConstraints=critical,CA:TRUE\n"
+                    "keyUsage=critical,keyCertSign,cRLSign\n"
+                    "subjectKeyIdentifier=hash\n"
+                )
             with open(ext_cnf, "w", encoding="utf-8") as ef:
                 ef.write(
                     "basicConstraints=CA:FALSE\n"
@@ -394,17 +408,16 @@ def run_probes(binary: str) -> int:
                 ["openssl", "req", "-x509", "-newkey", "ec",
                  "-pkeyopt", "ec_paramgen_curve:prime256v1",
                  "-pkeyopt", "ec_param_enc:named_curve",
-                 "-sha256", "-nodes", "-keyout", ca_key, "-out", ca_crt, "-days", "2", "-subj", "/CN=bk-sec-ca",
-                 "-addext", "basicConstraints=critical,CA:TRUE",
-                 "-addext", "keyUsage=critical,keyCertSign,cRLSign",
-                 "-addext", "subjectKeyIdentifier=hash"],
+                 "-sha256", "-nodes", "-keyout", ca_key, "-out", ca_crt, "-days", "2",
+                 "-config", ca_cnf],
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
             subprocess.check_call(
                 ["openssl", "req", "-newkey", "ec",
                  "-pkeyopt", "ec_paramgen_curve:prime256v1",
                  "-pkeyopt", "ec_param_enc:named_curve",
-                 "-sha256", "-nodes", "-keyout", srv_key, "-out", srv_csr, "-subj", "/CN=localhost"],
+                 "-sha256", "-nodes", "-keyout", srv_key, "-out", srv_csr,
+                 "-config", ca_cnf, "-subj", "/CN=localhost"],
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
             subprocess.check_call(
