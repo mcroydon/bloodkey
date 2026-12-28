@@ -1,0 +1,428 @@
+/// End-to-end compatibility tests verifying Blood's built-in `pkg/redis` client
+/// (`redis.Client`, `redis.Pipeline`, `redis.RespTape`, Pub/Sub, Transactions, AUTH/ACL)
+/// against a live `bloodkey` server in both RESP2 and RESP3 modes.
+namespace bloodkey
+
+priv fn wait_bound_port(port_ready: std.sync.Atomic<u64>) -> u16 needs { std.sys.Clock } {
+    for _ in 0u32..500u32 {
+        let p = port_ready.load(.Acquire)
+        if p > 0u64 { return p.to_u16() }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    0u16
+}
+
+priv fn shutdown_server(port: u16, password: str) needs {
+    std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots
+} {
+    let cfg = redis.Config {
+        host: "127.0.0.1"
+        port
+        password: password.clone()
+        protocol: .Resp2
+        connect_timeout_ms: 2_000u64
+        read_timeout_ms: 2_000u64
+    }
+    let res: Result<(), redis.Error> = try {
+        let c = redis.Client.connect(cfg)?
+        let inner: Result<(), redis.Error> = try {
+            let _ = c.cmd_strs(["SHUTDOWN", "NOSAVE"])?
+            .Ok(())
+        } catch {
+            e => .Err(e)
+        }
+        let _ = inner
+        c.close()
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    let _ = res
+}
+
+priv fn run_typed_suite(port: u16, proto: redis.Protocol) needs {
+    std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots
+} fails { redis.Error } {
+    let cfg = redis.Config {
+        host: "127.0.0.1"
+        port
+        db: 1u32
+        protocol: proto
+        client_name: "pkg-redis-test"
+        connect_timeout_ms: 3_000u64
+        read_timeout_ms: 3_000u64
+        write_timeout_ms: 3_000u64
+    }
+    let c = redis.Client.connect(cfg)?
+    defer c.close()
+
+    assert c.protocol() == proto
+    if proto is .Resp3 {
+        assert c.server_version() == dispatch.VALKEY_COMPAT_VERSION
+        assert c.client_id() > 0i64
+    }
+
+    // Connection & DB
+    assert c.ping()? == "PONG"
+    assert c.ping_msg("blood")? == "blood"
+    assert c.echo("hello-bloodkey")? == "hello-bloodkey"
+    c.flushdb()?
+    assert c.dbsize()? == 0i64
+
+    // Strings, binary payloads, SetOptions, counters, MSET/MGET
+    c.set("s:k1", "val1")?
+    assert c.get_str("s:k1")? == .Some("val1")
+    assert c.get_str("s:missing")? is .None
+    let bin_val: [u8; 4] = [0u8, 13u8, 10u8, 255u8]
+    c.set_bytes("s:bin", bin_val)?
+    let got_bin = c.get("s:bin")?
+    assert got_bin is .Some(_)
+    if got_bin is .Some(bv) {
+        assert bv.len() == 4u64 && bv[0] == 0u8 && bv[3] == 255u8
+    }
+    assert c.set_nx("s:nx", "first")?
+    assert !c.set_nx("s:nx", "second")?
+    c.set_ex("s:ex", "timed", 60u64)?
+    assert c.ttl("s:ex")? > 0i64
+    let prev = c.set_with("s:k1", "val2", redis.SetOptions { px_millis: .Some(60_000u64), get: true })?
+    assert prev.into_str()? == "val1"
+    assert c.pttl("s:k1")? > 0i64
+    assert c.getdel("s:k1")? == .Some("val2")
+    assert c.get_str("s:k1")? is .None
+    assert c.append("s:app", "ab")? == 2i64
+    assert c.append("s:app", "cd")? == 4i64
+    assert c.get_str("s:app")? == .Some("abcd")
+
+    assert c.incr("n:cnt")? == 1i64
+    assert c.incr_by("n:cnt", 9i64)? == 10i64
+    assert c.decr("n:cnt")? == 9i64
+    assert c.decr_by("n:cnt", 4i64)? == 5i64
+    assert c.get_i64("n:cnt")? == .Some(5i64)
+    let fl = c.incr_by_float("n:flt", 2.5)?
+    assert fl > 2.49 && fl < 2.51
+    let gfl = c.get_f64("n:flt")?
+    assert gfl is .Some(_)
+
+    c.mset([("m:a", "1"), ("m:b", "2")])?
+    let mg = c.mget_str(["m:a", "m:missing", "m:b"])?
+    assert mg.len() == 3u64
+    assert mg[0] == .Some("1")
+    assert mg[1] is .None
+    assert mg[2] == .Some("2")
+    let mgb = c.mget(["m:a"])?
+    assert mgb.len() == 1u64 && (mgb[0] is .Some(_))
+
+    // Keys, TTL, TYPE, SCAN
+    assert c.exists("m:a")?
+    assert c.key_type("m:a")? == "string"
+    assert c.expire("m:a", 120i64)?
+    assert c.ttl("m:a")? > 0i64
+    assert c.pexpire("m:a", 60_000i64)?
+    assert c.pttl("m:a")? > 0i64
+    assert c.persist("m:a")?
+    assert c.ttl("m:a")? == -1i64
+    assert c.del("m:a")? == 1i64
+    assert c.del_many(["m:b", "m:missing"])? == 1i64
+
+    c.set("sc:1", "a")?
+    c.set("sc:2", "b")?
+    let scan_res = c.scan(0u64, .Some("sc:*"), .Some(50u64))?
+    assert scan_res.cursor == 0u64
+    assert scan_res.keys.len() == 2u64
+
+    // Hashes (RESP3 Map vs RESP2 flat Array)
+    assert c.hset("h:1", "f1", "v1")? == 1i64
+    assert c.hset("h:1", "f2", "10")? == 1i64
+    assert c.hget_str("h:1", "f1")? == .Some("v1")
+    assert c.hget("h:1", "f1")? is .Some(_)
+    assert c.hlen("h:1")? == 2i64
+    assert c.hincrby("h:1", "f2", 5i64)? == 15i64
+    let hall = c.hgetall("h:1")?
+    assert hall.len() == 2u64
+    assert c.hdel("h:1", "f1")? == 1i64
+
+    // Lists
+    assert c.lpush("l:1", ["b", "a"])? == 2i64
+    assert c.rpush("l:1", ["c"])? == 3i64
+    assert c.llen("l:1")? == 3i64
+    let lr = c.lrange("l:1", 0i64, -1i64)?
+    assert lr.len() == 3u64 && lr[0] == "a" && lr[1] == "b" && lr[2] == "c"
+    assert c.lpop("l:1")? == .Some("a")
+    assert c.rpop("l:1")? == .Some("c")
+
+    // Sets (RESP3 Set vs RESP2 Array)
+    assert c.sadd("set:1", ["x", "y", "z"])? == 3i64
+    assert c.scard("set:1")? == 3i64
+    assert c.sismember("set:1", "y")?
+    assert !c.sismember("set:1", "nope")?
+    let sm = c.smembers("set:1")?
+    assert sm.len() == 3u64
+    assert c.srem("set:1", ["z"])? == 1i64
+
+    // Sorted Sets (RESP3 nested [member, score] vs RESP2 flat array)
+    assert c.zadd("z:1", 1.5, "alice")? == 1i64
+    assert c.zadd("z:1", 2.5, "bob")? == 1i64
+    assert c.zcard("z:1")? == 2i64
+    assert c.zscore("z:1", "alice")? == .Some(1.5)
+    assert c.zscore("z:1", "ghost")? is .None
+    let zr = c.zrange_with_scores("z:1", 0i64, -1i64)?
+    assert zr.len() == 2u64
+    assert zr[0].member == "alice" && zr[0].score == 1.5
+    assert zr[1].member == "bob" && zr[1].score == 2.5
+
+    // Transactions: MULTI/EXEC commit, WATCH abort -> .None, DISCARD
+    c.watch(["tx:k"])?
+    c.multi()?
+    let _ = c.cmd_strs(["SET", "tx:k", "committed"])?
+    let _ = c.cmd_strs(["GET", "tx:k"])?
+    let tx_ok = c.exec()?
+    assert tx_ok is .Some(_)
+    if tx_ok is .Some(items) {
+        assert items.len() == 2u64
+        assert items[1].clone().into_str()? == "committed"
+    }
+
+    // WATCH conflict aborts EXEC returning .None
+    let c2 = redis.Client.connect(redis.Config { host: "127.0.0.1", port, db: 1u32, protocol: proto, connect_timeout_ms: 3_000u64, read_timeout_ms: 3_000u64 })?
+    defer c2.close()
+    c.watch(["tx:k"])?
+    c2.set("tx:k", "bumped")?
+    c.multi()?
+    let _ = c.cmd_strs(["SET", "tx:k", "stale"])?
+    assert c.exec()? is .None
+    c.unwatch()?
+    c.multi()?
+    let _ = c.cmd_strs(["SET", "tx:k", "discarded"])?
+    c.discard_tx()?
+    assert c.get_str("tx:k")? == .Some("bumped")
+
+    // Sandboxed Lua 5.1 EVAL
+    let ev = c.eval("redis.call('SET', KEYS[1], ARGV[1]); return redis.call('GET', KEYS[1])", ["lua:k"], ["lua-ok"])?
+    assert ev.into_str()? == "lua-ok"
+
+    // Pipeline: exec_pipeline, exec_pipeline_ok, and zero-alloc exec_pipeline_tape
+    let p1 = redis.Pipeline.with_capacity(512u64)
+    p1.ping()
+    p1.set("p:k", "pv")
+    p1.get("p:k")
+    p1.incr("p:n")
+    p1.incr_by("p:n", 4i64)
+    p1.decr("p:n")
+    p1.exists("p:k")
+    p1.expire("p:k", 30i64)
+    p1.ttl("p:k")
+    p1.hset("p:h", "f", "v")
+    p1.hget("p:h", "f")
+    p1.lpush("p:l", "x")
+    p1.rpush("p:l", "y")
+    p1.sadd("p:s", "m")
+    p1.zadd("p:z", 3.5, "zm")
+    p1.del("p:k")
+    assert p1.len() == 16u64
+    let pres = c.exec_pipeline(move p1)?
+    assert pres.len() == 16u64
+    assert pres[0] is .Ok(_)
+    assert pres[2] is .Ok(_)
+
+    let p2 = redis.Pipeline.new()
+    p2.set("p:ok1", "1")
+    p2.set_ex("p:ok2", "2", 30u64)
+    p2.set_bytes("p:ok3", bin_val)
+    c.exec_pipeline_ok(move p2)?
+
+    let p3 = redis.Pipeline.new()
+    p3.ping()
+    p3.get("p:ok1")
+    let tape = redis.RespTape.new()
+    let roots = c.exec_pipeline_tape(move p3, mut tape)?
+    assert roots.len() == 2u64
+    assert tape.str_of(roots[0])? == "PONG"
+    assert tape.str_of(roots[1])? == "1"
+
+    // Pub/Sub: SUBSCRIBE, PUBLISH, next_push(), and zero-arg UNSUBSCRIBE + PING barrier
+    let sub = redis.Client.connect(redis.Config { host: "127.0.0.1", port, protocol: proto, connect_timeout_ms: 3_000u64, read_timeout_ms: 3_000u64 })?
+    defer sub.close()
+    let confirms = sub.subscribe(["bk:ch1", "bk:ch2"])?
+    assert confirms.len() == 2u64
+    assert c.publish("bk:ch1", "hello-pubsub")? == 1i64
+    let msg = sub.next_push()?
+    assert msg.len() == 3u64
+    assert msg[0].clone().into_str()? == "message"
+    assert msg[1].clone().into_str()? == "bk:ch1"
+    assert msg[2].clone().into_str()? == "hello-pubsub"
+    let unsub = sub.unsubscribe([])?
+    assert unsub.len() == 2u64
+    // Subscriber mode exited cleanly — regular commands work again
+    assert sub.ping()? == "PONG"
+
+    // SELECT back to DB 0
+    c.select(0u32)?
+    assert c.ping()? == "PONG"
+}
+
+test "pkg/redis full typed Client & Pipeline compatibility (RESP2 + RESP3 + connect_url)" {
+    provide {
+        std.os.Libc,
+        std.sys.Caps.Live,
+        std.sys.Clock.Live,
+        std.sys.Dns.Live,
+        std.sys.FsSys,
+        std.sys.SystemFs,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Random.Live,
+        std.sys.Signals.Live,
+        std.sys.SystemProcess,
+        std.sys.TlsRoots.Live,
+        std.tasks.PoolTasks,
+    } {
+        let cfg = config.Config.default()
+        cfg.port = 0u16
+        cfg.databases = 4u32
+        let port_ready = std.sync.Atomic.new<u64>(0u64)
+
+        scope {
+            let srv = fork {
+                let _ = try {
+                    server.serve(cfg, |bound: u16| {
+                        port_ready.store(bound.to_u64(), .Release)
+                    })?
+                    true
+                } catch {
+                    server.Error { .. } => false
+                }
+            }
+
+            let port = wait_bound_port(port_ready)
+            assert port > 0u16
+
+            let res: Result<(), redis.Error> = try {
+                run_typed_suite(port, .Resp2)?
+                run_typed_suite(port, .Resp3)?
+                // Verify redis:// URL connection helper
+                let uc = redis.Client.connect_url("redis://127.0.0.1:${port}/0")?
+                defer uc.close()
+                assert uc.ping()? == "PONG"
+                .Ok(())
+            } catch {
+                e => .Err(e)
+            }
+
+            shutdown_server(port, "")
+            std.tasks.Task.join_ok(move srv)
+
+            assert res is .Ok(())
+        }
+    }
+}
+
+test "pkg/redis AUTH and ACL v2 handshake compatibility (RESP2 + RESP3)" {
+    provide {
+        std.os.Libc,
+        std.sys.Caps.Live,
+        std.sys.Clock.Live,
+        std.sys.Dns.Live,
+        std.sys.FsSys,
+        std.sys.SystemFs,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Random.Live,
+        std.sys.Signals.Live,
+        std.sys.SystemProcess,
+        std.sys.TlsRoots.Live,
+        std.tasks.PoolTasks,
+    } {
+        let cfg = config.Config.default()
+        cfg.port = 0u16
+        cfg.requirepass = .Some("s3cr3t-pass")
+        let port_ready = std.sync.Atomic.new<u64>(0u64)
+
+        scope {
+            let srv = fork {
+                let _ = try {
+                    server.serve(cfg, |bound: u16| {
+                        port_ready.store(bound.to_u64(), .Release)
+                    })?
+                    true
+                } catch {
+                    server.Error { .. } => false
+                }
+            }
+
+            let port = wait_bound_port(port_ready)
+            assert port > 0u16
+
+            let res: Result<(), redis.Error> = try {
+                // Wrong password fails auth in RESP3
+                let bad_ok = try {
+                    let bc = redis.Client.connect(redis.Config {
+                        host: "127.0.0.1"
+                        port
+                        password: "wrong"
+                        protocol: .Resp3
+                        connect_timeout_ms: 2_000u64
+                    })?
+                    bc.close()
+                    false
+                } catch {
+                    redis.Error.Server(se) => se.is_auth()
+                    e => fail e
+                }
+                assert bad_ok
+
+                // Valid RESP2 & RESP3 default-user auth + ACL v2 user creation
+                let admin2 = redis.Client.connect(redis.Config {
+                    host: "127.0.0.1"
+                    port
+                    password: "s3cr3t-pass"
+                    protocol: .Resp2
+                    connect_timeout_ms: 2_000u64
+                    read_timeout_ms: 2_000u64
+                })?
+                defer admin2.close()
+                assert admin2.ping()? == "PONG"
+
+                let admin3 = redis.Client.connect(redis.Config {
+                    host: "127.0.0.1"
+                    port
+                    password: "s3cr3t-pass"
+                    protocol: .Resp3
+                    connect_timeout_ms: 2_000u64
+                    read_timeout_ms: 2_000u64
+                })?
+                defer admin3.close()
+                let _ = admin3.cmd_strs(["ACL", "SETUSER", "alice", "on", ">alice-pw", "~alice:*", "+get", "+set", "+ping"])?
+
+                // Connect as restricted ACL v2 user in RESP3
+                let alice = redis.Client.connect(redis.Config {
+                    host: "127.0.0.1"
+                    port
+                    username: "alice"
+                    password: "alice-pw"
+                    protocol: .Resp3
+                    connect_timeout_ms: 2_000u64
+                    read_timeout_ms: 2_000u64
+                })?
+                defer alice.close()
+                alice.set("alice:k", "ok")?
+                assert alice.get_str("alice:k")? == .Some("ok")
+                let denied = try {
+                    alice.set("secret:k", "nope")?
+                    false
+                } catch {
+                    redis.Error.Server(se) => se.code() == "NOPERM"
+                    e => fail e
+                }
+                assert denied
+                .Ok(())
+            } catch {
+                e => .Err(e)
+            }
+
+            shutdown_server(port, "s3cr3t-pass")
+            std.tasks.Task.join_ok(move srv)
+
+            assert res is .Ok(())
+        }
+    }
+}

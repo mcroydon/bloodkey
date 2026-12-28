@@ -5,6 +5,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.5.3] — 2026-12-27
+
+Added live end-to-end compatibility testing against Blood's built-in `pkg/redis` client.
+
+### Added
+- **Live `pkg/redis` Integration Suite (`app/bloodkey/redis_compat_tests.blood`)**: Spins up `bloodkey` on ephemeral ports and exercises every typed `redis.Client` and `redis.Pipeline` method (`HELLO 3`, `CLIENT SETNAME`, `SELECT`, Strings/binary `set_bytes`/`SetOptions`/counters/`MSET`/`MGET`, Keys/TTL/`SCAN`, Hashes `HGETALL`, Lists, Sets `SMEMBERS`, Sorted Sets `ZRANGE WITHSCORES`, `WATCH`/`MULTI`/`EXEC` commit & conflict abort/`DISCARD`, Lua 5.1 `EVAL`, `exec_pipeline`/`exec_pipeline_ok`/`exec_pipeline_tape`, Pub/Sub `subscribe`/`publish`/`next_push`/`unsubscribe([])` wire barrier, `connect_url`, and `AUTH`/ACL v2 `NOPERM`) in both **RESP2** and **RESP3** (**39/39** Blood tests, `0` lint findings).
+
 ## [0.5.2] — 2026-12-27
 
 **100% single-node Valkey 8.1 parity**: implements all 13 remaining single-node Valkey 8.1 commands (**`228 / 243` = 93.8% overall**, **13 command groups at 100%**), adding Valkey Functions (`FUNCTION`/`FCALL`/`FCALL_RO`), `PFDEBUG`/`PFSELFTEST`, `MOVE`, `ROLE`, `WAIT`, `WAITAOF`, `SHUTDOWN`, `LATENCY`, `COMMANDLOG`, and `LOLWUT`.
