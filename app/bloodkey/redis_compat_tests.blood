@@ -351,7 +351,9 @@ test "pkg/redis full typed Client & Pipeline compatibility (RESP2 + RESP3 + conn
             std.tasks.Task.join_ok(move srv)
 
             assert port > 0u16
-            assert res is .Ok(())
+            if res is .Err(e) {
+                fail e
+            }
         }
     }
 }
@@ -471,7 +473,9 @@ test "pkg/redis AUTH and ACL v2 handshake compatibility (RESP2 + RESP3)" {
             std.tasks.Task.join_ok(move srv)
 
             assert port > 0u16
-            assert res is .Ok(())
+            if res is .Err(e) {
+                fail e
+            }
         }
     }
 }
@@ -621,7 +625,9 @@ test "pkg/redis TLS 1.3 (rediss:// VerifyFull + custom CA roots, RESP2 + RESP3)"
             }
             std.tasks.Task.join_ok(move srv)
             assert tport > 0u16
-            assert res is .Ok(())
+            if res is .Err(e) {
+                fail e
+            }
         }
     }
 }
