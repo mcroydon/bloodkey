@@ -47,3 +47,54 @@ priv fn handle_pfmerge(
         .Ok => resp.encode_ok(mut out)
     }
 }
+
+priv fn handle_pfdebug(
+    mut st: store.Store,
+    sess: Session,
+    args: [std.bytes.Bytes],
+    now_ms: i64,
+    mut out: std.bytes.Bytes,
+) {
+    if args.len() != 3u64 { err_arity(mut out, "pfdebug"); return }
+    let sub = resp.bytes_to_ascii_upper(args[1].view_of())
+    let key = store.Key.from_slice(args[2].view_of())
+    if sub == "ENCODING" {
+        if st.pfdebug_regs(sess.db, key, now_ms) is .Some(_) {
+            resp.encode_simple(mut out, "dense")
+        } else {
+            resp.encode_error(mut out, "ERR The specified key does not exist or is not a valid HyperLogLog")
+        }
+    } else if sub == "TODENSE" {
+        if st.pfdebug_regs(sess.db, key, now_ms) is .Some(_) {
+            resp.encode_int(mut out, 0i64)
+        } else {
+            resp.encode_error(mut out, "ERR The specified key does not exist or is not a valid HyperLogLog")
+        }
+    } else if sub == "GETREG" {
+        let .Some(regs) = st.pfdebug_regs(sess.db, key, now_ms) else {
+            resp.encode_error(mut out, "ERR The specified key does not exist or is not a valid HyperLogLog")
+            return
+        }
+        resp.encode_array_header(mut out, regs.len())
+        for r in regs { resp.encode_int(mut out, r.to_i64()) }
+    } else if sub == "DECODE" {
+        let .Some(regs) = st.pfdebug_regs(sess.db, key, now_ms) else {
+            resp.encode_error(mut out, "ERR The specified key does not exist or is not a valid HyperLogLog")
+            return
+        }
+        let non_zero: u64 = 0u64
+        for r in regs { if r > 0u8 { non_zero = non_zero + 1u64 } }
+        resp.encode_bulk_str(mut out, "dense:16384:nonzero=${non_zero}")
+    } else {
+        resp.encode_error(mut out, "ERR Unknown PFDEBUG subcommand '${sub}'")
+    }
+}
+
+priv fn handle_pfselftest(args: [std.bytes.Bytes], mut out: std.bytes.Bytes) {
+    if args.len() != 1u64 { err_arity(mut out, "pfselftest"); return }
+    if store.hll_selftest() {
+        resp.encode_ok(mut out)
+    } else {
+        resp.encode_error(mut out, "ERR HyperLogLog self-test failed")
+    }
+}

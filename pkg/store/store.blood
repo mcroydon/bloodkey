@@ -1113,3 +1113,11 @@ pub fn Store.swap_db(mut s: Store, a: u64, b: u64) -> bool {
     s.dbs[b].flush_epoch = s.dbs[b].flush_epoch + 1u64
     true
 }
+
+pub fn Store.move_key(mut s: Store, src_db: u64, dst_db: u64, key: Key, now_ms: i64) -> bool {
+    if src_db >= s.dbs.len() || dst_db >= s.dbs.len() || src_db == dst_db { return false }
+    let copied = s.copy_key(src_db, key, dst_db, key.clone(), false, now_ms)
+    if !copied { return false }
+    let _ = s.del_key(src_db, key, now_ms)
+    true
+}

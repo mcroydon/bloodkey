@@ -1,0 +1,478 @@
+/// Valkey Functions (`FUNCTION LOAD/DELETE/LIST/FLUSH/STATS/DUMP/RESTORE`, `FCALL`, `FCALL_RO`)
+/// built on Blood's zero-FFI sandboxed Lua 5.1 engine.
+namespace dispatch
+
+priv const MAX_LUA_LIBRARIES: u64 = 256u64
+
+pub struct LuaFunctionDef {
+    pub name: str
+    pub description: str
+    pub flags: Vec<str>
+}
+
+pub struct LuaLibrary {
+    pub name: str
+    pub engine: str
+    pub code: str
+    pub chunk: lua.Chunk
+    pub functions: Vec<LuaFunctionDef>
+}
+
+priv fn parse_function_shebang(code: str) -> Result<(str, str), str> {
+    // Expect `#!lua name=<libname>` on first line
+    let eol: u64 = code.len()
+    for i in 0u64..code.len() {
+        if code.byte(i) == 10u8 || code.byte(i) == 13u8 { eol = i; break }
+    }
+    let line = code[0u64..eol].trim()
+    if !line.starts_with("#!") {
+        return .Err("ERR Missing library metadata")
+    }
+    let rest = line[2u64..line.len()].trim()
+    let parts = rest.split(" ")
+    if parts.len() < 2u64 {
+        return .Err("ERR Invalid library metadata")
+    }
+    let engine = ascii_lower_str(parts[0].trim())
+    if engine != "lua" {
+        return .Err("ERR Library engine '${engine}' not found")
+    }
+    let lib_name = ""
+    for pi in 1u64..parts.len() {
+        let tok = parts[pi].trim()
+        if tok.starts_with("name=") {
+            lib_name = tok[5u64..tok.len()].clone()
+        }
+    }
+    if lib_name.len() == 0u64 {
+        return .Err("ERR Library name was not given")
+    }
+    for i in 0u64..lib_name.len() {
+        let c = lib_name.byte(i)
+        let ok = (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8 || c == 45u8
+        if !ok {
+            return .Err("ERR Library names can only contain letters, numbers, or underscores(_) and must be at least one char long")
+        }
+    }
+    let body = if eol < code.len() { code[eol..code.len()].clone() } else { "" }
+    .Ok((lib_name, body))
+}
+
+priv struct FnRegCtx {
+    funcs: Vec<LuaFunctionDef>
+}
+
+priv layer FnRegHost(ctx: std.sync.Mutex<FnRegCtx>): lua.Host {
+    fn call(name: str, args: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
+        if name != "__bk_reg_fn" {
+            fail lua.Error.host("ERR Only redis.register_function is allowed during FUNCTION LOAD")
+        }
+        if args.len() < 1u64 {
+            fail lua.Error.host("ERR missing function name")
+        }
+        let fname = args[0].to_str() ?? ""
+        if fname.len() == 0u64 {
+            fail lua.Error.host("ERR invalid function name")
+        }
+        let desc = if args.len() >= 2u64 { args[1].to_str() ?? "" } else { "" }
+        let flags: Vec<str> = []
+        if args.len() >= 3u64 {
+            if args[2] is .Table(entries) {
+                for e in entries {
+                    if e.value.to_str() is .Some(fl) {
+                        flags.push(ascii_lower_str(fl))
+                    }
+                }
+            }
+        }
+        ctx.with { mut c =>
+            c.funcs.push(LuaFunctionDef { name: fname, description: desc, flags: move flags })
+        }
+        [.Bool(true)]
+    }
+    fn print(_line: str) {}
+}
+
+priv const LUA_FN_LOAD_PREAMBLE: str = "local __reg = function(a, b) if type(a) == 'table' then __bk_reg_fn(tostring(a.function_name or ''), tostring(a.description or ''), a.flags or {}) else __bk_reg_fn(tostring(a), '', {}) end end; redis = { register_function = __reg }; server = redis"
+
+priv const LUA_FN_CALL_PREAMBLE: str = "__bk_fns = {}; local __reg = function(a, b) if type(a) == 'table' then __bk_fns[tostring(a.function_name)] = a.callback else __bk_fns[tostring(a)] = b end end; redis = { register_function = __reg, call = function(...) return __bk_call(...) end, pcall = function(...) return __bk_pcall(...) end, status_reply = function(m) return { ok = tostring(m) } end, error_reply = function(m) return { err = tostring(m) } end, sha1hex = function(s) return __bk_sha1hex(tostring(s)) end }; server = redis"
+
+priv fn probe_library_functions(
+    ctx: std.sync.Mutex<FnRegCtx>,
+    mut vm: lua.Vm,
+    preamble: [u8],
+    chunk: lua.Chunk,
+) -> Result<(), str> {
+    provide { FnRegHost(ctx) } {
+        try {
+            let _ = vm.eval_with_host(preamble)?
+            let _ = vm.run_with_host(chunk)?
+            .Ok(())
+        } catch {
+            e => .Err("ERR Error registering functions: ${e}")
+        }
+    }
+}
+
+priv fn find_library_idx(opts: RuntimeOptions, lib_name: str) -> Option<u64> {
+    for i in 0u64..opts.libraries.len() {
+        if opts.libraries[i].name == lib_name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn find_function_in_libs(opts: RuntimeOptions, fname: str) -> Option<(u64, u64)> {
+    for li in 0u64..opts.libraries.len() {
+        for fi in 0u64..opts.libraries[li].functions.len() {
+            if opts.libraries[li].functions[fi].name == fname {
+                return .Some((li, fi))
+            }
+        }
+    }
+    .None
+}
+
+priv fn fn_has_flag(f: LuaFunctionDef, flag: str) -> bool {
+    for fl in f.flags {
+        if fl == flag { return true }
+    }
+    false
+}
+
+priv fn handle_function(
+    mut opts: RuntimeOptions,
+    sess: Session,
+    args: [std.bytes.Bytes],
+    mut out: std.bytes.Bytes,
+) {
+    if args.len() < 2u64 { err_arity(mut out, "function"); return }
+    let sub = resp.bytes_to_ascii_upper(args[1].view_of())
+
+    if sub == "FLUSH" {
+        opts.libraries = []
+        resp.encode_ok(mut out)
+    } else if sub == "LOAD" {
+        let replace = false
+        let code_idx: u64 = 2u64
+        if args.len() == 4u64 && resp.bytes_eq_ascii_ci(args[2].view_of(), "REPLACE") {
+            replace = true
+            code_idx = 3u64
+        } else if args.len() != 3u64 {
+            err_arity(mut out, "function|load")
+            return
+        }
+        let raw_code = args[code_idx].view_of()
+        if raw_code.len() > MAX_SCRIPT_BYTES {
+            resp.encode_error(mut out, "ERR Library code exceeds maximum size (1048576 bytes)")
+            return
+        }
+        let code_str = resp.bytes_to_str_lossy(raw_code)
+        let (lib_name, body_str) = match parse_function_shebang(code_str) {
+            .Ok(pair) => pair
+            .Err(msg) => { resp.encode_error(mut out, msg); return }
+        }
+        let existing_lib = find_library_idx(opts, lib_name)
+        if (existing_lib is .Some(_)) && !replace {
+            resp.encode_error(mut out, "ERR Library '${lib_name}' already exists")
+            return
+        }
+        if (existing_lib is .None) && opts.libraries.len() >= MAX_LUA_LIBRARIES {
+            resp.encode_error(mut out, "ERR Function library limit (${MAX_LUA_LIBRARIES}) reached")
+            return
+        }
+
+        let body_b = std.bytes.Bytes.with_capacity(body_str.len())
+        body_b.push_str(body_str)
+        let lim = lua_vm_limits()
+        let chunk = try { lua.compile(body_b.view_of(), lim)? } catch {
+            e => { resp.encode_error(mut out, "ERR Error compiling function library: ${e}"); return }
+        }
+        let vm = try { lua.Vm.with_limits(lim)? } catch {
+            e => { resp.encode_error(mut out, "ERR Error initializing Lua VM: ${e}"); return }
+        }
+        let reg_ok = try { vm.register_fn("__bk_reg_fn")?; true } catch {
+            e => { resp.encode_error(mut out, "ERR Lua register failed: ${e}"); false }
+        }
+        if !reg_ok { return }
+
+        let pre_b = std.bytes.Bytes.with_capacity(LUA_FN_LOAD_PREAMBLE.len())
+        pre_b.push_str(LUA_FN_LOAD_PREAMBLE)
+        let ctx = std.sync.Mutex.new(FnRegCtx { funcs: [] })
+        let probe_res = probe_library_functions(ctx, mut vm, pre_b.view_of(), chunk)
+        let inner = std.sync.Mutex.into_inner(move ctx)
+        if probe_res is .Err(emsg) {
+            resp.encode_error(mut out, emsg)
+            return
+        }
+        if inner.funcs.len() == 0u64 {
+            resp.encode_error(mut out, "ERR No functions registered")
+            return
+        }
+
+        // Check for function name collisions with OTHER libraries
+        for f in inner.funcs {
+            if find_function_in_libs(opts, f.name) is .Some((li, _)) {
+                let clash = match existing_lib {
+                    .Some(ei) => li != ei
+                    .None => true
+                }
+                if clash {
+                    resp.encode_error(mut out, "ERR Function ${f.name} already exists in the library")
+                    return
+                }
+            }
+        }
+
+        let lib = LuaLibrary {
+            name: lib_name.clone()
+            engine: "LUA"
+            code: code_str
+            chunk: move chunk
+            functions: move inner.funcs
+        }
+        match existing_lib {
+            .Some(ei) => { opts.libraries[ei] = move lib }
+            .None => { opts.libraries.push(move lib) }
+        }
+        resp.encode_bulk_str(mut out, lib_name)
+    } else if sub == "DELETE" {
+        if args.len() != 3u64 { err_arity(mut out, "function|delete"); return }
+        let target = resp.bytes_to_str_lossy(args[2].view_of())
+        let .Some(li) = find_library_idx(opts, target) else {
+            resp.encode_error(mut out, "ERR Library not found")
+            return
+        }
+        let kept: Vec<LuaLibrary> = []
+        let dummy_chunk = try { lua.compile(std.bytes.of_str("return 0").view_of())? } catch { e => { resp.encode_error(mut out, "ERR internal: ${e}"); return } }
+        for i in 0u64..opts.libraries.len() {
+            if i != li {
+                let moved = std.mem.replace(mut opts.libraries[i], LuaLibrary {
+                    name: "", engine: "LUA", code: "", chunk: dummy_chunk.clone(), functions: []
+                })
+                kept.push(move moved)
+            }
+        }
+        opts.libraries = move kept
+        resp.encode_ok(mut out)
+    } else if sub == "LIST" {
+        let pat_opt: Option<std.bytes.Bytes> = .None
+        let with_code = false
+        let i: u64 = 2u64
+        while i < args.len() {
+            if resp.bytes_eq_ascii_ci(args[i].view_of(), "LIBRARYNAME") && i + 1u64 < args.len() {
+                pat_opt = .Some(args[i + 1u64].clone())
+                i = i + 2u64
+            } else if resp.bytes_eq_ascii_ci(args[i].view_of(), "WITHCODE") {
+                with_code = true
+                i = i + 1u64
+            } else {
+                err_syntax(mut out)
+                return
+            }
+        }
+        let matched: Vec<u64> = []
+        for li in 0u64..opts.libraries.len() {
+            let ok = match pat_opt {
+                .None => true
+                .Some(pb) => {
+                    let nb = std.bytes.Bytes.with_capacity(opts.libraries[li].name.len())
+                    nb.push_str(opts.libraries[li].name)
+                    store.glob_match(pb.view_of(), nb.view_of())
+                }
+            }
+            if ok { matched.push(li) }
+        }
+        resp.encode_array_header(mut out, matched.len())
+        for li in matched {
+            let lib = opts.libraries[li]
+            let pairs: u64 = if with_code { 4u64 } else { 3u64 }
+            if sess.proto == .Resp3 { resp.encode_map_header(mut out, pairs) } else { resp.encode_array_header(mut out, pairs * 2u64) }
+            resp.encode_bulk_str(mut out, "library_name"); resp.encode_bulk_str(mut out, lib.name)
+            resp.encode_bulk_str(mut out, "engine"); resp.encode_bulk_str(mut out, lib.engine)
+            resp.encode_bulk_str(mut out, "functions")
+            resp.encode_array_header(mut out, lib.functions.len())
+            for f in lib.functions {
+                if sess.proto == .Resp3 { resp.encode_map_header(mut out, 3u64) } else { resp.encode_array_header(mut out, 6u64) }
+                resp.encode_bulk_str(mut out, "name"); resp.encode_bulk_str(mut out, f.name)
+                resp.encode_bulk_str(mut out, "description")
+                if f.description.len() > 0u64 { resp.encode_bulk_str(mut out, f.description) } else { resp.encode_null(mut out, sess.proto) }
+                resp.encode_bulk_str(mut out, "flags")
+                resp.encode_array_header(mut out, f.flags.len())
+                for fl in f.flags { resp.encode_bulk_str(mut out, fl) }
+            }
+            if with_code {
+                resp.encode_bulk_str(mut out, "library_code"); resp.encode_bulk_str(mut out, lib.code)
+            }
+        }
+    } else if sub == "STATS" {
+        let total_fns: i64 = 0i64
+        for lib in opts.libraries { total_fns = total_fns + lib.functions.len().to_i64() }
+        if sess.proto == .Resp3 { resp.encode_map_header(mut out, 2u64) } else { resp.encode_array_header(mut out, 4u64) }
+        resp.encode_bulk_str(mut out, "running_script"); resp.encode_null(mut out, sess.proto)
+        resp.encode_bulk_str(mut out, "engines")
+        if sess.proto == .Resp3 { resp.encode_map_header(mut out, 1u64) } else { resp.encode_array_header(mut out, 2u64) }
+        resp.encode_bulk_str(mut out, "LUA")
+        if sess.proto == .Resp3 { resp.encode_map_header(mut out, 2u64) } else { resp.encode_array_header(mut out, 4u64) }
+        resp.encode_bulk_str(mut out, "libraries_count"); resp.encode_int(mut out, opts.libraries.len().to_i64())
+        resp.encode_bulk_str(mut out, "functions_count"); resp.encode_int(mut out, total_fns)
+    } else if sub == "DUMP" {
+        let blob = std.bytes.Bytes.with_capacity(256u64)
+        blob.push_str("BKFN0001")
+        let n = opts.libraries.len().to_u32()
+        blob.push_u32_le(n)
+        for lib in opts.libraries {
+            blob.push_u32_le(lib.code.len().to_u32())
+            blob.push_str(lib.code)
+        }
+        resp.encode_bulk_slice(mut out, blob.view_of())
+    } else if sub == "RESTORE" {
+        if args.len() < 3u64 || args.len() > 4u64 { err_arity(mut out, "function|restore"); return }
+        let mode = if args.len() == 4u64 { resp.bytes_to_ascii_upper(args[3].view_of()) } else { "APPEND" }
+        let raw = args[2].view_of()
+        if raw.len() < 12u64 || !resp.bytes_eq_ascii_ci(raw[0u64..8u64], "BKFN0001") {
+            resp.encode_error(mut out, "ERR DUMP payload version or checksum are wrong")
+            return
+        }
+        let cnt = (raw[8].to_u64()) | (raw[9].to_u64() << 8u64) | (raw[10].to_u64() << 16u64) | (raw[11].to_u64() << 24u64)
+        if cnt > MAX_LUA_LIBRARIES { resp.encode_error(mut out, "ERR Too many libraries in dump"); return }
+        if mode == "FLUSH" { opts.libraries = [] }
+        let pos: u64 = 12u64
+        for _ in 0u64..cnt {
+            if pos + 4u64 > raw.len() { resp.encode_error(mut out, "ERR Truncated dump"); return }
+            let clen = (raw[pos].to_u64()) | (raw[pos + 1u64].to_u64() << 8u64) | (raw[pos + 2u64].to_u64() << 16u64) | (raw[pos + 3u64].to_u64() << 24u64)
+            pos = pos + 4u64
+            if clen > MAX_SCRIPT_BYTES || pos + clen > raw.len() { resp.encode_error(mut out, "ERR Corrupt dump"); return }
+            let code_b = std.bytes.Bytes.with_capacity(clen)
+            code_b.push_bytes(raw[pos..pos + clen])
+            pos = pos + clen
+            let sub_out = std.bytes.Bytes.new()
+            let cmd_b = std.bytes.Bytes.new(); cmd_b.push_str("FUNCTION")
+            let load_b = std.bytes.Bytes.new(); load_b.push_str("LOAD")
+            let rep_b = std.bytes.Bytes.new(); rep_b.push_str("REPLACE")
+            if mode == "REPLACE" {
+                handle_function(mut opts, sess, [move cmd_b, move load_b, move rep_b, move code_b], mut sub_out)
+            } else {
+                handle_function(mut opts, sess, [move cmd_b, move load_b, move code_b], mut sub_out)
+            }
+            if sub_out.len() > 0u64 && sub_out.view_of()[0] == 45u8 {
+                out.push_bytes(sub_out.view_of())
+                return
+            }
+        }
+        resp.encode_ok(mut out)
+    } else {
+        resp.encode_error(mut out, "ERR unknown subcommand '${sub}' for 'function'")
+    }
+}
+
+priv fn invoke_fcall_under_host(
+    ctx: std.sync.Mutex<LuaExecCtx>,
+    mut vm: lua.Vm,
+    preamble: [u8],
+    chunk: lua.Chunk,
+    invoke_code: [u8],
+) -> Result<lua.Value, str> needs { std.sys.Clock } {
+    provide { ValkeyLuaHost(ctx) } {
+        try {
+            let _ = vm.eval_with_host(preamble)?
+            let _ = vm.run_with_host(chunk)?
+            let res = vm.eval_with_host(invoke_code)?
+            .Ok(move res)
+        } catch {
+            e => .Err("ERR Error running function: ${e}")
+        }
+    }
+}
+
+priv fn handle_fcall(
+    mut st: store.Store,
+    mut sess: Session,
+    mut opts: RuntimeOptions,
+    args: [std.bytes.Bytes],
+    read_only: bool,
+    now_ms: i64,
+    mut out: std.bytes.Bytes,
+) needs { std.sys.Clock } {
+    if args.len() < 3u64 { err_arity(mut out, if read_only { "fcall_ro" } else { "fcall" }); return }
+    let fname = resp.bytes_to_str_lossy(args[1].view_of())
+    let .Some(nk_i) = resp.parse_i64_strict(args[2].view_of()) else { err_not_int(mut out); return }
+    if nk_i < 0i64 { resp.encode_error(mut out, "ERR Number of keys can't be negative"); return }
+    let nk = nk_i.to_u64()
+    if nk > args.len() - 3u64 { resp.encode_error(mut out, "ERR Number of keys can't be greater than number of args"); return }
+
+    let .Some((li, fi)) = find_function_in_libs(opts, fname) else {
+        resp.encode_error(mut out, "ERR Function not found")
+        return
+    }
+    if read_only && !fn_has_flag(opts.libraries[li].functions[fi], "no-writes") {
+        resp.encode_error(mut out, "ERR Can not execute a function with write flag using fcall_ro.")
+        return
+    }
+    let chunk = opts.libraries[li].chunk.clone()
+    let keys = args[3u64..3u64 + nk]
+    let argv = args[3u64 + nk..args.len()]
+
+    let lim = lua_vm_limits()
+    let vm = try { lua.Vm.with_limits(lim)? } catch {
+        e => { resp.encode_error(mut out, "ERR Error initializing Lua VM: ${e}"); return }
+    }
+    let reg_ok = try {
+        vm.register_fn("__bk_call")?
+        vm.register_fn("__bk_pcall")?
+        vm.register_fn("__bk_sha1hex")?
+        true
+    } catch {
+        e => { resp.encode_error(mut out, "ERR Lua register failed: ${e}"); false }
+    }
+    if !reg_ok { return }
+
+    let key_entries = Vec.with_capacity<lua.Entry>(keys.len())
+    for i in 0u64..keys.len() {
+        key_entries.push(lua.Entry { key: .Num((i + 1u64).to_f64()), value: bytes_to_lua_str(keys[i].view_of()) })
+    }
+    let arg_entries = Vec.with_capacity<lua.Entry>(argv.len())
+    for i in 0u64..argv.len() {
+        arg_entries.push(lua.Entry { key: .Num((i + 1u64).to_f64()), value: bytes_to_lua_str(argv[i].view_of()) })
+    }
+    let globals_ok = try {
+        vm.set_global("KEYS", .Table(move key_entries))?
+        vm.set_global("ARGV", .Table(move arg_entries))?
+        vm.set_global("__bk_target_fn", str_to_lua_str(fname))?
+        true
+    } catch {
+        e => { resp.encode_error(mut out, "ERR Lua globals failed: ${e}"); false }
+    }
+    if !globals_ok { return }
+
+    let proto = sess.proto
+    let dummy_st = store.Store.new(1u32)
+    let dummy_sess = Session.new(0u64, false)
+    let dummy_opts = RuntimeOptions.default()
+    let moved_st = std.mem.replace(mut st, move dummy_st)
+    let moved_sess = std.mem.replace(mut sess, move dummy_sess)
+    let moved_opts = std.mem.replace(mut opts, move dummy_opts)
+
+    let ctx = std.sync.Mutex.new(LuaExecCtx {
+        st: move moved_st
+        sess: move moved_sess
+        options: move moved_opts
+        now_ms: now_ms
+        read_only: read_only
+    })
+
+    let pre_b = std.bytes.Bytes.with_capacity(LUA_FN_CALL_PREAMBLE.len())
+    pre_b.push_str(LUA_FN_CALL_PREAMBLE)
+    let inv_b = std.bytes.Bytes.with_capacity(64u64)
+    inv_b.push_str("return __bk_fns[__bk_target_fn](KEYS, ARGV)")
+
+    let exec_res = invoke_fcall_under_host(ctx, mut vm, pre_b.view_of(), chunk, inv_b.view_of())
+    let inner = std.sync.Mutex.into_inner(move ctx)
+    st = move inner.st
+    sess = move inner.sess
+    opts = move inner.options
+
+    match move exec_res {
+        .Ok(val) => encode_lua_reply(mut out, val, proto, 0u32)
+        .Err(msg) => resp.encode_error(mut out, msg)
+    }
+}

@@ -236,6 +236,7 @@ priv fn process_slot_rx(
     mut block_seq: u64,
     mut active_monitors: u32,
     mut blocked_clients: u32,
+    mut stop_requested: bool,
 ) -> (bool, bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
     // Returns (ok_to_keep_open, woken_other_has_rx)
     let processed: u32 = 0u32
@@ -335,6 +336,48 @@ priv fn process_slot_rx(
                         processed = processed + 1u32
                         continue
                     }
+                }
+
+                // SHUTDOWN [NOSAVE|SAVE] [NOW] [FORCE] [ABORT]
+                if cmd == "SHUTDOWN" && slots[sidx].session.authed && !slots[sidx].session.in_multi && !slots[sidx].session.is_subscribed() {
+                    let do_save = false
+                    let do_nosave = false
+                    let do_abort = false
+                    let bad_opt = false
+                    for ai in 1u64..args.len() {
+                        let tok = args[ai].view_of()
+                        if resp.bytes_eq_ascii_ci(tok, "SAVE") { do_save = true }
+                        else if resp.bytes_eq_ascii_ci(tok, "NOSAVE") { do_nosave = true }
+                        else if resp.bytes_eq_ascii_ci(tok, "NOW") || resp.bytes_eq_ascii_ci(tok, "FORCE") {}
+                        else if resp.bytes_eq_ascii_ci(tok, "ABORT") { do_abort = true }
+                        else { bad_opt = true }
+                    }
+                    if bad_opt || (do_save && do_nosave) {
+                        resp.encode_error(mut slots[sidx].tx, "ERR syntax error")
+                    } else if do_abort {
+                        resp.encode_error(mut slots[sidx].tx, "ERR No shutdown in progress.")
+                    } else {
+                        if do_save {
+                            let fmt = persist.parse_snapshot_format(opts.snapshot_format)
+                            match persist.save_snapshot(mut st, opts.dir, opts.dbfilename, fmt, now_ms) {
+                                .Ok(_) => {
+                                    let (sec, _) = store.now_wall_sec_usec()
+                                    opts.last_save_sec = sec
+                                }
+                                .Err(msg) => {
+                                    resp.encode_error(mut slots[sidx].tx, "ERR ${msg}")
+                                    processed = processed + 1u32
+                                    continue
+                                }
+                            }
+                        }
+                        aof.flush(now_ms)
+                        slots[sidx].closing = true
+                        stop_requested = true
+                        break
+                    }
+                    processed = processed + 1u32
+                    continue
                 }
 
                 // MONITOR command
@@ -598,7 +641,7 @@ pub fn serve_bounded_with_config(
             for sidx in 0u64..slots.len() {
                 if slots[sidx].active && !slots[sidx].closing && (slots[sidx].blocked is .None) && slots[sidx].rx_off < slots[sidx].rx.len() {
                     let before = slots[sidx].rx.len() - slots[sidx].rx_off
-                    let (_, woken_rx) = process_slot_rx(mut st, mut opts, mut aof, limits, mut slots, sidx, mut poller, now_ms, mut block_seq, mut active_monitors, mut blocked_clients)
+                    let (_, woken_rx) = process_slot_rx(mut st, mut opts, mut aof, limits, mut slots, sidx, mut poller, now_ms, mut block_seq, mut active_monitors, mut blocked_clients, mut stop_requested)
                     if woken_rx { has_pending_rx = true }
                     let drop_c = !flush_slot_tx(mut slots[sidx])
                         || (slots[sidx].closing && slots[sidx].tx_off >= slots[sidx].tx.len())
@@ -709,7 +752,7 @@ pub fn serve_bounded_with_config(
                         drop_conn = true
                     } else {
                         let before_rx = slots[sidx].rx.len() - slots[sidx].rx_off
-                        let (_, woken_rx) = process_slot_rx(mut st, mut opts, mut aof, limits, mut slots, sidx, mut poller, now_ms, mut block_seq, mut active_monitors, mut blocked_clients)
+                        let (_, woken_rx) = process_slot_rx(mut st, mut opts, mut aof, limits, mut slots, sidx, mut poller, now_ms, mut block_seq, mut active_monitors, mut blocked_clients, mut stop_requested)
                         if woken_rx { has_pending_rx = true }
                         let after_rx = slots[sidx].rx.len() - slots[sidx].rx_off
                         if after_rx > 0u64 && after_rx < before_rx && !slots[sidx].closing && (slots[sidx].blocked is .None) {

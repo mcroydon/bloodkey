@@ -4,7 +4,7 @@
 
 ## Highlights
 
-- **215 / 243 (88.5%) top-level Valkey 8.1 commands** (see [CONFORMANCE.md](CONFORMANCE.md)), including **100% parity across 11 command groups**: **Connection**, **Strings** (incl. Valkey 8.1 `SET ... IFEQ` and `LCS IDX`), **Hashes** (incl. Valkey 8/9 per-field `HEXPIRE`/`HTTL`/`HPERSIST`), **Lists** (incl. `BLPOP`/`BRPOP`/`BLMOVE`/`BLMPOP`), **Sets**, **Sorted Sets** (32-level skip list + dict, incl. `BZPOPMIN`/`BZPOPMAX`/`BZMPOP`), **Bitmaps** (`BITFIELD`/`BITFIELD_RO`), **Geospatial** (`GEOADD`/`GEODIST`/`GEOHASH`/`GEOSEARCH*`), **Streams & Consumer Groups** (`XADD`/`XRANGE`/`XREAD BLOCK`/`XGROUP`/`XREADGROUP`/`XACK`/`XPENDING`/`XCLAIM`/`XAUTOCLAIM`/`XINFO`), **Pub/Sub** (native RESP3 push frames `>`), and **Transactions** (`MULTI`/`EXEC`/`DISCARD`/`WATCH`/`UNWATCH`), plus **HyperLogLog** (`PFADD`/`PFCOUNT`/`PFMERGE`), **ACL v2** (`ACL SETUSER/LIST/GETUSER/DRYRUN/LOG/GENPASS`), and **Sandboxed Lua 5.1 Scripting** (`EVAL`/`EVAL_RO`/`EVALSHA`/`SCRIPT` via Blood's first-party `lua` package).
+- **228 / 243 (93.8%) top-level Valkey 8.1 commands — 100% of single-node Valkey 8.1** (see [CONFORMANCE.md](CONFORMANCE.md)), including **100% parity across 13 command groups**: **Connection**, **Strings** (incl. Valkey 8.1 `SET ... IFEQ` and `LCS IDX`), **Hashes** (incl. Valkey 8/9 per-field `HEXPIRE`/`HTTL`/`HPERSIST`), **Lists** (incl. `BLPOP`/`BRPOP`/`BLMOVE`/`BLMPOP`), **Sets**, **Sorted Sets** (32-level skip list + dict, incl. `BZPOPMIN`/`BZPOPMAX`/`BZMPOP`), **Bitmaps** (`BITFIELD`/`BITFIELD_RO`), **HyperLogLog** (`PFADD`/`PFCOUNT`/`PFMERGE`/`PFDEBUG`/`PFSELFTEST`), **Geospatial** (`GEOADD`/`GEODIST`/`GEOHASH`/`GEOSEARCH*`), **Streams & Consumer Groups** (`XADD`/`XRANGE`/`XREAD BLOCK`/`XGROUP`/`XREADGROUP`/`XACK`/`XPENDING`/`XCLAIM`/`XAUTOCLAIM`/`XINFO`), **Pub/Sub** (native RESP3 push frames `>`), **Transactions** (`MULTI`/`EXEC`/`DISCARD`/`WATCH`/`UNWATCH`), and **Scripting & Valkey Functions** (`EVAL`/`EVAL_RO`/`EVALSHA`/`SCRIPT` + `FUNCTION LOAD/LIST/STATS/DUMP/RESTORE/DELETE` + `FCALL`/`FCALL_RO` via Blood's zero-FFI `lua` package), plus **ACL v2**, `MOVE`, `ROLE`, `WAIT`/`WAITAOF`, `SHUTDOWN`, `LATENCY`, `COMMANDLOG`, and `LOLWUT`.
 - **RESP2 + RESP3 + Inline wire protocol** (`HELLO 2`/`3`, pipelining, binary-safe keys & values).
 - **Single-threaded & Multi-core Sharded `std.sys.Poll` (kqueue/epoll) reactors**: lock-free single-threaded Valkey-exact execution by default (`--shards 1`), plus opt-in multi-core sharded mode (`--shards N` / `--shards auto`, 64 lock-striped buckets, pipeline lock-coalescing, lock-free `PING`), graceful `SIGINT`/`SIGTERM` shutdown, and `SIGHUP` live configuration reload.
 - **Dual-mode Persistence (`pkg/persist`)**:
@@ -94,23 +94,23 @@ Head-to-head single-core comparison against **Valkey 8.1.0** (`-O3 -flto`, `mall
 
 ### Multi-Core Scaling (`4` parallel `valkey-benchmark` processes × `16` conns = `64` conns, `P=64`, `16B`)
 
-| Workload | Valkey 8.1.0 (1t) | Valkey 8.1.0 (`--io-threads 4`) | `bloodkey 0.5.1` (`--shards 1`) | `bloodkey 0.5.1` (`--shards 4`) | Best vs Valkey 1t | Best vs Valkey 4io |
+| Workload | Valkey 8.1.0 (1t) | Valkey 8.1.0 (`--io-threads 4`) | `bloodkey 0.5.2` (`--shards 1`) | `bloodkey 0.5.2` (`--shards 4`) | Best vs Valkey 1t | Best vs Valkey 4io |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `PING_INLINE` | 2,345,426 | 2,646,387 | 11,315,199 | **11,597,356** | **4.94x** | **4.38x** |
-| `SET` (hot key) | 1,792,601 | 1,941,521 | **7,215,772** | 6,732,915 | **4.03x** | **3.72x** |
-| `GET` (`r=100k`) | 2,320,070 | 2,597,312 | 3,362,889 | **6,503,945** | **2.80x** | **2.50x** |
-| `SET` (`r=100k`) | 1,568,783 | 1,782,362 | 3,063,604 | **6,080,781** | **3.88x** | **3.41x** |
-| `LPUSH` | 1,691,246 | 2,066,393 | **6,035,607** | 5,053,141 | **3.57x** | **2.92x** |
-| `INCR` (`r=100k`) | 2,266,769 | 2,589,590 | 2,684,549 | **5,309,041** | **2.34x** | **2.05x** |
-| `ZADD` | 1,534,684 | 1,901,558 | **4,765,514** | 4,005,543 | **3.11x** | **2.51x** |
-| `HSET` (`r=100k`) | 1,484,119 | 1,847,185 | **3,041,321** | 2,224,001 | **2.05x** | **1.65x** |
+| `PING_INLINE` | 2,342,863 | 2,670,824 | 11,072,460 | **11,102,317** | **4.74x** | **4.16x** |
+| `SET` (hot key) | 1,759,599 | 1,978,887 | **6,853,858** | 6,548,575 | **3.90x** | **3.46x** |
+| `GET` (`r=100k`) | 2,185,598 | 2,597,713 | 3,019,502 | **5,961,297** | **2.73x** | **2.29x** |
+| `LPUSH` | 1,718,831 | 2,053,366 | **5,919,159** | 4,928,073 | **3.44x** | **2.88x** |
+| `SET` (`r=100k`) | 1,507,735 | 1,696,732 | 2,948,146 | **5,190,006** | **3.44x** | **3.06x** |
+| `INCR` (`r=100k`) | 2,198,505 | 2,402,507 | 2,556,577 | **4,761,685** | **2.17x** | **1.98x** |
+| `ZADD` | 1,531,532 | 1,874,583 | **4,554,107** | 3,942,849 | **2.97x** | **2.43x** |
+| `HSET` (`r=100k`) | 1,479,117 | 1,794,908 | 2,162,288 | **2,221,448** | **1.50x** | **1.24x** |
 
 ## Conformance & Security Testing
 
-- **Blood unit & integration suite:** `blood test` (35 workspace test suites, `0` lint findings via `blood lint`).
+- **Blood unit & integration suite:** `blood test` (37 workspace test suites, `0` lint findings via `blood lint`).
 - **Multi-core concurrency stress suite:** `tools/conformance/sharded_suite.py` (4/4 suites on `--shards 8`: 16-client cross-worker visibility, cross-bucket `MGET`/`MSET`/`DEL`/`KEYS`/`FLUSHDB`, 16-thread atomic pipelined `INCR`, and 12-thread mixed data-structure pipelines).
-- **Security & protocol probes:** `python3 tools/conformance/security_probe.py ./target/bloodkey` (36/36 probes: pipelining, 1-byte split-TCP framing, HTTP `POST`/`Host:` rejection, bulk/multibulk pre-auth DoS bounds, `NOAUTH`/`WRONGPASS`, `CONFIG SET dbfilename` traversal block, `i64::MAX` TTL/`SCAN COUNT`/`XREAD BLOCK`/`XCLAIM IDLE` overflow guards, untrusted `RESTORE` OOM & huge-TTL rejection, linear glob ReDoS guard, `LCS` DP OOM guard, `HELLO SETNAME` control-char validation, ACL v2 multi-key/blocking/Pub/Sub enforcement, Lua 5.1 infinite-loop step budget & `EVAL_RO` fail-closed write guard, `GEOSEARCH` NaN/Inf rejection, and malformed `HYLL` rejection).
-- **`valkey-py` RESP2 & RESP3 suite (MIT):** `tools/conformance/valkey_py_suite.py` (38/38 suites covering all core types, Valkey 8/9 `HEXPIRE`, HyperLogLog, Geospatial, Streams & Consumer Groups + `XREAD BLOCK`, ACL v2, Sandboxed Lua 5.1 Scripting, Pub/Sub, Transactions, Blocking ops, `SLOWLOG`/`MONITOR`, `DUMP`/`RESTORE`, `maxmemory` eviction, `SIGHUP` reload, RDB v11, native BKDB0001, and AOF + `BGREWRITEAOF`).
+- **Security & protocol probes:** `python3 tools/conformance/security_probe.py ./target/bloodkey` (41/41 probes: pipelining, 1-byte split-TCP framing, HTTP `POST`/`Host:` rejection, bulk/multibulk pre-auth DoS bounds, `NOAUTH`/`WRONGPASS`, `CONFIG SET dbfilename` traversal block, `i64::MAX` TTL/`SCAN COUNT`/`XREAD BLOCK`/`XCLAIM IDLE` overflow guards, untrusted `RESTORE` OOM & huge-TTL rejection, linear glob ReDoS guard, `LCS` DP OOM guard, `HELLO SETNAME` control-char validation, ACL v2 multi-key/blocking/Pub/Sub/`FCALL`/`SHUTDOWN` enforcement, Lua 5.1 infinite-loop step budget & `EVAL_RO`/`FCALL_RO` fail-closed write guard, `FUNCTION LOAD` & `RESTORE` validation, `GEOSEARCH` NaN/Inf rejection, and malformed `HYLL` rejection).
+- **`valkey-py` RESP2 & RESP3 suite (MIT):** `tools/conformance/valkey_py_suite.py` (43/43 suites covering all core types, Valkey 8/9 `HEXPIRE`, HyperLogLog + `PFDEBUG`/`PFSELFTEST`, Geospatial, Streams & Consumer Groups + `XREAD BLOCK`, ACL v2, Sandboxed Lua 5.1 Scripting, Valkey Functions `LOAD`/`DUMP`/`RESTORE`/`FCALL`/`FCALL_RO`, `MOVE`/`ROLE`/`WAIT`/`WAITAOF`/`LATENCY`/`COMMANDLOG`/`LOLWUT`, Pub/Sub, Transactions, Blocking ops, `SLOWLOG`/`MONITOR`, `DUMP`/`RESTORE`, `maxmemory` eviction, `SIGHUP` reload, `SHUTDOWN NOSAVE` graceful exit, RDB v11, native BKDB0001, and AOF + `BGREWRITEAOF`).
 - **Upstream Valkey 8.1.0 Tcl suites (BSD-3-Clause, fetched out-of-tree):** `bash tools/conformance/run_valkey_tcl.sh ./target/bloodkey unit/bitfield unit/type/string unit/type/zset ...` (`unit/bitfield` 18/18, `unit/type/zset` 96/97 non-blocking, `unit/type/string` 83/85).
 
 ## License

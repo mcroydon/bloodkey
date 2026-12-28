@@ -378,3 +378,35 @@ pub fn Store.pfmerge(
     }
     .Ok
 }
+
+/// Export all 16,384 6-bit register values for `PFDEBUG GETREG`.
+pub fn Store.pfdebug_regs(mut s: Store, db_idx: u64, key: Key, now_ms: i64) -> Option<Vec<u8>> {
+    let .Some(idx) = lookup_live(mut s, db_idx, key, now_ms) else { return .None }
+    match s.dbs[db_idx].slots[idx].val {
+        .String { data } => {
+            let dv = data.view_of()
+            if !hll_is_valid_dense(dv) { return .None }
+            let out = Vec.with_capacity<u8>(HLL_REGISTERS)
+            for i in 0u64..HLL_REGISTERS {
+                out.push(hll_get_reg(dv, i))
+            }
+            .Some(move out)
+        }
+        _ => .None
+    }
+}
+
+/// Run an internal HyperLogLog register + cardinality self-test (`PFSELFTEST`).
+pub fn hll_selftest() -> bool {
+    let buf = hll_new_dense()
+    let sl = buf.slice_mut(0u64, HLL_DENSE_SIZE)
+    for i in 0u64..200u64 {
+        let eb = std.bytes.Bytes.with_capacity(16u64)
+        eb.push_str("hll:")
+        eb.push_u64(i)
+        let (idx, rho) = hll_pat_len(eb.view_of())
+        if rho > hll_get_reg(sl, idx) { hll_set_reg(mut sl, idx, rho) }
+    }
+    let est = hll_estimate_dense(buf.view_of())
+    est >= 180u64 && est <= 220u64
+}

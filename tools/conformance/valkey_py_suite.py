@@ -361,6 +361,57 @@ def run_suite_for_protocol(port: int, protocol: int) -> list[tuple[str, bool, st
             ro_err = True
         assert ro_err
 
+    def test_valkey_functions():
+        client.flushdb()
+        client.execute_command("FUNCTION", "FLUSH")
+        lib = (
+            "#!lua name=bklib\n"
+            "redis.register_function('bk_put', function(keys, args) "
+            "redis.call('SET', keys[1], args[1]); return redis.call('GET', keys[1]) end)\n"
+            "redis.register_function{function_name='bk_ro', callback=function(keys, args) "
+            "return redis.call('GET', keys[1]) end, flags={'no-writes'}}"
+        )
+        assert client.execute_command("FUNCTION", "LOAD", lib) == "bklib"
+        assert client.execute_command("FCALL", "bk_put", 1, "fn:k", "v99") == "v99"
+        assert client.execute_command("FCALL_RO", "bk_ro", 1, "fn:k") == "v99"
+        ro_fail = False
+        try:
+            client.execute_command("FCALL_RO", "bk_put", 1, "fn:k", "bad")
+        except valkey.ResponseError:
+            ro_fail = True
+        assert ro_fail
+        raw_c = valkey.Valkey(host="127.0.0.1", port=port, protocol=protocol, decode_responses=False)
+        try:
+            blob = raw_c.execute_command("FUNCTION", "DUMP")
+            assert isinstance(blob, (bytes, bytearray)) and blob.startswith(b"BKFN")
+            assert raw_c.execute_command("FUNCTION", "FLUSH") in (b"OK", True)
+            assert raw_c.execute_command("FUNCTION", "RESTORE", blob) in (b"OK", True)
+        finally:
+            raw_c.close()
+        assert client.execute_command("FCALL_RO", "bk_ro", 1, "fn:k") == "v99"
+        assert client.execute_command("FUNCTION", "DELETE", "bklib") in ("OK", True)
+
+    def test_single_node_server_ext():
+        client.select(0)
+        client.flushall()
+        client.set("move:k", "hello")
+        assert client.move("move:k", 2) is True
+        assert client.get("move:k") is None
+        client.select(2)
+        assert client.get("move:k") == "hello"
+        client.select(0)
+        role = client.role()
+        assert role[0] == "master" and role[1] == 0
+        assert client.wait(0, 0) == 0
+        assert client.execute_command("WAITAOF", 0, 0, 0) == [0, 0]
+        client.pfadd("pfd:k", "x", "y")
+        assert client.execute_command("PFDEBUG", "ENCODING", "pfd:k") == "dense"
+        assert client.execute_command("PFSELFTEST") in ("OK", True)
+        assert client.execute_command("LATENCY", "LATEST") == []
+        assert "latency" in str(client.execute_command("LATENCY", "DOCTOR")).lower()
+        assert client.execute_command("COMMANDLOG", "LEN", "SLOW") >= 0
+        assert "bloodkey" in str(client.execute_command("LOLWUT")).lower()
+
     check("Strings + LCS", test_strings)
     check("Hashes + Valkey 8/9 HEXPIRE", test_hashes_and_hexpire)
     check("Lists", test_lists)
@@ -378,6 +429,8 @@ def run_suite_for_protocol(port: int, protocol: int) -> list[tuple[str, bool, st
     check("Streams & Consumer Groups (incl. XREAD BLOCK)", test_streams_and_groups)
     check("ACL v2 (SETUSER/AUTH/NOPERM/DELUSER)", test_acl_v2)
     check("Lua 5.1 Scripting (EVAL/EVALSHA/EVAL_RO/SCRIPT)", test_lua_scripting)
+    check("Valkey Functions (FUNCTION LOAD/DUMP/RESTORE/FCALL/FCALL_RO)", test_valkey_functions)
+    check("Tier 1 Server/Generic (MOVE/ROLE/WAIT/WAITAOF/LATENCY/COMMANDLOG/PFDEBUG/LOLWUT)", test_single_node_server_ext)
     client.close()
     return results
 
@@ -522,6 +575,29 @@ def test_sighup_reload(binary: str) -> tuple[str, bool, str]:
             pass
 
 
+def test_shutdown_graceful(binary: str) -> tuple[str, bool, str]:
+    port = 16588
+    proc = subprocess.Popen([binary, "--port", str(port)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        wait_port(port)
+        c = valkey.Valkey(host="127.0.0.1", port=port, protocol=2, decode_responses=True)
+        try:
+            assert c.ping() is True
+            try:
+                c.shutdown(save=False, nosave=True)
+            except Exception:
+                pass
+        finally:
+            c.close()
+        rc = proc.wait(timeout=2.0)
+        return ("SHUTDOWN NOSAVE graceful exit", rc == 0, f"rc={rc}")
+    except Exception as exc:
+        return ("SHUTDOWN NOSAVE graceful exit", False, repr(exc))
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+
+
 def main() -> int:
     if len(sys.argv) < 2:
         print("usage: valkey_py_suite.py <bloodkey-bin>")
@@ -541,6 +617,7 @@ def main() -> int:
         except subprocess.TimeoutExpired:
             proc.kill()
     all_results.append(test_sighup_reload(binary))
+    all_results.append(test_shutdown_graceful(binary))
     all_results.extend(test_persistence_modes(binary))
 
     passed = 0

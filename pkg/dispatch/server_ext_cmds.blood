@@ -1,0 +1,253 @@
+/// Single-node Valkey 8.1 Server & Generic commands:
+/// `MOVE`, `ROLE`, `WAIT`, `WAITAOF`, `LATENCY`, `COMMANDLOG`, `LOLWUT`.
+namespace dispatch
+
+@derive(Copy)
+pub struct LatencySample {
+    pub timestamp_sec: i64
+    pub latency_ms: i64
+}
+
+pub struct LatencyEventSeries {
+    pub name: str
+    pub max_ms: i64
+    pub samples: Vec<LatencySample>
+}
+
+pub fn RuntimeOptions.record_latency(mut o: RuntimeOptions, event_name: str, timestamp_sec: i64, latency_ms: i64) {
+    if o.latency_monitor_threshold_ms <= 0i64 || latency_ms < o.latency_monitor_threshold_ms {
+        return
+    }
+    for i in 0u64..o.latency_events.len() {
+        if o.latency_events[i].name == event_name {
+            if latency_ms > o.latency_events[i].max_ms {
+                o.latency_events[i].max_ms = latency_ms
+            }
+            if o.latency_events[i].samples.len() >= 160u64 {
+                let kept = Vec.with_capacity<LatencySample>(160u64)
+                for j in 1u64..o.latency_events[i].samples.len() {
+                    kept.push(LatencySample {
+                        timestamp_sec: o.latency_events[i].samples[j].timestamp_sec
+                        latency_ms: o.latency_events[i].samples[j].latency_ms
+                    })
+                }
+                o.latency_events[i].samples = move kept
+            }
+            o.latency_events[i].samples.push(LatencySample { timestamp_sec, latency_ms })
+            return
+        }
+    }
+    o.latency_events.push(LatencyEventSeries {
+        name: event_name.clone()
+        max_ms: latency_ms
+        samples: [LatencySample { timestamp_sec, latency_ms }]
+    })
+}
+
+priv fn handle_move(
+    mut st: store.Store,
+    sess: Session,
+    args: [std.bytes.Bytes],
+    now_ms: i64,
+    mut out: std.bytes.Bytes,
+) {
+    if args.len() != 3u64 { err_arity(mut out, "move"); return }
+    let .Some(db_i) = resp.parse_i64_strict(args[2].view_of()) else { err_not_int(mut out); return }
+    if db_i < 0i64 || db_i.to_u64() >= st.dbs.len() {
+        resp.encode_error(mut out, "ERR DB index is out of range")
+        return
+    }
+    let moved = st.move_key(sess.db, db_i.to_u64(), store.Key.from_slice(args[1].view_of()), now_ms)
+    resp.encode_int(mut out, if moved { 1i64 } else { 0i64 })
+}
+
+priv fn handle_role(args: [std.bytes.Bytes], mut out: std.bytes.Bytes) {
+    if args.len() != 1u64 { err_arity(mut out, "role"); return }
+    resp.encode_array_header(mut out, 3u64)
+    resp.encode_bulk_str(mut out, "master")
+    resp.encode_int(mut out, 0i64)
+    resp.encode_array_header(mut out, 0u64)
+}
+
+priv fn handle_wait(args: [std.bytes.Bytes], mut out: std.bytes.Bytes) {
+    if args.len() != 3u64 { err_arity(mut out, "wait"); return }
+    let .Some(nr) = resp.parse_i64_strict(args[1].view_of()) else { err_not_int(mut out); return }
+    let .Some(to) = resp.parse_i64_strict(args[2].view_of()) else { err_not_int(mut out); return }
+    if nr < 0i64 || to < 0i64 {
+        resp.encode_error(mut out, "ERR timeout or numreplicas is negative")
+        return
+    }
+    // Single-node primary has 0 attached replicas
+    resp.encode_int(mut out, 0i64)
+}
+
+priv fn handle_waitaof(opts: RuntimeOptions, args: [std.bytes.Bytes], mut out: std.bytes.Bytes) {
+    if args.len() != 4u64 { err_arity(mut out, "waitaof"); return }
+    let .Some(nl) = resp.parse_i64_strict(args[1].view_of()) else { err_not_int(mut out); return }
+    let .Some(nr) = resp.parse_i64_strict(args[2].view_of()) else { err_not_int(mut out); return }
+    let .Some(to) = resp.parse_i64_strict(args[3].view_of()) else { err_not_int(mut out); return }
+    if nl < 0i64 || nr < 0i64 || to < 0i64 {
+        resp.encode_error(mut out, "ERR invalid WAITAOF arguments")
+        return
+    }
+    if nl > 0i64 && !opts.appendonly {
+        resp.encode_error(mut out, "ERR WAITAOF cannot be used when local AOF is disabled")
+        return
+    }
+    resp.encode_array_header(mut out, 2u64)
+    resp.encode_int(mut out, if opts.appendonly { 1i64 } else { 0i64 })
+    resp.encode_int(mut out, 0i64)
+}
+
+priv fn handle_latency(
+    mut opts: RuntimeOptions,
+    args: [std.bytes.Bytes],
+    mut out: std.bytes.Bytes,
+) {
+    if args.len() < 2u64 { err_arity(mut out, "latency"); return }
+    let sub = resp.bytes_to_ascii_upper(args[1].view_of())
+    if sub == "LATEST" {
+        resp.encode_array_header(mut out, opts.latency_events.len())
+        for ev in opts.latency_events {
+            let last_ts = if ev.samples.len() > 0u64 { ev.samples[ev.samples.len() - 1u64].timestamp_sec } else { 0i64 }
+            let last_ms = if ev.samples.len() > 0u64 { ev.samples[ev.samples.len() - 1u64].latency_ms } else { 0i64 }
+            resp.encode_array_header(mut out, 4u64)
+            resp.encode_bulk_str(mut out, ev.name)
+            resp.encode_int(mut out, last_ts)
+            resp.encode_int(mut out, last_ms)
+            resp.encode_int(mut out, ev.max_ms)
+        }
+    } else if sub == "HISTORY" {
+        if args.len() != 3u64 { err_arity(mut out, "latency|history"); return }
+        let target = resp.bytes_to_str_lossy(args[2].view_of())
+        for ev in opts.latency_events {
+            if ev.name == target {
+                resp.encode_array_header(mut out, ev.samples.len())
+                for s in ev.samples {
+                    resp.encode_array_header(mut out, 2u64)
+                    resp.encode_int(mut out, s.timestamp_sec)
+                    resp.encode_int(mut out, s.latency_ms)
+                }
+                return
+            }
+        }
+        resp.encode_array_header(mut out, 0u64)
+    } else if sub == "RESET" {
+        let cleared: i64 = 0i64
+        if args.len() == 2u64 {
+            cleared = opts.latency_events.len().to_i64()
+            opts.latency_events = []
+        } else {
+            let kept: Vec<LatencyEventSeries> = []
+            for ev in opts.latency_events {
+                let drop_it = for i in 2u64..args.len() {
+                    if resp.bytes_to_str_lossy(args[i].view_of()) == ev.name { break true }
+                } else {
+                    false
+                }
+                if drop_it {
+                    cleared = cleared + 1i64
+                } else {
+                    kept.push(LatencyEventSeries { name: ev.name.clone(), max_ms: ev.max_ms, samples: ev.samples.clone() })
+                }
+            }
+            opts.latency_events = move kept
+        }
+        resp.encode_int(mut out, cleared)
+    } else if sub == "DOCTOR" {
+        if opts.latency_events.len() == 0u64 {
+            resp.encode_bulk_str(mut out, "Dave, I have observed latency spikes in this bloodkey instance. Actually, no spikes recorded — zero latency issues detected!")
+        } else {
+            let b = std.bytes.Bytes.with_capacity(256u64)
+            b.push_str("bloodkey latency report:\n")
+            for ev in opts.latency_events {
+                b.push_str("- ${ev.name}: max=${ev.max_ms}ms (${ev.samples.len()} samples)\n")
+            }
+            resp.encode_bulk_slice(mut out, b.view_of())
+        }
+    } else if sub == "GRAPH" {
+        if args.len() != 3u64 { err_arity(mut out, "latency|graph"); return }
+        let target = resp.bytes_to_str_lossy(args[2].view_of())
+        for ev in opts.latency_events {
+            if ev.name == target {
+                resp.encode_bulk_str(mut out, "${ev.name} - max ${ev.max_ms}ms (${ev.samples.len()} samples)\n")
+                return
+            }
+        }
+        resp.encode_error(mut out, "ERR No samples available for event '${target}'")
+    } else {
+        resp.encode_error(mut out, "ERR unknown subcommand '${sub}' for 'latency'")
+    }
+}
+
+priv fn handle_commandlog(
+    mut opts: RuntimeOptions,
+    args: [std.bytes.Bytes],
+    mut out: std.bytes.Bytes,
+) {
+    if args.len() < 3u64 { err_arity(mut out, "commandlog"); return }
+    let sub = resp.bytes_to_ascii_upper(args[1].view_of())
+    if sub == "LEN" {
+        if args.len() != 3u64 { err_arity(mut out, "commandlog|len"); return }
+        let typ = resp.bytes_to_ascii_upper(args[2].view_of())
+        if typ == "SLOW" {
+            resp.encode_int(mut out, opts.slowlog.len().to_i64())
+        } else if typ == "LARGE-REQUEST" || typ == "LARGE-REPLY" {
+            resp.encode_int(mut out, 0i64)
+        } else {
+            resp.encode_error(mut out, "ERR Invalid commandlog type '${typ}'")
+        }
+    } else if sub == "RESET" {
+        if args.len() != 3u64 { err_arity(mut out, "commandlog|reset"); return }
+        let typ = resp.bytes_to_ascii_upper(args[2].view_of())
+        if typ == "SLOW" {
+            opts.slowlog = []
+            resp.encode_ok(mut out)
+        } else if typ == "LARGE-REQUEST" || typ == "LARGE-REPLY" {
+            resp.encode_ok(mut out)
+        } else {
+            resp.encode_error(mut out, "ERR Invalid commandlog type '${typ}'")
+        }
+    } else if sub == "GET" {
+        if args.len() != 4u64 { err_arity(mut out, "commandlog|get"); return }
+        let .Some(cnt_i) = resp.parse_i64_strict(args[2].view_of()) else { err_not_int(mut out); return }
+        let typ = resp.bytes_to_ascii_upper(args[3].view_of())
+        if typ == "LARGE-REQUEST" || typ == "LARGE-REPLY" {
+            resp.encode_array_header(mut out, 0u64)
+            return
+        }
+        if typ != "SLOW" {
+            resp.encode_error(mut out, "ERR Invalid commandlog type '${typ}'")
+            return
+        }
+        let total = opts.slowlog.len()
+        let limit = if cnt_i < 0i64 || cnt_i.to_u64() > total { total } else { cnt_i.to_u64() }
+        resp.encode_array_header(mut out, limit)
+        for i in 0u64..limit {
+            let e = opts.slowlog[total - 1u64 - i]
+            resp.encode_array_header(mut out, 6u64)
+            resp.encode_int(mut out, e.id.to_i64())
+            resp.encode_int(mut out, e.timestamp_sec)
+            resp.encode_int(mut out, e.duration_us)
+            resp.encode_array_header(mut out, e.args.len())
+            for a in e.args { resp.encode_bulk_slice(mut out, a.view_of()) }
+            resp.encode_bulk_str(mut out, "127.0.0.1:0")
+            resp.encode_bulk_str(mut out, e.client_name)
+        }
+    } else {
+        resp.encode_error(mut out, "ERR unknown subcommand '${sub}' for 'commandlog'")
+    }
+}
+
+priv fn handle_lolwut(args: [std.bytes.Bytes], mut out: std.bytes.Bytes) {
+    let _ = args
+    let b = std.bytes.Bytes.with_capacity(384u64)
+    b.push_str("  ____  _      ___   ___  ____  _  __ _______   __\n")
+    b.push_str(" | __ )| |    / _ \\ / _ \\|  _ \\| |/ /| ____\\ \\ / /\n")
+    b.push_str(" |  _ \\| |   | | | | | | | | | | ' / |  _|  \\ V / \n")
+    b.push_str(" | |_) | |___| |_| | |_| | |_| | . \\ | |___  | |  \n")
+    b.push_str(" |____/|_____\\___/ \\___/|____/|_|\\_\\|_____| |_|  \n")
+    b.push_str("  Pure Blood · Zero Unsafe · 100% Single-Node Valkey 8.1\n")
+    b.push_str("bloodkey ver. ${SERVER_VERSION}\n")
+    resp.encode_bulk_slice(mut out, b.view_of())
+}

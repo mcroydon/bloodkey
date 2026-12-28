@@ -196,12 +196,12 @@ priv fn acl_cmd_in_category(cmd: str, cat: str) -> bool {
             || cmd == "GETBIT" || cmd == "BITCOUNT" || cmd == "BITPOS" || cmd == "BITFIELD_RO" || cmd == "SORT_RO" || cmd == "LCS"
             || cmd == "PFCOUNT" || cmd == "GEOPOS" || cmd == "GEODIST" || cmd == "GEOHASH" || cmd == "GEOSEARCH" || cmd == "GEORADIUS_RO" || cmd == "GEORADIUSBYMEMBER_RO"
             || cmd == "XLEN" || cmd == "XRANGE" || cmd == "XREVRANGE" || cmd == "XREAD" || cmd == "XPENDING" || cmd == "XINFO"
-            || cmd == "EVAL_RO" || cmd == "EVALSHA_RO"
+            || cmd == "EVAL_RO" || cmd == "EVALSHA_RO" || cmd == "FCALL_RO"
     }
     if cat == "write" {
         return cmd == "SET" || cmd == "SETNX" || cmd == "SETEX" || cmd == "PSETEX" || cmd == "MSET" || cmd == "MSETNX"
             || cmd == "APPEND" || cmd == "SETRANGE" || cmd == "INCR" || cmd == "DECR" || cmd == "INCRBY" || cmd == "DECRBY" || cmd == "INCRBYFLOAT"
-            || cmd == "DEL" || cmd == "UNLINK" || cmd == "EXPIRE" || cmd == "PEXPIRE" || cmd == "EXPIREAT" || cmd == "PEXPIREAT" || cmd == "PERSIST" || cmd == "RENAME" || cmd == "RENAMENX" || cmd == "COPY" || cmd == "RESTORE"
+            || cmd == "DEL" || cmd == "UNLINK" || cmd == "EXPIRE" || cmd == "PEXPIRE" || cmd == "EXPIREAT" || cmd == "PEXPIREAT" || cmd == "PERSIST" || cmd == "RENAME" || cmd == "RENAMENX" || cmd == "COPY" || cmd == "MOVE" || cmd == "RESTORE"
             || cmd == "HSET" || cmd == "HMSET" || cmd == "HSETNX" || cmd == "HDEL" || cmd == "HINCRBY" || cmd == "HINCRBYFLOAT" || cmd == "HEXPIRE" || cmd == "HPEXPIRE" || cmd == "HPERSIST"
             || cmd == "LPUSH" || cmd == "RPUSH" || cmd == "LPOP" || cmd == "RPOP" || cmd == "LSET" || cmd == "LTRIM" || cmd == "LREM" || cmd == "LINSERT" || cmd == "LMOVE"
             || cmd == "SADD" || cmd == "SREM" || cmd == "SPOP" || cmd == "SMOVE" || cmd == "SINTERSTORE" || cmd == "SUNIONSTORE" || cmd == "SDIFFSTORE"
@@ -209,11 +209,13 @@ priv fn acl_cmd_in_category(cmd: str, cat: str) -> bool {
             || cmd == "SETBIT" || cmd == "BITOP" || cmd == "BITFIELD" || cmd == "SORT"
             || cmd == "PFADD" || cmd == "PFMERGE" || cmd == "GEOADD" || cmd == "GEOSEARCHSTORE" || cmd == "GEORADIUS" || cmd == "GEORADIUSBYMEMBER"
             || cmd == "XADD" || cmd == "XDEL" || cmd == "XTRIM" || cmd == "XSETID" || cmd == "XGROUP" || cmd == "XREADGROUP" || cmd == "XACK" || cmd == "XCLAIM" || cmd == "XAUTOCLAIM"
-            || cmd == "FLUSHDB" || cmd == "FLUSHALL" || cmd == "EVAL" || cmd == "EVALSHA"
+            || cmd == "FLUSHDB" || cmd == "FLUSHALL" || cmd == "EVAL" || cmd == "EVALSHA" || cmd == "FCALL" || cmd == "FUNCTION"
     }
     if cat == "admin" || cat == "dangerous" {
         return cmd == "ACL" || cmd == "CONFIG" || cmd == "FLUSHDB" || cmd == "FLUSHALL" || cmd == "SAVE" || cmd == "BGSAVE"
-            || cmd == "BGREWRITEAOF" || cmd == "MONITOR" || cmd == "KEYS" || cmd == "SLOWLOG" || cmd == "SCRIPT" || cmd == "RESTORE" || cmd == "INFO"
+            || cmd == "BGREWRITEAOF" || cmd == "MONITOR" || cmd == "KEYS" || cmd == "SLOWLOG" || cmd == "COMMANDLOG"
+            || cmd == "SCRIPT" || cmd == "FUNCTION" || cmd == "RESTORE" || cmd == "INFO" || cmd == "SHUTDOWN"
+            || cmd == "LATENCY" || cmd == "PFDEBUG" || cmd == "PFSELFTEST"
     }
     if cat == "connection" {
         return cmd == "PING" || cmd == "ECHO" || cmd == "AUTH" || cmd == "HELLO" || cmd == "SELECT" || cmd == "QUIT" || cmd == "RESET" || cmd == "CLIENT"
@@ -227,14 +229,14 @@ priv fn acl_cmd_in_category(cmd: str, cat: str) -> bool {
     if cat == "set" { return cmd == "SADD" || cmd == "SREM" || cmd == "SISMEMBER" || cmd == "SMISMEMBER" || cmd == "SMEMBERS" || cmd == "SCARD" || cmd == "SPOP" || cmd == "SRANDMEMBER" || cmd == "SMOVE" || cmd == "SINTER" || cmd == "SINTERCARD" || cmd == "SINTERSTORE" || cmd == "SUNION" || cmd == "SUNIONSTORE" || cmd == "SDIFF" || cmd == "SDIFFSTORE" || cmd == "SSCAN" }
     if cat == "sortedset" { return (cmd.len() >= 2u64 && cmd.byte(0u64) == 90u8) || cmd == "BZPOPMIN" || cmd == "BZPOPMAX" || cmd == "BZMPOP" }
     if cat == "bitmap" { return cmd == "SETBIT" || cmd == "GETBIT" || cmd == "BITCOUNT" || cmd == "BITPOS" || cmd == "BITOP" || cmd == "BITFIELD" || cmd == "BITFIELD_RO" }
-    if cat == "hyperloglog" { return cmd == "PFADD" || cmd == "PFCOUNT" || cmd == "PFMERGE" }
+    if cat == "hyperloglog" { return cmd == "PFADD" || cmd == "PFCOUNT" || cmd == "PFMERGE" || cmd == "PFDEBUG" || cmd == "PFSELFTEST" }
     if cat == "geo" { return cmd.len() >= 3u64 && cmd.byte(0u64) == 71u8 && cmd.byte(1u64) == 69u8 && cmd.byte(2u64) == 79u8 }
     if cat == "stream" { return cmd.len() >= 2u64 && cmd.byte(0u64) == 88u8 }
     if cat == "pubsub" { return cmd == "PUBLISH" || cmd == "SUBSCRIBE" || cmd == "UNSUBSCRIBE" || cmd == "PSUBSCRIBE" || cmd == "PUNSUBSCRIBE" || cmd == "PUBSUB" || cmd == "SSUBSCRIBE" || cmd == "SUNSUBSCRIBE" || cmd == "SPUBLISH" }
     if cat == "transaction" { return cmd == "MULTI" || cmd == "EXEC" || cmd == "DISCARD" || cmd == "WATCH" || cmd == "UNWATCH" }
-    if cat == "scripting" { return cmd == "EVAL" || cmd == "EVAL_RO" || cmd == "EVALSHA" || cmd == "EVALSHA_RO" || cmd == "SCRIPT" }
-    if cat == "keyspace" { return cmd == "DEL" || cmd == "UNLINK" || cmd == "EXISTS" || cmd == "EXPIRE" || cmd == "PEXPIRE" || cmd == "EXPIREAT" || cmd == "PEXPIREAT" || cmd == "TTL" || cmd == "PTTL" || cmd == "PERSIST" || cmd == "TYPE" || cmd == "KEYS" || cmd == "SCAN" || cmd == "RENAME" || cmd == "RENAMENX" || cmd == "COPY" || cmd == "RANDOMKEY" || cmd == "TOUCH" || cmd == "DUMP" || cmd == "RESTORE" || cmd == "OBJECT" || cmd == "MEMORY" || cmd == "SORT" || cmd == "SORT_RO" }
-    if cat == "server" { return cmd == "INFO" || cmd == "CONFIG" || cmd == "DBSIZE" || cmd == "FLUSHDB" || cmd == "FLUSHALL" || cmd == "SAVE" || cmd == "BGSAVE" || cmd == "LASTSAVE" || cmd == "BGREWRITEAOF" || cmd == "SLOWLOG" || cmd == "MONITOR" || cmd == "TIME" || cmd == "COMMAND" || cmd == "ACL" }
+    if cat == "scripting" { return cmd == "EVAL" || cmd == "EVAL_RO" || cmd == "EVALSHA" || cmd == "EVALSHA_RO" || cmd == "SCRIPT" || cmd == "FUNCTION" || cmd == "FCALL" || cmd == "FCALL_RO" }
+    if cat == "keyspace" { return cmd == "DEL" || cmd == "UNLINK" || cmd == "EXISTS" || cmd == "EXPIRE" || cmd == "PEXPIRE" || cmd == "EXPIREAT" || cmd == "PEXPIREAT" || cmd == "TTL" || cmd == "PTTL" || cmd == "PERSIST" || cmd == "TYPE" || cmd == "KEYS" || cmd == "SCAN" || cmd == "RENAME" || cmd == "RENAMENX" || cmd == "COPY" || cmd == "MOVE" || cmd == "RANDOMKEY" || cmd == "TOUCH" || cmd == "DUMP" || cmd == "RESTORE" || cmd == "OBJECT" || cmd == "MEMORY" || cmd == "SORT" || cmd == "SORT_RO" }
+    if cat == "server" { return cmd == "INFO" || cmd == "CONFIG" || cmd == "DBSIZE" || cmd == "FLUSHDB" || cmd == "FLUSHALL" || cmd == "SAVE" || cmd == "BGSAVE" || cmd == "LASTSAVE" || cmd == "BGREWRITEAOF" || cmd == "SLOWLOG" || cmd == "COMMANDLOG" || cmd == "MONITOR" || cmd == "TIME" || cmd == "COMMAND" || cmd == "ACL" || cmd == "ROLE" || cmd == "WAIT" || cmd == "WAITAOF" || cmd == "SHUTDOWN" || cmd == "LATENCY" || cmd == "LOLWUT" }
     false
 }
 
@@ -277,6 +279,7 @@ priv fn acl_check_all_keys(u: AclUser, cmd: str, args: [std.bytes.Bytes]) -> Opt
     if u.all_keys || args.len() < 2u64 { return .None }
     if !acl_command_has_key_arg1(cmd)
         && cmd != "EVAL" && cmd != "EVAL_RO" && cmd != "EVALSHA" && cmd != "EVALSHA_RO"
+        && cmd != "FCALL" && cmd != "FCALL_RO"
         && cmd != "XREAD" && cmd != "XREADGROUP"
     {
         return .None
@@ -383,8 +386,8 @@ priv fn acl_check_all_keys(u: AclUser, cmd: str, args: [std.bytes.Bytes]) -> Opt
         return .None
     }
 
-    // EVAL / EVAL_RO / EVALSHA / EVALSHA_RO: numkeys at args[2], keys at 3..3+nk
-    if cmd == "EVAL" || cmd == "EVAL_RO" || cmd == "EVALSHA" || cmd == "EVALSHA_RO" {
+    // EVAL / EVAL_RO / EVALSHA / EVALSHA_RO / FCALL / FCALL_RO: numkeys at args[2], keys at 3..3+nk
+    if cmd == "EVAL" || cmd == "EVAL_RO" || cmd == "EVALSHA" || cmd == "EVALSHA_RO" || cmd == "FCALL" || cmd == "FCALL_RO" {
         if args.len() >= 3u64 {
             let nk = resp.parse_i64_strict(args[2].view_of()) ?? 0i64
             if nk > 0i64 {
@@ -423,8 +426,8 @@ priv fn acl_check_all_keys(u: AclUser, cmd: str, args: [std.bytes.Bytes]) -> Opt
         return .None
     }
 
-    // Default single-key command (args[2] for XINFO/XGROUP, args[1] for all others)
-    let key_idx: u64 = if cmd == "XINFO" || cmd == "XGROUP" {
+    // Default single-key command (args[2] for XINFO/XGROUP/PFDEBUG, args[1] for all others)
+    let key_idx: u64 = if cmd == "XINFO" || cmd == "XGROUP" || cmd == "PFDEBUG" {
         if args.len() >= 3u64 { 2u64 } else { 1u64 }
     } else {
         1u64
@@ -443,8 +446,11 @@ priv fn acl_command_has_key_arg1(cmd: str) -> bool {
         && cmd != "TIME" && cmd != "COMMAND" && cmd != "ACL" && cmd != "KEYS" && cmd != "SCAN"
         && cmd != "RANDOMKEY" && cmd != "MULTI" && cmd != "EXEC" && cmd != "DISCARD" && cmd != "UNWATCH"
         && cmd != "PUBLISH" && cmd != "SUBSCRIBE" && cmd != "UNSUBSCRIBE" && cmd != "PSUBSCRIBE"
-        && cmd != "PUNSUBSCRIBE" && cmd != "PUBSUB" && cmd != "SCRIPT" && cmd != "EVAL" && cmd != "EVAL_RO"
-        && cmd != "EVALSHA" && cmd != "EVALSHA_RO" && cmd != "XREAD" && cmd != "XREADGROUP"
+        && cmd != "PUNSUBSCRIBE" && cmd != "PUBSUB" && cmd != "SCRIPT" && cmd != "FUNCTION"
+        && cmd != "EVAL" && cmd != "EVAL_RO" && cmd != "EVALSHA" && cmd != "EVALSHA_RO"
+        && cmd != "FCALL" && cmd != "FCALL_RO" && cmd != "XREAD" && cmd != "XREADGROUP"
+        && cmd != "ROLE" && cmd != "WAIT" && cmd != "WAITAOF" && cmd != "SHUTDOWN"
+        && cmd != "LATENCY" && cmd != "COMMANDLOG" && cmd != "LOLWUT" && cmd != "PFSELFTEST"
 }
 
 /// Check if `username` is permitted to execute `(cmd, args)`.
@@ -471,7 +477,7 @@ pub fn acl_check_permission(
         return .Some(msg)
     }
     let sub_cmd_key: Option<str> = if args.len() >= 2u64
-        && (cmd == "ACL" || cmd == "CONFIG" || cmd == "CLIENT" || cmd == "XGROUP" || cmd == "XINFO" || cmd == "SCRIPT" || cmd == "SLOWLOG" || cmd == "PUBSUB" || cmd == "OBJECT" || cmd == "MEMORY")
+        && (cmd == "ACL" || cmd == "CONFIG" || cmd == "CLIENT" || cmd == "XGROUP" || cmd == "XINFO" || cmd == "SCRIPT" || cmd == "FUNCTION" || cmd == "SLOWLOG" || cmd == "COMMANDLOG" || cmd == "LATENCY" || cmd == "PUBSUB" || cmd == "OBJECT" || cmd == "MEMORY")
     {
         let sub = resp.bytes_to_ascii_upper(args[1].view_of())
         .Some("${cmd}|${sub}")

@@ -132,10 +132,16 @@ pub fn execute_with_mutation(
                 }
             }
         }
-        if options.slowlog_log_slower_than_us >= 0i64 && options.slowlog_max_len > 0u64 {
+        if (options.slowlog_log_slower_than_us >= 0i64 && options.slowlog_max_len > 0u64)
+            || options.latency_monitor_threshold_ms > 0i64
+        {
             let dur_us = store.now_wall_us() - t0_us
-            if dur_us >= options.slowlog_log_slower_than_us {
-                options.record_slowlog(t0_ns / 1_000_000_000i64, dur_us, args, sess.name)
+            let ts_sec = t0_ns / 1_000_000_000i64
+            if options.slowlog_log_slower_than_us >= 0i64 && options.slowlog_max_len > 0u64 && dur_us >= options.slowlog_log_slower_than_us {
+                options.record_slowlog(ts_sec, dur_us, args, sess.name)
+            }
+            if options.latency_monitor_threshold_ms > 0i64 {
+                options.record_latency("command", ts_sec, dur_us / 1000i64)
             }
         }
         return any_mut
@@ -170,10 +176,16 @@ pub fn execute_with_mutation(
     }
 
     execute_direct(mut st, mut sess, mut options, cmd, args, now_ms, mut out)
-    if cmd != "SLOWLOG" && options.slowlog_log_slower_than_us >= 0i64 && options.slowlog_max_len > 0u64 {
+    if (cmd != "SLOWLOG" && cmd != "COMMANDLOG" && options.slowlog_log_slower_than_us >= 0i64 && options.slowlog_max_len > 0u64)
+        || (cmd != "LATENCY" && options.latency_monitor_threshold_ms > 0i64)
+    {
         let dur_us = store.now_wall_us() - t0_us
-        if dur_us >= options.slowlog_log_slower_than_us {
-            options.record_slowlog(t0_ns / 1_000_000_000i64, dur_us, args, sess.name)
+        let ts_sec = t0_ns / 1_000_000_000i64
+        if cmd != "SLOWLOG" && cmd != "COMMANDLOG" && options.slowlog_log_slower_than_us >= 0i64 && options.slowlog_max_len > 0u64 && dur_us >= options.slowlog_log_slower_than_us {
+            options.record_slowlog(ts_sec, dur_us, args, sess.name)
+        }
+        if cmd != "LATENCY" && options.latency_monitor_threshold_ms > 0i64 {
+            options.record_latency("command", ts_sec, dur_us / 1000i64)
         }
     }
     is_waking_command(cmd)
@@ -718,6 +730,10 @@ priv fn execute_extended(
         handle_pfcount(mut st, sess, args, now_ms, mut out)
     } else if cmd == "PFMERGE" {
         handle_pfmerge(mut st, sess, args, now_ms, mut out)
+    } else if cmd == "PFDEBUG" {
+        handle_pfdebug(mut st, sess, args, now_ms, mut out)
+    } else if cmd == "PFSELFTEST" {
+        handle_pfselftest(args, mut out)
     // Geospatial
     } else if cmd == "GEOADD" {
         handle_geoadd(mut st, sess, args, now_ms, mut out)
@@ -784,8 +800,27 @@ priv fn execute_extended(
         handle_eval(mut st, mut sess, mut options, args, true, true, now_ms, mut out)
     } else if cmd == "SCRIPT" {
         handle_script(mut options, args, mut out)
-    } else if cmd == "FUNCTION" && args.len() >= 2u64 && resp.bytes_eq_ascii_ci(args[1].view_of(), "FLUSH") {
-        resp.encode_ok(mut out)
+    } else if cmd == "FUNCTION" {
+        handle_function(mut options, sess, args, mut out)
+    } else if cmd == "FCALL" {
+        handle_fcall(mut st, mut sess, mut options, args, false, now_ms, mut out)
+    } else if cmd == "FCALL_RO" {
+        handle_fcall(mut st, mut sess, mut options, args, true, now_ms, mut out)
+    // Single-Node Server & Generic Commands (Tier 1)
+    } else if cmd == "MOVE" {
+        handle_move(mut st, sess, args, now_ms, mut out)
+    } else if cmd == "ROLE" {
+        handle_role(args, mut out)
+    } else if cmd == "WAIT" {
+        handle_wait(args, mut out)
+    } else if cmd == "WAITAOF" {
+        handle_waitaof(options, args, mut out)
+    } else if cmd == "LATENCY" {
+        handle_latency(mut options, args, mut out)
+    } else if cmd == "COMMANDLOG" {
+        handle_commandlog(mut options, args, mut out)
+    } else if cmd == "LOLWUT" {
+        handle_lolwut(args, mut out)
     } else {
         return false
     }

@@ -148,5 +148,39 @@ priv fn try_handle_persist_cmd(
         return true
     }
 
+    if cmd == "WAITAOF" {
+        if args.len() != 4u64 {
+            resp.encode_error(mut slots[sidx].tx, "ERR wrong number of arguments for 'waitaof' command")
+            return true
+        }
+        let .Some(nl) = resp.parse_i64_strict(args[1].view_of()) else {
+            resp.encode_error(mut slots[sidx].tx, "ERR value is not an integer or out of range")
+            return true
+        }
+        let .Some(nr) = resp.parse_i64_strict(args[2].view_of()) else {
+            resp.encode_error(mut slots[sidx].tx, "ERR value is not an integer or out of range")
+            return true
+        }
+        let .Some(to) = resp.parse_i64_strict(args[3].view_of()) else {
+            resp.encode_error(mut slots[sidx].tx, "ERR value is not an integer or out of range")
+            return true
+        }
+        if nl < 0i64 || nr < 0i64 || to < 0i64 {
+            resp.encode_error(mut slots[sidx].tx, "ERR invalid WAITAOF arguments")
+            return true
+        }
+        if nl > 0i64 && !opts.appendonly {
+            resp.encode_error(mut slots[sidx].tx, "ERR WAITAOF cannot be used when local AOF is disabled")
+            return true
+        }
+        if opts.appendonly {
+            aof.flush(now_ms)
+        }
+        resp.encode_array_header(mut slots[sidx].tx, 2u64)
+        resp.encode_int(mut slots[sidx].tx, if opts.appendonly { 1i64 } else { 0i64 })
+        resp.encode_int(mut slots[sidx].tx, 0i64)
+        return true
+    }
+
     false
 }

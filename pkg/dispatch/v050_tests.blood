@@ -115,3 +115,45 @@ test "lua 5.1 EVAL EVAL_RO EVALSHA SCRIPT LOAD redis.call and pcall" {
         assert pc.contains("not an integer")
     }
 }
+
+test "valkey functions FUNCTION LOAD LIST STATS DUMP RESTORE DELETE FCALL FCALL_RO" {
+    provide { std.sys.Clock.Live } {
+        let st = store.Store.new(2u32)
+        let sess = Session.new(1u64, false)
+        let opts = RuntimeOptions.default()
+        let lib = "#!lua name=mylib\nredis.register_function('add_set', function(keys, args) redis.call('SET', keys[1], args[1]); return redis.call('GET', keys[1]) end)\nredis.register_function{function_name='ro_echo', callback=function(keys, args) return args[1] end, flags={'no-writes'}}"
+        assert run_cmd_str(mut st, mut sess, mut opts, ["FUNCTION", "LOAD", lib]) == "$5\r\nmylib\r\n"
+        assert run_cmd_str(mut st, mut sess, mut opts, ["FCALL", "add_set", "1", "fk:1", "val42"]) == "$5\r\nval42\r\n"
+        assert run_cmd_str(mut st, mut sess, mut opts, ["FCALL_RO", "ro_echo", "0", "hi"]) == "$2\r\nhi\r\n"
+        assert run_cmd_str(mut st, mut sess, mut opts, ["FCALL_RO", "add_set", "1", "fk:1", "x"]).starts_with("-ERR")
+        let lst = run_cmd_str(mut st, mut sess, mut opts, ["FUNCTION", "LIST", "WITHCODE"])
+        assert lst.contains("mylib") && lst.contains("add_set") && lst.contains("ro_echo")
+        let stats = run_cmd_str(mut st, mut sess, mut opts, ["FUNCTION", "STATS"])
+        assert stats.contains("libraries_count") && stats.contains("functions_count")
+        assert run_cmd_str(mut st, mut sess, mut opts, ["FUNCTION", "DELETE", "mylib"]) == "+OK\r\n"
+        assert run_cmd_str(mut st, mut sess, mut opts, ["FCALL", "add_set", "1", "fk:1", "x"]).starts_with("-ERR")
+    }
+}
+
+test "tier 1 single-node commands MOVE ROLE WAIT WAITAOF LATENCY COMMANDLOG PFDEBUG PFSELFTEST LOLWUT" {
+    provide { std.sys.Clock.Live } {
+        let st = store.Store.new(4u32)
+        let sess = Session.new(1u64, false)
+        let opts = RuntimeOptions.default()
+        assert run_cmd_str(mut st, mut sess, mut opts, ["SET", "mk", "mv"]) == "+OK\r\n"
+        assert run_cmd_str(mut st, mut sess, mut opts, ["MOVE", "mk", "1"]) == ":1\r\n"
+        assert run_cmd_str(mut st, mut sess, mut opts, ["GET", "mk"]) == "$-1\r\n"
+        assert run_cmd_str(mut st, mut sess, mut opts, ["SELECT", "1"]) == "+OK\r\n"
+        assert run_cmd_str(mut st, mut sess, mut opts, ["GET", "mk"]) == "$2\r\nmv\r\n"
+        assert run_cmd_str(mut st, mut sess, mut opts, ["ROLE"]).contains("master")
+        assert run_cmd_str(mut st, mut sess, mut opts, ["WAIT", "0", "0"]) == ":0\r\n"
+        assert run_cmd_str(mut st, mut sess, mut opts, ["WAITAOF", "0", "0", "0"]) == "*2\r\n:0\r\n:0\r\n"
+        assert run_cmd_str(mut st, mut sess, mut opts, ["PFADD", "ph", "a", "b"]) == ":1\r\n"
+        assert run_cmd_str(mut st, mut sess, mut opts, ["PFDEBUG", "ENCODING", "ph"]) == "+dense\r\n"
+        assert run_cmd_str(mut st, mut sess, mut opts, ["PFSELFTEST"]) == "+OK\r\n"
+        assert run_cmd_str(mut st, mut sess, mut opts, ["LATENCY", "LATEST"]) == "*0\r\n"
+        assert run_cmd_str(mut st, mut sess, mut opts, ["LATENCY", "DOCTOR"]).contains("latency")
+        assert run_cmd_str(mut st, mut sess, mut opts, ["COMMANDLOG", "LEN", "SLOW"]) == ":0\r\n"
+        assert run_cmd_str(mut st, mut sess, mut opts, ["LOLWUT"]).contains("bloodkey ver.")
+    }
+}

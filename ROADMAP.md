@@ -30,14 +30,12 @@
 - **v0.4.2**: Single-core zero-alloc RESP span parser, flat open-addressed `KeyIndex`, borrowed-slice fast-path dispatch, zero-memmove RX cursor (**6.17M ops/sec**, **2.34x–3.46x** Valkey 8.1.0 on 1 core)
 - **v0.4.3**: Multi-core sharded reactor (`--shards N` / `--shards auto`, 64 lock-striped buckets, 64-command pipeline lock-coalescing, lock-free `PING`, **11.55M ops/sec** `PING_INLINE`, **2x** multi-key scaling over 1 core)
 
-## v0.5.0 — Extended Valkey API Surface ✅ (Current)
-- **HyperLogLog**: `PFADD`, `PFCOUNT`, `PFMERGE` (Valkey-wire-compatible 12 KB `HYLL` dense register encoding)
-- **Geospatial (10/10, 100%)**: `GEOADD`, `GEOPOS`, `GEODIST`, `GEOHASH`, `GEOSEARCH`, `GEOSEARCHSTORE`, `GEORADIUS*`
-- **Streams & Consumer Groups (15/15, 100%)**: `XADD`, `XLEN`, `XRANGE`, `XREVRANGE`, `XDEL`, `XTRIM`, `XSETID`, `XREAD` (incl. `BLOCK`), `XGROUP`, `XREADGROUP`, `XACK`, `XPENDING`, `XCLAIM`, `XAUTOCLAIM`, `XINFO` + RDB/BKDB/AOF persistence
-- **ACL v2**: Multi-user `AUTH`/`HELLO`, `ACL SETUSER/DELUSER/GETUSER/LIST/USERS/WHOAMI/CAT/GENPASS/LOG/DRYRUN`, subcommand `+cmd|subcmd`, SHA-256 password hashing, and audit log
-- **Sandboxed Lua 5.1 Scripting**: `EVAL`, `EVAL_RO`, `EVALSHA`, `EVALSHA_RO`, `SCRIPT LOAD/EXISTS/FLUSH/DEBUG`, `redis.call`/`pcall`/`sha1hex`, `KEYS`/`ARGV` via Blood's first-party zero-FFI `lua` package
+## v0.5.x — Extended Valkey API Surface, Hardening & 100% Single-Node Parity ✅ (Current: v0.5.2)
+- **v0.5.0**: HyperLogLog (`PFADD`/`PFCOUNT`/`PFMERGE`), Geospatial (10/10, 100%), Streams & Consumer Groups (15/15, 100% + `XREAD BLOCK` + RDB/BKDB/AOF persistence), ACL v2 multi-user auth, and zero-FFI Sandboxed Lua 5.1 scripting (`EVAL`/`EVAL_RO`/`EVALSHA`/`SCRIPT`).
+- **v0.5.1**: Deep security & performance hardening (ACL v2 multi-key/channel/blocking/`EXEC` enforcement, fail-closed `EVAL_RO` allowlist, inline small-hash buffer, pre-compiled Lua bytecode cache, 36/36 security probes).
+- **v0.5.2**: **100% single-node Valkey 8.1 parity (`228 / 243` = 93.8%, 13 command groups at 100%)** — Valkey Functions (`FUNCTION LOAD/LIST/STATS/DUMP/RESTORE/DELETE`, `FCALL`/`FCALL_RO`), `PFDEBUG`/`PFSELFTEST`, `MOVE`, `ROLE`, `WAIT`/`WAITAOF`, `SHUTDOWN`, `LATENCY`, `COMMANDLOG`, and `LOLWUT` (41/41 security probes, 43/43 `valkey-py` suites, 37/37 Blood tests).
 
-## v0.5.x+ — Deep Security & Performance Audit + Launch
-- Adversarial security audit covering Streams, ACL v2, and Lua 5.1 sandboxing
-- Next-round performance optimizations (zero-alloc small-hash overwrites, multi-core `HSET` scaling, Lua VM reuse/caching)
-- Optional TLS (`tls.io`), Valkey Cluster slot routing, and Functions (`FUNCTION LOAD`/`FCALL`)
+## v0.6.x+ — Distributed HA, TLS & Cluster
+- Replication (`REPLICAOF`/`SLAVEOF`, `PSYNC`/`SYNC`, `REPLCONF`, `FAILOVER`, `MIGRATE`)
+- Optional TLS (`tls.io`)
+- Valkey Cluster slot routing (`CLUSTER`, `ASKING`, `READONLY`, `READWRITE`, `RESTORE-ASKING`)

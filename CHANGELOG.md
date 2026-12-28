@@ -5,6 +5,23 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.5.2] — 2026-12-27
+
+**100% single-node Valkey 8.1 parity**: implements all 13 remaining single-node Valkey 8.1 commands (**`228 / 243` = 93.8% overall**, **13 command groups at 100%**), adding Valkey Functions (`FUNCTION`/`FCALL`/`FCALL_RO`), `PFDEBUG`/`PFSELFTEST`, `MOVE`, `ROLE`, `WAIT`, `WAITAOF`, `SHUTDOWN`, `LATENCY`, `COMMANDLOG`, and `LOLWUT`.
+
+### Added
+- **Valkey Functions (`pkg/dispatch/function_cmds.blood`, `scripting` 8/8 = 100%)**: Full `FUNCTION LOAD [REPLACE]`, `DELETE`, `LIST [LIBRARYNAME] [WITHCODE]`, `FLUSH`, `STATS`, `DUMP` (`BKFN` binary envelope), `RESTORE [FLUSH|APPEND|REPLACE]`, `FCALL`, and `FCALL_RO` on Blood's zero-FFI sandboxed Lua 5.1 engine with `#!lua name=<lib>` metadata validation, `redis.register_function`, `no-writes` flag enforcement, and ACL multi-key verification.
+- **HyperLogLog Debug & Self-Test (`pkg/store/hll.blood`, `pkg/dispatch/hll_cmds.blood`, `hyperloglog` 5/5 = 100%)**: Added `PFDEBUG` (`ENCODING`, `TODENSE`, `GETREG`, `DECODE`) and `PFSELFTEST`.
+- **Single-Node Server & Generic Commands (`pkg/dispatch/server_ext_cmds.blood`, `pkg/store/store.blood`, `pkg/server/persist_cmds.blood`, `pkg/server/server.blood`)**:
+  - `MOVE key db` (cross-DB atomic move with `generic` at `28/29` = 97%, only multi-node `MIGRATE` remaining).
+  - `ROLE`, `WAIT`, and `WAITAOF` (flushes AOF before replying `[1, 0]` when `appendonly` is enabled).
+  - `SHUTDOWN [SAVE|NOSAVE|NOW|FORCE|ABORT]` gated by ACL v2 `@admin`/`@dangerous` permissions with optional final snapshot and graceful AOF flush.
+  - `LATENCY` (`LATEST`, `HISTORY`, `RESET`, `DOCTOR`, `GRAPH`) with `CONFIG GET/SET latency-monitor-threshold`, `COMMANDLOG` (`GET`, `LEN`, `RESET`), and `LOLWUT`.
+- **Verification & Security**:
+  - Expanded adversarial security probes (`tools/conformance/security_probe.py`) from 36 to **41/41** (invalid `FUNCTION LOAD` shebang/engine/name/>1MB code, malformed `FUNCTION RESTORE` blobs, `FCALL_RO` write block, `FCALL` ACL multi-key enforcement, non-admin `SHUTDOWN` denial, `WAIT`/`WAITAOF` bounds, and contradictory `SHUTDOWN` flags).
+  - Expanded Blood unit tests to **37/37** (`0` lint findings), `valkey-py` RESP2/RESP3 conformance suites to **43/43** (including `SHUTDOWN NOSAVE` graceful exit and `FUNCTION DUMP`/`RESTORE`/`FCALL`), and `sharded_suite.py` **4/4**.
+  - Verified zero performance regression vs Valkey 8.1.0 (`11.10M ops/sec` `PING_INLINE` **4.74x** Valkey, `6.85M` `SET` hotkey **3.90x**, `5.96M` `GET r=100k` **2.73x**, `5.19M` `SET r=100k` **3.44x**).
+
 ## [0.5.1] — 2026-12-27
 
 Post-`v0.5.0` deep security & performance hardening release across the full 215-command API surface.

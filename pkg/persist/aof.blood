@@ -127,7 +127,7 @@ pub fn is_aof_write_command(cmd_upper: str) -> bool {
         || cmd_upper == "RENAMENX" || cmd_upper == "COPY" || cmd_upper == "EXPIRE"
         || cmd_upper == "PEXPIRE" || cmd_upper == "EXPIREAT" || cmd_upper == "PEXPIREAT"
         || cmd_upper == "PERSIST" || cmd_upper == "FLUSHDB" || cmd_upper == "FLUSHALL"
-        || cmd_upper == "SWAPDB" || cmd_upper == "RESTORE"
+        || cmd_upper == "SWAPDB" || cmd_upper == "MOVE" || cmd_upper == "RESTORE"
         || cmd_upper == "HSET" || cmd_upper == "HMSET" || cmd_upper == "HSETNX"
         || cmd_upper == "HDEL" || cmd_upper == "HINCRBY" || cmd_upper == "HINCRBYFLOAT"
         || cmd_upper == "HEXPIRE" || cmd_upper == "HPEXPIRE" || cmd_upper == "HEXPIREAT"
@@ -146,5 +146,7 @@ pub fn is_aof_write_command(cmd_upper: str) -> bool {
         || cmd_upper == "ZREMRANGEBYSCORE" || cmd_upper == "ZREMRANGEBYLEX"
         || cmd_upper == "ZUNIONSTORE" || cmd_upper == "ZINTERSTORE" || cmd_upper == "ZDIFFSTORE"
         || cmd_upper == "SETBIT" || cmd_upper == "BITOP" || cmd_upper == "BITFIELD"
-        || cmd_upper == "SORT"
+        || cmd_upper == "SORT" || cmd_upper == "PFADD" || cmd_upper == "PFMERGE"
+        || cmd_upper == "GEOADD" || cmd_upper == "GEOSEARCHSTORE"
+        || cmd_upper == "XADD" || cmd_upper == "XDEL" || cmd_upper == "XTRIM" || cmd_upper == "XSETID"
 }

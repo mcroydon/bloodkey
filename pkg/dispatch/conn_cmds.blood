@@ -292,6 +292,7 @@ priv fn handle_config(mut opts: RuntimeOptions, args: [std.bytes.Bytes], mut out
             ("proto-max-bulk-len", "${opts.proto_max_bulk_len}")
             ("slowlog-log-slower-than", "${opts.slowlog_log_slower_than_us}")
             ("slowlog-max-len", "${opts.slowlog_max_len}")
+            ("latency-monitor-threshold", "${opts.latency_monitor_threshold_ms}")
             ("loglevel", opts.log_level.clone())
             ("dir", opts.dir.clone())
             ("dbfilename", opts.dbfilename.clone())
@@ -375,6 +376,16 @@ priv fn handle_config(mut opts: RuntimeOptions, args: [std.bytes.Bytes], mut out
                     return
                 }
                 opts.slowlog_max_len = ml.to_u64()
+            } else if resp.bytes_eq_ascii_ci(k, "latency-monitor-threshold") {
+                let .Some(lm) = resp.parse_i64_strict(v) else {
+                    resp.encode_error(mut out, "ERR Invalid argument for CONFIG SET 'latency-monitor-threshold'")
+                    return
+                }
+                if lm < 0i64 {
+                    resp.encode_error(mut out, "ERR Invalid argument for CONFIG SET 'latency-monitor-threshold'")
+                    return
+                }
+                opts.latency_monitor_threshold_ms = lm
             } else if resp.bytes_eq_ascii_ci(k, "loglevel") {
                 opts.log_level = resp.bytes_to_str_lossy(v)
             } else if resp.bytes_eq_ascii_ci(k, "maxmemory") {

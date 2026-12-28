@@ -298,6 +298,64 @@ def run_probes(binary: str) -> int:
         r_hll = send_raw(port, resp_cmd(b"PFCOUNT", b"bad:hll"))
         check("Malformed HYLL string rejected cleanly", r_hll.startswith(b"-WRONGTYPE"), repr(r_hll))
 
+        # 14q. FUNCTION LOAD invalid shebang & oversized library rejected
+        r_fn1 = send_raw(port, resp_cmd(b"FUNCTION", b"LOAD", b"return 1"))
+        r_fn2 = send_raw(port, resp_cmd(b"FUNCTION", b"LOAD", b"#!python name=evil\npass"))
+        r_fn3 = send_raw(port, resp_cmd(b"FUNCTION", b"LOAD", b"#!lua name=bad/name\nreturn 1"))
+        r_fn4 = send_raw(port, resp_cmd(b"FUNCTION", b"LOAD", b"#!lua name=big\n--" + b"x" * 1_100_000))
+        check(
+            "FUNCTION LOAD rejects bad shebang/engine/name & >1MB code",
+            all(r.startswith(b"-ERR") for r in (r_fn1, r_fn2, r_fn3, r_fn4)),
+            repr((r_fn1, r_fn2, r_fn3, r_fn4)),
+        )
+
+        # 14r. FUNCTION RESTORE rejects corrupted/truncated binary blobs safely
+        r_frest1 = send_raw(port, resp_cmd(b"FUNCTION", b"RESTORE", b"NOT_BKFN"))
+        r_frest2 = send_raw(port, resp_cmd(b"FUNCTION", b"RESTORE", b"BKFN\x00\x00\x00\x99\xff\xff"))
+        check(
+            "FUNCTION RESTORE rejects malformed/truncated payloads",
+            r_frest1.startswith(b"-ERR") and r_frest2.startswith(b"-ERR"),
+            repr((r_frest1, r_frest2)),
+        )
+
+        # 14s. FCALL_RO blocks write functions & FCALL enforces ACL multi-key permissions
+        lib_sec = (
+            b"#!lua name=seclib\n"
+            b"redis.register_function('wfn', function(k, a) return redis.call('SET', k[1], a[1]) end)\n"
+            b"redis.register_function{function_name='rfn', callback=function(k, a) return redis.call('GET', k[1]) end, flags={'no-writes'}}"
+        )
+        send_raw(port, resp_cmd(b"FUNCTION", b"LOAD", b"REPLACE", lib_sec))
+        r_fcro = send_raw(port, resp_cmd(b"FCALL_RO", b"wfn", b"1", b"k1", b"v1"))
+        send_raw(port, resp_cmd(b"ACL", b"SETUSER", b"fnuser", b"on", b">fpw", b"~fn:*", b"+fcall", b"+fcall_ro", b"+get"))
+        r_fckey = send_raw(port, resp_cmd(b"AUTH", b"fnuser", b"fpw") + resp_cmd(b"FCALL_RO", b"rfn", b"1", b"secret:k"))
+        r_fcshut = send_raw(port, resp_cmd(b"AUTH", b"fnuser", b"fpw") + resp_cmd(b"SHUTDOWN", b"NOSAVE"))
+        send_raw(port, resp_cmd(b"ACL", b"DELUSER", b"fnuser"))
+        send_raw(port, resp_cmd(b"FUNCTION", b"DELETE", b"seclib"))
+        check(
+            "FCALL_RO blocks write fn, FCALL enforces ACL keys, non-admin SHUTDOWN blocked",
+            r_fcro.startswith(b"-ERR") and b"-NOPERM" in r_fckey and b"-NOPERM" in r_fcshut,
+            repr((r_fcro, r_fckey, r_fcshut)),
+        )
+
+        # 14t. WAIT / WAITAOF negative & invalid args rejected cleanly
+        r_w1 = send_raw(port, resp_cmd(b"WAIT", b"-1", b"0"))
+        r_w2 = send_raw(port, resp_cmd(b"WAITAOF", b"1", b"0", b"0"))
+        r_w3 = send_raw(port, resp_cmd(b"WAITAOF", b"-1", b"0", b"0"))
+        check(
+            "WAIT / WAITAOF reject negative args and local AOF when disabled",
+            r_w1.startswith(b"-ERR") and r_w2.startswith(b"-ERR") and r_w3.startswith(b"-ERR"),
+            repr((r_w1, r_w2, r_w3)),
+        )
+
+        # 14u. SHUTDOWN invalid flags rejected without terminating server
+        r_sh_bad = send_raw(port, resp_cmd(b"SHUTDOWN", b"SAVE", b"NOSAVE"))
+        r_sh_ab = send_raw(port, resp_cmd(b"SHUTDOWN", b"ABORT"))
+        check(
+            "SHUTDOWN rejects contradictory flags & ABORT without stopping server",
+            r_sh_bad.startswith(b"-ERR") and r_sh_ab.startswith(b"-ERR") and send_raw(port, resp_cmd(b"PING")) == b"+PONG\r\n",
+            repr((r_sh_bad, r_sh_ab)),
+        )
+
         # 15. Process health check (zero traps)
         check("Server alive after all probes", proc.poll() is None and auth_proc.poll() is None)
 
