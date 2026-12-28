@@ -1,11 +1,12 @@
 Package {
     name: "bloodkey_cli"
-    version: "0.5.3"
+    version: "0.6.0"
     entry: "bloodkey_cli.main"
     caps: [.Clock, .Env, .Fs, .Net, .Random, .Stdio]
     test_caps: [.Clock, .Env, .Fs, .Net, .Random, .Stdio]
     deps: [
         Dep { name: "resp" }
         Dep { name: "redis", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
     ]
 }

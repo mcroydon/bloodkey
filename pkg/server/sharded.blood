@@ -34,6 +34,12 @@ priv const STAG_HSET: u64 = 0x4853_4554u64
 priv const STAG_HGET: u64 = 0x4847_4554u64
 priv const STAG_ZADD: u64 = 0x5a41_4444u64
 
+@derive(Copy)
+priv struct AcceptedConn {
+    fd: i32
+    is_tls: bool
+}
+
 priv struct ShardedParsedCmd {
     spans: [resp.Span; 8]
     argc: u64
@@ -516,15 +522,20 @@ priv fn run_shard_worker(
     wid: u64,
     worker_count: u64,
     buckets: [std.sync.Mutex<store.Store>],
-    inbox: std.sync.Mutex<Vec<i32>>,
+    inbox: std.sync.Mutex<Vec<AcceptedConn>>,
     wake_rx_raw: i32,
     opts: dispatch.RuntimeOptions,
     max_resp_depth: u32,
+    tls_box: std.sync.Mutex<Option<tls.TlsServer>>,
     stop_flag: std.sync.Atomic<bool>,
     total_cmds: std.sync.Atomic<u64>,
     active_clients: std.sync.Atomic<u64>,
     next_client_id: std.sync.Atomic<u64>,
-) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let tls_srv_opt: Option<tls.TlsServer> = tls_box.with { mut o =>
+        std.mem.replace(mut o, .None)
+    }
+    defer { close_tls_server_opt(move tls_srv_opt) }
     let poller = try { std.sys.Poll.open()? } catch { std.sys.IoError { .. } => return }
     let _ = try {
         std.sys.Poll.register(
@@ -539,6 +550,7 @@ priv fn run_shard_worker(
     }
 
     let slots: Vec<ClientSlot> = []
+    let tls_slots = Vec.new_linear<SlotTls>()
     let free_slots: Vec<u64> = []
     let events = Vec.with_capacity<std.sys.PollEvent>(256u64)
     let batch_buf = Vec.with_capacity<ShardedParsedCmd>(MAX_SHARD_BATCH)
@@ -564,27 +576,42 @@ priv fn run_shard_worker(
         if stop_flag.load(.Acquire) { break }
         let now_ms = store.now_wall_ms()
 
-        // Drain any remaining pipelined RX buffered from previous tick
+        // Drain any remaining pipelined RX (or buffered TLS records) from previous tick
         if has_pending_rx {
             has_pending_rx = false
             for sidx in 0u64..slots.len() {
-                if slots[sidx].active && !slots[sidx].closing && slots[sidx].rx_off < slots[sidx].rx.len() {
+                let has_wire = slots[sidx].is_tls && slots[sidx].wire_rx.len() > 0u64 && !slot_tls_is_handshaking(tls_slots[sidx])
+                if slots[sidx].active && !slots[sidx].closing && (slots[sidx].rx_off < slots[sidx].rx.len() || has_wire) {
+                    if has_wire {
+                        let (tls_ok, tls_eof, more_wire) = tls_process_incoming(
+                            mut tls_slots[sidx],
+                            mut slots[sidx].wire_rx,
+                            mut slots[sidx].rx,
+                            slots[sidx].rx_off,
+                            opts.client_query_buffer_limit,
+                            mut slots[sidx].wire_tx,
+                        )
+                        if more_wire { has_pending_rx = true }
+                        if !tls_ok || tls_eof { slots[sidx].closing = true }
+                    }
                     let before = slots[sidx].rx.len() - slots[sidx].rx_off
-                    let _ = process_sharded_slot_rx(
-                        buckets,
-                        mut slots[sidx],
-                        mut batch_buf,
-                        opts,
-                        limits,
-                        now_ms,
-                        worker_count,
-                        total_cmds,
-                        active_clients,
-                    )
-                    let drop_c = !flush_slot_tx(mut slots[sidx])
-                        || (slots[sidx].closing && slots[sidx].tx_off >= slots[sidx].tx.len())
+                    if before > 0u64 && !slots[sidx].closing {
+                        let _ = process_sharded_slot_rx(
+                            buckets,
+                            mut slots[sidx],
+                            mut batch_buf,
+                            opts,
+                            limits,
+                            now_ms,
+                            worker_count,
+                            total_cmds,
+                            active_clients,
+                        )
+                    }
+                    let drop_c = !flush_slot_io(mut slots[sidx], mut tls_slots[sidx])
+                        || (slots[sidx].closing && !slot_has_pending_write(slots[sidx]))
                     if drop_c {
-                        close_slot(mut poller, mut slots[sidx], mut local_clients)
+                        close_slot_with_tls(mut poller, mut slots[sidx], mut tls_slots[sidx], mut local_clients)
                         let _ = active_clients.fetch_sub(1u64, .Relaxed)
                         free_slots.push(sidx)
                     } else {
@@ -601,22 +628,42 @@ priv fn run_shard_worker(
             if tok == TOKEN_WAKE {
                 drain_wake_fd(wake_rx_raw, mut wake_scratch)
                 // Pull all newly handed-off client FDs from inbox
-                let new_fds: Vec<i32> = inbox.with { mut q =>
-                    let out: Vec<i32> = []
-                    for fd in q { out.push(fd) }
+                let new_conns: Vec<AcceptedConn> = inbox.with { mut q =>
+                    let out: Vec<AcceptedConn> = []
+                    for ac in q { out.push(ac) }
                     q.clear()
                     out
                 }
-                for raw_cfd in new_fds {
+                for ac in new_conns {
                     let cid = next_client_id.fetch_add(1u64, .Relaxed)
+                    let init_tls: SlotTls = if ac.is_tls {
+                        if tls_srv_opt is .Some(ts) {
+                            let .Some(seed) = random_tls_seed32() else {
+                                close_raw_fd(ac.fd)
+                                let _ = active_clients.fetch_sub(1u64, .Relaxed)
+                                continue
+                            }
+                            SlotTls.Handshaking { hs: ts.handshake(seed), started_ms: now_ms }
+                        } else {
+                            close_raw_fd(ac.fd)
+                            let _ = active_clients.fetch_sub(1u64, .Relaxed)
+                            continue
+                        }
+                    } else {
+                        SlotTls.Plain
+                    }
                     let new_slot = ClientSlot {
                         active: true
-                        fd: raw_cfd
+                        fd: ac.fd
                         interest: INTEREST_NONE
+                        is_tls: ac.is_tls
                         rx: std.bytes.Bytes.with_capacity(4096u64)
                         rx_off: 0u64
                         tx: std.bytes.Bytes.with_capacity(4096u64)
                         tx_off: 0u64
+                        wire_rx: if ac.is_tls { std.bytes.Bytes.with_capacity(TLS_RECORD_BUF_CAP) } else { std.bytes.Bytes.new() }
+                        wire_tx: if ac.is_tls { std.bytes.Bytes.with_capacity(TLS_RECORD_BUF_CAP) } else { std.bytes.Bytes.new() }
+                        wire_tx_off: 0u64
                         session: dispatch.Session.new(cid, require_auth)
                         blocked: .None
                         last_active_ms: now_ms
@@ -625,10 +672,14 @@ priv fn run_shard_worker(
                     let sidx: u64 = if free_slots.len() > 0u64 {
                         let fi = free_slots.pop() ?? 0u64
                         slots[fi] = move new_slot
+                        let old_t = std.mem.replace(mut tls_slots[fi], move init_tls)
+                        let dummy_b = std.bytes.Bytes.new()
+                        slot_tls_close(move old_t, mut dummy_b, false)
                         fi
                     } else {
                         let ni = slots.len()
                         slots.push(move new_slot)
+                        tls_slots.push_linear(move init_tls)
                         ni
                     }
                     local_clients = local_clients + 1u32
@@ -643,68 +694,145 @@ priv fn run_shard_worker(
                     let f = std.os.from_raw(slots[sidx].fd)
                     let read_ok = true
                     let peer_eof = false
-                    for _ in 0u32..4u32 {
-                        let got: i64 = try {
-                            let n = std.sys.Net.recv_upto(f, mut slots[sidx].rx, IO_READ_CHUNK)?
-                            n.to_i64()
-                        } catch {
-                            err => if is_would_block(err) { -2i64 } else { -1i64 }
+                    if slots[sidx].is_tls {
+                        let max_wire = if slot_tls_is_handshaking(tls_slots[sidx]) {
+                            TLS_WIRE_RX_CAP
+                        } else {
+                            opts.client_query_buffer_limit + TLS_WIRE_RX_CAP
                         }
-                        if got == 0i64 {
-                            peer_eof = true
-                            break
-                        } else if got == -2i64 {
-                            break
-                        } else if got < 0i64 {
-                            read_ok = false
-                            break
+                        for _ in 0u32..4u32 {
+                            let got: i64 = try {
+                                let n = std.sys.Net.recv_upto(f, mut slots[sidx].wire_rx, IO_READ_CHUNK)?
+                                n.to_i64()
+                            } catch {
+                                err => if is_would_block(err) { -2i64 } else { -1i64 }
+                            }
+                            if got == 0i64 {
+                                peer_eof = true
+                                break
+                            } else if got == -2i64 {
+                                break
+                            } else if got < 0i64 {
+                                read_ok = false
+                                break
+                            }
+                            if slots[sidx].wire_rx.len() > max_wire {
+                                read_ok = false
+                                break
+                            }
+                            if got < IO_READ_CHUNK.to_i64() { break }
                         }
-                        if (slots[sidx].rx.len() - slots[sidx].rx_off) > opts.client_query_buffer_limit {
-                            resp.encode_error(mut slots[sidx].tx, "ERR Protocol error: client query buffer limit exceeded")
-                            slots[sidx].closing = true
-                            break
+                        let _ = std.os.into_raw(move f)
+                        if !read_ok {
+                            drop_conn = true
+                        } else {
+                            let (tls_ok, tls_eof, more_wire) = tls_process_incoming(
+                                mut tls_slots[sidx],
+                                mut slots[sidx].wire_rx,
+                                mut slots[sidx].rx,
+                                slots[sidx].rx_off,
+                                opts.client_query_buffer_limit,
+                                mut slots[sidx].wire_tx,
+                            )
+                            if more_wire { has_pending_rx = true }
+                            if tls_eof { peer_eof = true }
+                            if !tls_ok {
+                                slots[sidx].closing = true
+                            } else if (slots[sidx].rx.len() - slots[sidx].rx_off) > opts.client_query_buffer_limit {
+                                resp.encode_error(mut slots[sidx].tx, "ERR Protocol error: client query buffer limit exceeded")
+                                slots[sidx].closing = true
+                            } else if !slot_tls_is_handshaking(tls_slots[sidx]) {
+                                let before_rx = slots[sidx].rx.len() - slots[sidx].rx_off
+                                if before_rx > 0u64 {
+                                    let _ = process_sharded_slot_rx(
+                                        buckets,
+                                        mut slots[sidx],
+                                        mut batch_buf,
+                                        opts,
+                                        limits,
+                                        now_ms,
+                                        worker_count,
+                                        total_cmds,
+                                        active_clients,
+                                    )
+                                    let after_rx = slots[sidx].rx.len() - slots[sidx].rx_off
+                                    if after_rx > 0u64 && after_rx < before_rx && !slots[sidx].closing {
+                                        has_pending_rx = true
+                                    }
+                                    if peer_eof && after_rx == 0u64 {
+                                        slots[sidx].closing = true
+                                    }
+                                } else if peer_eof {
+                                    slots[sidx].closing = true
+                                }
+                            } else if peer_eof {
+                                slots[sidx].closing = true
+                            }
                         }
-                        if got < IO_READ_CHUNK.to_i64() { break }
-                    }
-                    let _ = std.os.into_raw(move f)
-                    if !read_ok {
-                        drop_conn = true
                     } else {
-                        let before_rx = slots[sidx].rx.len() - slots[sidx].rx_off
-                        let _ = process_sharded_slot_rx(
-                            buckets,
-                            mut slots[sidx],
-                            mut batch_buf,
-                            opts,
-                            limits,
-                            now_ms,
-                            worker_count,
-                            total_cmds,
-                            active_clients,
-                        )
-                        let after_rx = slots[sidx].rx.len() - slots[sidx].rx_off
-                        if after_rx > 0u64 && after_rx < before_rx && !slots[sidx].closing {
-                            has_pending_rx = true
+                        for _ in 0u32..4u32 {
+                            let got: i64 = try {
+                                let n = std.sys.Net.recv_upto(f, mut slots[sidx].rx, IO_READ_CHUNK)?
+                                n.to_i64()
+                            } catch {
+                                err => if is_would_block(err) { -2i64 } else { -1i64 }
+                            }
+                            if got == 0i64 {
+                                peer_eof = true
+                                break
+                            } else if got == -2i64 {
+                                break
+                            } else if got < 0i64 {
+                                read_ok = false
+                                break
+                            }
+                            if (slots[sidx].rx.len() - slots[sidx].rx_off) > opts.client_query_buffer_limit {
+                                resp.encode_error(mut slots[sidx].tx, "ERR Protocol error: client query buffer limit exceeded")
+                                slots[sidx].closing = true
+                                break
+                            }
+                            if got < IO_READ_CHUNK.to_i64() { break }
                         }
-                        if peer_eof && after_rx == 0u64 {
-                            slots[sidx].closing = true
+                        let _ = std.os.into_raw(move f)
+                        if !read_ok {
+                            drop_conn = true
+                        } else {
+                            let before_rx = slots[sidx].rx.len() - slots[sidx].rx_off
+                            let _ = process_sharded_slot_rx(
+                                buckets,
+                                mut slots[sidx],
+                                mut batch_buf,
+                                opts,
+                                limits,
+                                now_ms,
+                                worker_count,
+                                total_cmds,
+                                active_clients,
+                            )
+                            let after_rx = slots[sidx].rx.len() - slots[sidx].rx_off
+                            if after_rx > 0u64 && after_rx < before_rx && !slots[sidx].closing {
+                                has_pending_rx = true
+                            }
+                            if peer_eof && after_rx == 0u64 {
+                                slots[sidx].closing = true
+                            }
                         }
                     }
                 }
 
-                if !drop_conn && (ev.writable || slots[sidx].tx_off < slots[sidx].tx.len()) {
-                    if !flush_slot_tx(mut slots[sidx]) { drop_conn = true }
+                if !drop_conn && (ev.writable || slot_has_pending_write(slots[sidx])) {
+                    if !flush_slot_io(mut slots[sidx], mut tls_slots[sidx]) { drop_conn = true }
                 }
 
-                if ev.error || (ev.hangup && slots[sidx].tx_off >= slots[sidx].tx.len()) {
+                if ev.error || (ev.hangup && !slot_has_pending_write(slots[sidx])) {
                     drop_conn = true
                 }
-                if slots[sidx].closing && slots[sidx].tx_off >= slots[sidx].tx.len() {
+                if slots[sidx].closing && !slot_has_pending_write(slots[sidx]) {
                     drop_conn = true
                 }
 
                 if drop_conn {
-                    close_slot(mut poller, mut slots[sidx], mut local_clients)
+                    close_slot_with_tls(mut poller, mut slots[sidx], mut tls_slots[sidx], mut local_clients)
                     let _ = active_clients.fetch_sub(1u64, .Relaxed)
                     free_slots.push(sidx)
                 } else {
@@ -723,36 +851,39 @@ priv fn run_shard_worker(
                 }
                 b = b + worker_count
             }
-            if opts.timeout_secs > 0u64 {
-                let timeout_ms = (opts.timeout_secs * 1000u64).to_i64()
-                for sidx in 0u64..slots.len() {
-                    if slots[sidx].active && (now_ms - slots[sidx].last_active_ms) >= timeout_ms {
-                        close_slot(mut poller, mut slots[sidx], mut local_clients)
-                        let _ = active_clients.fetch_sub(1u64, .Relaxed)
-                        free_slots.push(sidx)
-                    }
+            let timeout_ms = (opts.timeout_secs * 1000u64).to_i64()
+            for sidx in 0u64..slots.len() {
+                if !slots[sidx].active { continue }
+                let hs_expired = slots[sidx].is_tls && slot_tls_handshake_expired(tls_slots[sidx], now_ms)
+                let idle_expired = opts.timeout_secs > 0u64 && (now_ms - slots[sidx].last_active_ms) >= timeout_ms
+                if hs_expired || idle_expired {
+                    close_slot_with_tls(mut poller, mut slots[sidx], mut tls_slots[sidx], mut local_clients)
+                    let _ = active_clients.fetch_sub(1u64, .Relaxed)
+                    free_slots.push(sidx)
                 }
             }
         }
     }
 
     // Drain any still-queued FDs and close all active client sockets cleanly
-    let leftover: Vec<i32> = inbox.with { mut q =>
-        let out: Vec<i32> = []
-        for fd in q { out.push(fd) }
+    let leftover: Vec<AcceptedConn> = inbox.with { mut q =>
+        let out: Vec<AcceptedConn> = []
+        for ac in q { out.push(ac) }
         q.clear()
         out
     }
-    for fd in leftover {
-        close_raw_fd(fd)
+    for ac in leftover {
+        close_raw_fd(ac.fd)
         let _ = active_clients.fetch_sub(1u64, .Relaxed)
     }
     for sidx in 0u64..slots.len() {
         if slots[sidx].active {
-            close_slot(mut poller, mut slots[sidx], mut local_clients)
+            close_slot_with_tls(mut poller, mut slots[sidx], mut tls_slots[sidx], mut local_clients)
             let _ = active_clients.fetch_sub(1u64, .Relaxed)
         }
     }
+    let dummy_tx = std.bytes.Bytes.new()
+    Vec.drain_with(move tls_slots) { move ts => slot_tls_close(move ts, mut dummy_tx, false) }
     let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
 }
 
@@ -763,47 +894,128 @@ pub fn serve_sharded_bounded(
     max_ticks: u64,
     on_bound: |u16|,
 ) needs {
-    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Unix, std.tasks.Tasks
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.Unix, std.tasks.Tasks
 } fails { Error } {
-    let addr = parse_socket_addr(initial_config.bind, initial_config.port)?
-    let listen_opts = std.sys.ListenOptions {
-        reuse_addr: true
-        reuse_port: false
-        backlog: 1024i32
-        v6_only: .None
-    }
-    let listener = try { std.sys.Net.listen(addr, listen_opts)? } catch {
-        err => fail Error { detail: "failed to listen on ${initial_config.bind}:${initial_config.port}: ${err.kind}" }
-    }
-    let _ = try { std.sys.Net.set_nonblocking(listener, true)? } catch {
-        err => {
-            let _ = try { std.sys.Fs.close(move listener)?; true } catch { std.sys.IoError { .. } => false }
-            fail Error { detail: "failed to set listener non-blocking: ${err.kind}" }
+    // Build per-worker TLS 1.3 server instances up-front and immediately zeroize raw PEM key bytes
+    let tls_boxes = Vec.new_linear<std.sync.Mutex<Option<tls.TlsServer>>>()
+    match initial_config.tls_port {
+        .Some(_) => {
+            let .Some(cert_path) = initial_config.tls_cert_file else {
+                drain_tls_boxes(move tls_boxes)
+                fail Error { detail: "tls_port requires tls_cert_file" }
+            }
+            let .Some(key_path) = initial_config.tls_key_file else {
+                drain_tls_boxes(move tls_boxes)
+                fail Error { detail: "tls_port requires tls_key_file" }
+            }
+            let pem_res: Result<(Vec<u8>, Vec<u8>), Error> = try {
+                .Ok(load_tls_pem_bytes(cert_path, key_path)?)
+            } catch {
+                e => .Err(e)
+            }
+            let (cp, kp) = match move pem_res {
+                .Ok(pair) => move pair
+                .Err(e) => {
+                    drain_tls_boxes(move tls_boxes)
+                    fail e
+                }
+            }
+            let build_err: Option<Error> = .None
+            for _ in 0u64..worker_count {
+                let res: Result<tls.TlsServer, Error> = try {
+                    .Ok(build_tls_server_from_pem(cp.view_of(), kp.view_of())?)
+                } catch {
+                    e => .Err(e)
+                }
+                match move res {
+                    .Ok(ts) => tls_boxes.push_linear(std.sync.Mutex.new(.Some(move ts)))
+                    .Err(e) => { build_err = .Some(e); break }
+                }
+            }
+            zeroize_vec_u8(mut kp)
+            if build_err is .Some(e) {
+                drain_tls_boxes(move tls_boxes)
+                fail e
+            }
+        }
+        .None => {
+            for _ in 0u64..worker_count {
+                tls_boxes.push_linear(std.sync.Mutex.new(.None))
+            }
         }
     }
-    let bound_port = try { std.sys.Net.local_port(listener)? } catch {
-        std.sys.IoError { .. } => initial_config.port
+    defer {
+        drain_tls_boxes(move tls_boxes)
     }
-    let listener_raw = std.os.into_raw(move listener)
+
+    let enable_plain = initial_config.port > 0u16 || (initial_config.tls_port is .None)
+    let listener_raw: i32 = -1i32
+    let bound_port: u16 = 0u16
+    if enable_plain {
+        let (lfd, bp) = bind_nonblocking_listener(initial_config.bind, initial_config.port)?
+        listener_raw = lfd
+        bound_port = bp
+    }
+    let tls_listener_raw: i32 = -1i32
+    let bound_tls_port: u16 = 0u16
+    if initial_config.tls_port is .Some(tp) {
+        let res: Result<(i32, u16), Error> = try {
+            let (tfd, btp) = bind_nonblocking_listener(initial_config.bind, tp)?
+            .Ok((tfd, btp))
+        } catch {
+            err => {
+                close_raw_fd(listener_raw)
+                .Err(err)
+            }
+        }
+        match res {
+            .Ok((tfd, btp)) => {
+                tls_listener_raw = tfd
+                bound_tls_port = btp
+            }
+            .Err(err) => fail err
+        }
+    }
 
     let poller = try { std.sys.Poll.open()? } catch {
         err => {
             close_raw_fd(listener_raw)
+            close_raw_fd(tls_listener_raw)
             fail Error { detail: "failed to open acceptor poller: ${err.kind}" }
         }
     }
-    try {
-        std.sys.Poll.register(
-            mut poller,
-            listener_raw,
-            std.sys.Token { raw: TOKEN_LISTENER },
-            std.sys.Interest.of(.Readable),
-        )?
-    } catch {
-        err => {
-            let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
-            close_raw_fd(listener_raw)
-            fail Error { detail: "failed to register acceptor listener: ${err.kind}" }
+    if listener_raw >= 0i32 {
+        try {
+            std.sys.Poll.register(
+                mut poller,
+                listener_raw,
+                std.sys.Token { raw: TOKEN_LISTENER },
+                std.sys.Interest.of(.Readable),
+            )?
+        } catch {
+            err => {
+                let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
+                close_raw_fd(listener_raw)
+                close_raw_fd(tls_listener_raw)
+                fail Error { detail: "failed to register acceptor listener: ${err.kind}" }
+            }
+        }
+    }
+    if tls_listener_raw >= 0i32 {
+        try {
+            std.sys.Poll.register(
+                mut poller,
+                tls_listener_raw,
+                std.sys.Token { raw: TOKEN_TLS_LISTENER },
+                std.sys.Interest.of(.Readable),
+            )?
+        } catch {
+            err => {
+                let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
+                close_raw_fd(listener_raw)
+                close_raw_fd(tls_listener_raw)
+                fail Error { detail: "failed to register TLS acceptor listener: ${err.kind}" }
+            }
         }
     }
 
@@ -813,6 +1025,7 @@ pub fn serve_sharded_bounded(
         err => {
             let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
             close_raw_fd(listener_raw)
+            close_raw_fd(tls_listener_raw)
             fail Error { detail: "failed to open signal watcher: ${err.kind}" }
         }
     }
@@ -827,7 +1040,7 @@ pub fn serve_sharded_bounded(
     // Create per-worker wakeup socketpairs and FD handoff queues
     let wake_rx_fds: Vec<i32> = Vec.with_capacity(worker_count)
     let wake_tx_fds: Vec<i32> = Vec.with_capacity(worker_count)
-    let inboxes = Vec.new_linear<std.sync.Mutex<Vec<i32>>>()
+    let inboxes = Vec.new_linear<std.sync.Mutex<Vec<AcceptedConn>>>()
     for _ in 0u64..worker_count {
         let (rx_fd, tx_fd) = try { std.sys.Unix.pair_nonblocking()? } catch {
             err => {
@@ -838,6 +1051,7 @@ pub fn serve_sharded_bounded(
                 Vec.drain_with(move buckets) { move m => let _ = std.sync.Mutex.into_inner(move m) }
                 let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
                 close_raw_fd(listener_raw)
+                close_raw_fd(tls_listener_raw)
                 fail Error { detail: "failed to create worker wakeup socketpair: ${err.kind}" }
             }
         }
@@ -853,7 +1067,7 @@ pub fn serve_sharded_bounded(
     let active_clients = std.sync.Atomic.new<u64>(0u64)
     let next_client_id = std.sync.Atomic.new<u64>(1u64)
 
-    on_bound(bound_port)
+    on_bound(if bound_port > 0u16 { bound_port } else { bound_tls_port })
 
     scope {
         let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
@@ -868,6 +1082,7 @@ pub fn serve_sharded_bounded(
                     rx_raw,
                     opts,
                     max_resp_depth,
+                    tls_boxes[wid],
                     stop_flag,
                     total_cmds,
                     active_clients,
@@ -906,8 +1121,11 @@ pub fn serve_sharded_bounded(
                 std.sys.IoError { .. } => 0u64
             }
             for ev in events {
-                if ev.token.raw == TOKEN_LISTENER {
-                    let lfd = std.os.from_raw(listener_raw)
+                if ev.token.raw == TOKEN_LISTENER || ev.token.raw == TOKEN_TLS_LISTENER {
+                    let is_tls_accept = ev.token.raw == TOKEN_TLS_LISTENER
+                    let raw_lfd = if is_tls_accept { tls_listener_raw } else { listener_raw }
+                    if raw_lfd < 0i32 { continue }
+                    let lfd = std.os.from_raw(raw_lfd)
                     loop {
                         let accepted: Option<std.os.Fd> = try {
                             .Some(std.sys.Net.accept_nonblocking(lfd)?)
@@ -917,8 +1135,10 @@ pub fn serve_sharded_bounded(
                         let .Some(cfd) = accepted else { break }
                         let cur_c = active_clients.load(.Relaxed)
                         if cur_c >= opts.max_clients.to_u64() {
-                            let msg = resp.bytes_from_str("-ERR max number of clients reached\r\n")
-                            let _ = try { std.sys.Net.send(cfd, msg.view_of())?; true } catch { std.sys.IoError { .. } => false }
+                            if !is_tls_accept {
+                                let msg = resp.bytes_from_str("-ERR max number of clients reached\r\n")
+                                let _ = try { std.sys.Net.send(cfd, msg.view_of())?; true } catch { std.sys.IoError { .. } => false }
+                            }
                             let _ = try { std.sys.Fs.close(move cfd)?; true } catch { std.sys.IoError { .. } => false }
                             continue
                         }
@@ -926,7 +1146,7 @@ pub fn serve_sharded_bounded(
                         let _ = active_clients.fetch_add(1u64, .Relaxed)
                         let target = rr % worker_count
                         rr = rr + 1u64
-                        inboxes[target].with { mut q => q.push(raw_cfd) }
+                        inboxes[target].with { mut q => q.push(AcceptedConn { fd: raw_cfd, is_tls: is_tls_accept }) }
                         signal_wake_fd(wake_tx_fds[target])
                     }
                     let _ = std.os.into_raw(move lfd)
@@ -949,4 +1169,5 @@ pub fn serve_sharded_bounded(
     Vec.drain_with(move buckets) { move m => let _ = std.sync.Mutex.into_inner(move m) }
     let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
     close_raw_fd(listener_raw)
+    close_raw_fd(tls_listener_raw)
 }

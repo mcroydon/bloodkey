@@ -30,12 +30,17 @@
 - **v0.4.2**: Single-core zero-alloc RESP span parser, flat open-addressed `KeyIndex`, borrowed-slice fast-path dispatch, zero-memmove RX cursor (**6.17M ops/sec**, **2.34x–3.46x** Valkey 8.1.0 on 1 core)
 - **v0.4.3**: Multi-core sharded reactor (`--shards N` / `--shards auto`, 64 lock-striped buckets, 64-command pipeline lock-coalescing, lock-free `PING`, **11.55M ops/sec** `PING_INLINE`, **2x** multi-key scaling over 1 core)
 
-## v0.5.x — Extended Valkey API Surface, Hardening & 100% Single-Node Parity ✅ (Current: v0.5.2)
+## v0.5.x — Extended Valkey API Surface, Hardening & 100% Single-Node Parity ✅
 - **v0.5.0**: HyperLogLog (`PFADD`/`PFCOUNT`/`PFMERGE`), Geospatial (10/10, 100%), Streams & Consumer Groups (15/15, 100% + `XREAD BLOCK` + RDB/BKDB/AOF persistence), ACL v2 multi-user auth, and zero-FFI Sandboxed Lua 5.1 scripting (`EVAL`/`EVAL_RO`/`EVALSHA`/`SCRIPT`).
 - **v0.5.1**: Deep security & performance hardening (ACL v2 multi-key/channel/blocking/`EXEC` enforcement, fail-closed `EVAL_RO` allowlist, inline small-hash buffer, pre-compiled Lua bytecode cache, 36/36 security probes).
-- **v0.5.2**: **100% single-node Valkey 8.1 parity (`228 / 243` = 93.8%, 13 command groups at 100%)** — Valkey Functions (`FUNCTION LOAD/LIST/STATS/DUMP/RESTORE/DELETE`, `FCALL`/`FCALL_RO`), `PFDEBUG`/`PFSELFTEST`, `MOVE`, `ROLE`, `WAIT`/`WAITAOF`, `SHUTDOWN`, `LATENCY`, `COMMANDLOG`, and `LOLWUT` (41/41 security probes, 43/43 `valkey-py` suites, 37/37 Blood tests).
+- **v0.5.2**: **100% single-node Valkey 8.1 parity (`228 / 243` = 93.8%, 13 command groups at 100%)** — Valkey Functions (`FUNCTION LOAD/LIST/STATS/DUMP/RESTORE/DELETE`, `FCALL`/`FCALL_RO`), `PFDEBUG`/`PFSELFTEST`, `MOVE`, `ROLE`, `WAIT`/`WAITAOF`, `SHUTDOWN`, `LATENCY`, `COMMANDLOG`, and `LOLWUT`.
+- **v0.5.3**: Live end-to-end compatibility test suite against Blood's built-in `pkg/redis` client (RESP2 + RESP3 + ACL v2).
 
-## v0.6.x+ — Distributed HA, TLS & Cluster
+## v0.6.0 — Pure-Blood Sans-IO TLS 1.3, Hardening & Zero-Alloc HSET/ZADD ✅ (Current)
+- Pure-Blood, zero-FFI sans-IO **TLS 1.3 (`rediss://`)** across both single-core (`--shards 1`) and multi-core sharded (`--shards N|auto`) reactors (`--tls-port`, `--tls-cert-file`, `--tls-key-file`, dual-port or TLS-only `--port 0`, auto-SAN SNI matching, PEM key zeroization, `bloodkey-cli --tls/--cacert/--uri`), reaching **2.48M ops/sec over TLS 1.3**.
+- Adversarial security hardening (**48/48** security probes: pre-handshake 256 KB TLS cap, 64-record per-wake decrypt budget, in-loop amplification caps, structural plaintext-leak guard, `FUNCTION LOAD` duplicate/>256 caps, atomic `FUNCTION RESTORE FLUSH`).
+- Zero-alloc `Map.find` + `with_value_mut` large-hash `HSET`/`HGET` (**+36%** to **2.95M ops/sec**) and `ZADD` (**5.00M ops/sec**).
+
+## v0.7.x+ — Distributed HA & Cluster
 - Replication (`REPLICAOF`/`SLAVEOF`, `PSYNC`/`SYNC`, `REPLCONF`, `FAILOVER`, `MIGRATE`)
-- Optional TLS (`tls.io`)
 - Valkey Cluster slot routing (`CLUSTER`, `ASKING`, `READONLY`, `READWRITE`, `RESTORE-ASKING`)

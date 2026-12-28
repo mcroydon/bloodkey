@@ -15,7 +15,7 @@ priv fn out_ln(s: str) needs { std.sys.Stdio } {
 }
 
 priv fn print_help() needs { std.sys.Stdio } {
-    out_ln("bloodkey-cli 0.5.3 (powered by Blood pkg/redis)")
+    out_ln("bloodkey-cli 0.6.0 (powered by Blood pkg/redis)")
     out_ln("")
     out_ln("Usage: bloodkey-cli [OPTIONS] [COMMAND [ARGS...]]")
     out_ln("")
@@ -26,6 +26,10 @@ priv fn print_help() needs { std.sys.Stdio } {
     out_ln("  -n, --db <INDEX>     Database index (default: 0)")
     out_ln("  -2, --resp2          Use RESP2 protocol")
     out_ln("  -3, --resp3          Use RESP3 protocol (default)")
+    out_ln("      --tls            Connect over TLS 1.3 (rediss://)")
+    out_ln("      --cacert <PATH>  Custom PEM CA certificate file for TLS verification")
+    out_ln("      --insecure       Skip TLS certificate verification (dev/test only)")
+    out_ln("  -u, --uri <URL>      Connection URI (redis:// or rediss://)")
     out_ln("      --bench          Run built-in pipelined benchmark suite")
     out_ln("      --requests <N>   Total requests per test in --bench (default: 10000)")
     out_ln("  -c, --clients <N>    Concurrent clients in --bench (default: 1)")
@@ -157,6 +161,10 @@ pub fn run(args: Vec<str>) -> u8 needs {
     let password = ""
     let db: u32 = 0u32
     let protocol = redis.Protocol.Resp3
+    let use_tls = false
+    let tls_insecure = false
+    let cacert_path: Option<str> = .None
+    let uri_opt: Option<str> = .None
     let bench_mode = false
     let bench_requests: u64 = 10_000u64
     let bench_clients: u64 = 1u64
@@ -201,6 +209,22 @@ pub fn run(args: Vec<str>) -> u8 needs {
         } else if cmd_args.len() == 0u64 && (a == "-3" || a == "--resp3") {
             protocol = .Resp3
             i = i + 1u64
+        } else if cmd_args.len() == 0u64 && a == "--tls" {
+            use_tls = true
+            i = i + 1u64
+        } else if cmd_args.len() == 0u64 && a == "--insecure" {
+            use_tls = true
+            tls_insecure = true
+            i = i + 1u64
+        } else if cmd_args.len() == 0u64 && a == "--cacert" {
+            if i + 1u64 >= args.len() { std.sys.Stdio.eprintln("bloodkey-cli: missing path after --cacert"); return 2u8 }
+            use_tls = true
+            cacert_path = .Some(args[i + 1u64].clone())
+            i = i + 2u64
+        } else if cmd_args.len() == 0u64 && (a == "-u" || a == "--uri") {
+            if i + 1u64 >= args.len() { std.sys.Stdio.eprintln("bloodkey-cli: missing URI after ${a}"); return 2u8 }
+            uri_opt = .Some(args[i + 1u64].clone())
+            i = i + 2u64
         } else if cmd_args.len() == 0u64 && a == "--bench" {
             bench_mode = true
             i = i + 1u64
@@ -248,19 +272,58 @@ pub fn run(args: Vec<str>) -> u8 needs {
         })
     }
 
-    let cfg = redis.Config {
-        host: host.clone()
-        port
-        password: password.clone()
-        db
-        protocol
-        client_name: "bloodkey-cli"
-        tls: .Disable
+    let cfg = match uri_opt {
+        .Some(uri) => {
+            try { redis.Config.from_url(uri)? } catch {
+                err => {
+                    std.sys.Stdio.eprintln("bloodkey-cli: invalid URI: ${err}")
+                    return 2u8
+                }
+            }
+        }
+        .None => redis.Config {
+            host: host.clone()
+            port
+            password: password.clone()
+            db
+            protocol
+            client_name: "bloodkey-cli"
+            tls: if use_tls {
+                if tls_insecure { redis.TlsMode.Require } else { redis.TlsMode.VerifyFull }
+            } else {
+                redis.TlsMode.Disable
+            }
+        }
     }
-    let client = try { redis.Client.connect(cfg)? } catch {
-        err => {
-            std.sys.Stdio.eprintln("bloodkey-cli: connect failed: ${err}")
-            return 1u8
+    if tls_insecure { cfg.tls = .Require }
+    let client = match cacert_path {
+        .Some(ca_path) => {
+            let ca_pem = try { std.sys.Fs.read(ca_path)? } catch {
+                err => {
+                    std.sys.Stdio.eprintln("bloodkey-cli: failed to read --cacert '${ca_path}': ${err}")
+                    return 1u8
+                }
+            }
+            let roots = try { tls.TrustStore.from_pem(ca_pem.view_of())? } catch {
+                err => {
+                    std.sys.Stdio.eprintln("bloodkey-cli: invalid PEM CA cert '${ca_path}': ${err}")
+                    return 1u8
+                }
+            }
+            try { redis.Client.connect_with_roots(cfg, move roots)? } catch {
+                err => {
+                    std.sys.Stdio.eprintln("bloodkey-cli: TLS connect failed: ${err}")
+                    return 1u8
+                }
+            }
+        }
+        .None => {
+            try { redis.Client.connect(cfg)? } catch {
+                err => {
+                    std.sys.Stdio.eprintln("bloodkey-cli: connect failed: ${err}")
+                    return 1u8
+                }
+            }
         }
     }
 

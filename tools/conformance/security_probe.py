@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """Black-box RESP2/RESP3 protocol conformance and security/CVE wire probe for bloodkey."""
+import os
 import socket
+import ssl
 import subprocess
 import sys
+import tempfile
 import time
 
 
@@ -22,6 +25,17 @@ def send_raw(port: int, payload: bytes, recv_bytes: int = 4096) -> bytes:
         except socket.timeout:
             pass
         return b"".join(chunks)
+
+
+def wait_port(port: int, timeout: float = 5.0) -> None:
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < timeout:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                return
+        except OSError:
+            time.sleep(0.05)
+    raise RuntimeError(f"port {port} did not open")
 
 
 def resp_cmd(*args: bytes) -> bytes:
@@ -354,6 +368,138 @@ def run_probes(binary: str) -> int:
             "SHUTDOWN rejects contradictory flags & ABORT without stopping server",
             r_sh_bad.startswith(b"-ERR") and r_sh_ab.startswith(b"-ERR") and send_raw(port, resp_cmd(b"PING")) == b"+PONG\r\n",
             repr((r_sh_bad, r_sh_ab)),
+        )
+
+        # 14v. TLS 1.3 adversarial probes (plaintext on TLS port, corrupt ClientHello, verified TLS 1.3 & fail-fast bad PEM)
+        tls_dir = tempfile.mkdtemp(prefix="bk_sec_tls_")
+        tls_proc = None
+        try:
+            tls_port = 16499
+            ca_key = os.path.join(tls_dir, "ca.key")
+            ca_crt = os.path.join(tls_dir, "ca.crt")
+            srv_key = os.path.join(tls_dir, "srv.key")
+            srv_csr = os.path.join(tls_dir, "srv.csr")
+            srv_crt = os.path.join(tls_dir, "srv.crt")
+            ext_cnf = os.path.join(tls_dir, "ext.cnf")
+            with open(ext_cnf, "w", encoding="utf-8") as ef:
+                ef.write("basicConstraints=CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:localhost,IP:127.0.0.1\n")
+            subprocess.check_call(
+                ["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+                 "-nodes", "-keyout", ca_key, "-out", ca_crt, "-days", "2", "-subj", "/CN=bk-sec-ca",
+                 "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign,cRLSign"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            subprocess.check_call(
+                ["openssl", "req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+                 "-nodes", "-keyout", srv_key, "-out", srv_csr, "-subj", "/CN=localhost"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            subprocess.check_call(
+                ["openssl", "x509", "-req", "-in", srv_csr, "-CA", ca_crt, "-CAkey", ca_key,
+                 "-CAcreateserial", "-out", srv_crt, "-days", "2", "-extfile", ext_cnf],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            # Startup fail-fast with mismatched/bad PEM
+            bad_p = subprocess.run(
+                [binary, "--port", "0", "--tls-port", "16498", "--tls-cert-file", srv_crt, "--tls-key-file", ca_key],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5.0,
+            )
+            check("TLS startup rejects mismatched cert/key fail-fast", bad_p.returncode != 0, f"rc={bad_p.returncode}")
+
+            tls_proc = subprocess.Popen(
+                [binary, "--port", "0", "--tls-port", str(tls_port), "--tls-cert-file", srv_crt, "--tls-key-file", srv_key],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            wait_port(tls_port)
+
+            # Plaintext RESP / HTTP sent directly to TLS port rejected (no +PONG leaked)
+            r_pt = send_raw(tls_port, b"PING\r\n")
+            r_http_tls = send_raw(tls_port, b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            check(
+                "TLS port rejects plaintext PING and HTTP smuggling cleanly",
+                b"PONG" not in r_pt and b"+OK" not in r_http_tls and tls_proc.poll() is None,
+                repr((r_pt[:16], r_http_tls[:16])),
+            )
+
+            # Truncated / corrupt TLS ClientHello record rejected cleanly
+            r_corrupt = send_raw(tls_port, b"\x16\x03\x01\x00\x08\x01\x00\x00\x04\xff\xff\xff\xff")
+            check(
+                "TLS port rejects malformed ClientHello without crashing",
+                tls_proc.poll() is None,
+                repr(r_corrupt[:16]),
+            )
+
+            # Pre-handshake >256 KB TLS garbage flood rejected & closed cleanly
+            with socket.create_connection(("127.0.0.1", tls_port), timeout=2.0) as sf:
+                try:
+                    sf.sendall(b"\x16\x03\x01\x40\x00" + b"Z" * 300_000)
+                except OSError:
+                    pass
+                sf.settimeout(0.5)
+                try:
+                    _ = sf.recv(256)
+                except OSError:
+                    pass
+            check("TLS port rejects pre-handshake >256KB flood cleanly", tls_proc.poll() is None)
+
+            # Verified TLS 1.3 connection succeeds after adversarial probes
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+            ctx.load_verify_locations(cafile=ca_crt)
+            with socket.create_connection(("localhost", tls_port), timeout=2.0) as raw_s:
+                with ctx.wrap_socket(raw_s, server_hostname="localhost") as ts:
+                    ts.sendall(resp_cmd(b"PING"))
+                    r_tls_ping = ts.recv(64)
+            check("Verified TLS 1.3 PING succeeds after adversarial probes", r_tls_ping == b"+PONG\r\n", repr(r_tls_ping))
+        finally:
+            if tls_proc is not None:
+                tls_proc.terminate()
+                try:
+                    tls_proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    tls_proc.kill()
+            for fn in os.listdir(tls_dir):
+                try:
+                    os.unlink(os.path.join(tls_dir, fn))
+                except OSError:
+                    pass
+            try:
+                os.rmdir(tls_dir)
+            except OSError:
+                pass
+
+        # 14w. Protected TLS config keys rejected via CONFIG SET
+        r_cfg_tls1 = send_raw(port, resp_cmd(b"CONFIG", b"SET", b"tls-key-file", b"/etc/passwd"))
+        r_cfg_tls2 = send_raw(port, resp_cmd(b"CONFIG", b"SET", b"tls-cert-file", b"/etc/passwd"))
+        check(
+            "CONFIG SET rejects tls-key-file and tls-cert-file",
+            r_cfg_tls1.startswith(b"-ERR") and r_cfg_tls2.startswith(b"-ERR"),
+            repr((r_cfg_tls1, r_cfg_tls2)),
+        )
+
+        # 14x. FUNCTION LOAD duplicate fn / >256 fn flood & atomic FUNCTION RESTORE FLUSH
+        r_fdup = send_raw(
+            port,
+            resp_cmd(
+                b"FUNCTION", b"LOAD",
+                b"#!lua name=duplib\nredis.register_function('f', function() return 1 end)\nredis.register_function('f', function() return 2 end)",
+            ),
+        )
+        r_fflood = send_raw(
+            port,
+            resp_cmd(
+                b"FUNCTION", b"LOAD",
+                b"#!lua name=floodlib\nfor i=1,300 do redis.register_function('f'..i, function() return i end) end",
+            ),
+        )
+        send_raw(port, resp_cmd(b"FUNCTION", b"LOAD", b"REPLACE", b"#!lua name=keepme\nredis.register_function('kfn', function() return 7 end)"))
+        r_ftrunc = send_raw(port, resp_cmd(b"FUNCTION", b"RESTORE", b"BKFN0001\x01\x00\x00\x00\xff\x00\x00\x00abc", b"FLUSH"))
+        r_fstill = send_raw(port, resp_cmd(b"FCALL", b"kfn", b"0"))
+        send_raw(port, resp_cmd(b"FUNCTION", b"DELETE", b"keepme"))
+        check(
+            "FUNCTION LOAD blocks duplicate/>256 fns & corrupt RESTORE FLUSH preserves existing libs",
+            r_fdup.startswith(b"-ERR") and r_fflood.startswith(b"-ERR") and r_ftrunc.startswith(b"-ERR") and r_fstill == b":7\r\n",
+            repr((r_fdup, r_fflood, r_ftrunc, r_fstill)),
         )
 
         # 15. Process health check (zero traps)

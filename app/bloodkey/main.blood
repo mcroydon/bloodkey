@@ -17,7 +17,10 @@ priv fn print_help() needs { std.sys.Stdio } {
     out_ln("  -c, --config <PATH>       Config file (.toml, .yml, .yaml, .json, or .conf)")
     out_ln("      --check-config        Validate configuration and exit")
     out_ln("  -b, --bind <IP>           Bind IP address (default: 127.0.0.1)")
-    out_ln("  -p, --port <PORT>         Listen port (default: 6379)")
+    out_ln("  -p, --port <PORT>         Plaintext listen port (default: 6379, 0 = disable when --tls-port set)")
+    out_ln("      --tls-port <PORT>     TLS 1.3 listen port (rediss://; requires --tls-cert-file & --tls-key-file)")
+    out_ln("      --tls-cert-file <P>   PEM certificate chain file for TLS 1.3")
+    out_ln("      --tls-key-file <P>    PEM private key file for TLS 1.3")
     out_ln("      --databases <N>       Number of logical databases (default: 16)")
     out_ln("      --requirepass <PASS>  Require password authentication")
     out_ln("      --dir <DIR>           Persistence working directory (default: .)")
@@ -68,6 +71,9 @@ pub fn run(args: Vec<str>) -> u8 needs {
     let override_maxmem: Option<u64> = .None
     let override_policy: Option<str> = .None
     let override_shards: Option<u32> = .None
+    let override_tls_port: Option<u16> = .None
+    let override_tls_cert: Option<str> = .None
+    let override_tls_key: Option<str> = .None
 
     let i: u64 = 0u64
     while i < args.len() {
@@ -114,11 +120,40 @@ pub fn run(args: Vec<str>) -> u8 needs {
                 std.sys.Stdio.eprintln("bloodkey: invalid port '${args[i + 1u64]}'")
                 return 2u8
             }
-            if pv < 1u64 || pv > 65535u64 {
+            if pv > 65535u64 {
                 std.sys.Stdio.eprintln("bloodkey: port out of range: ${pv}")
                 return 2u8
             }
             override_port = .Some(pv.to_u16())
+            i = i + 2u64
+        } else if arg == "--tls-port" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("bloodkey: missing port after --tls-port")
+                return 2u8
+            }
+            let .Some(pv) = parse_u64(args[i + 1u64]) else {
+                std.sys.Stdio.eprintln("bloodkey: invalid --tls-port '${args[i + 1u64]}'")
+                return 2u8
+            }
+            if pv > 65535u64 {
+                std.sys.Stdio.eprintln("bloodkey: --tls-port out of range: ${pv}")
+                return 2u8
+            }
+            override_tls_port = .Some(pv.to_u16())
+            i = i + 2u64
+        } else if arg == "--tls-cert-file" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("bloodkey: missing path after --tls-cert-file")
+                return 2u8
+            }
+            override_tls_cert = .Some(args[i + 1u64].clone())
+            i = i + 2u64
+        } else if arg == "--tls-key-file" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln("bloodkey: missing path after --tls-key-file")
+                return 2u8
+            }
+            override_tls_key = .Some(args[i + 1u64].clone())
             i = i + 2u64
         } else if arg == "--databases" {
             if i + 1u64 >= args.len() {
@@ -227,6 +262,11 @@ pub fn run(args: Vec<str>) -> u8 needs {
     if override_maxmem is .Some(mm) { cfg.maxmemory = mm }
     if override_policy is .Some(mp) { cfg.maxmemory_policy = mp }
     if override_shards is .Some(sh) { cfg.shards = sh }
+    if override_tls_port is .Some(tp) {
+        if tp == 0u16 { cfg.tls_port = .None } else { cfg.tls_port = .Some(tp) }
+    }
+    if override_tls_cert is .Some(tc) { cfg.tls_cert_file = .Some(tc) }
+    if override_tls_key is .Some(tk) { cfg.tls_key_file = .Some(tk) }
     let valid = try { config.validate(cfg)?; true } catch {
         e => {
             std.sys.Stdio.eprintln("bloodkey: ${e.detail}")
@@ -249,10 +289,11 @@ pub fn run(args: Vec<str>) -> u8 needs {
 
     let bind_display = cfg.bind.clone()
     let dbs = cfg.databases
+    let tls_info = match cfg.tls_port { .Some(tp) => ", tls_port=${tp}", .None => "" }
     let eff_shards: u64 = if cfg.shards == 0u32 { std.tasks.Tasks.width() } else { cfg.shards.to_u64() }
     try {
         server.serve_auto_with_config(cfg, config_path, |port: u16| {
-            std.sys.Stdio.eprintln("bloodkey ${dispatch.SERVER_VERSION} listening on ${bind_display}:${port} (databases=${dbs}, shards=${eff_shards})")
+            std.sys.Stdio.eprintln("bloodkey ${dispatch.SERVER_VERSION} listening on ${bind_display}:${port} (databases=${dbs}, shards=${eff_shards}${tls_info})")
         })?
         0u8
     } catch {

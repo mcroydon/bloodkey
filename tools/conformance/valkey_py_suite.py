@@ -3,6 +3,7 @@
 import os
 import signal
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -598,6 +599,156 @@ def test_shutdown_graceful(binary: str) -> tuple[str, bool, str]:
             proc.kill()
 
 
+def make_ephemeral_tls_certs(tmpdir: str) -> tuple[str, str, str]:
+    """Generate a throwaway ECDSA P-256 CA + leaf cert (SAN DNS:localhost, IP:127.0.0.1) via openssl."""
+    ca_key = os.path.join(tmpdir, "ca.key")
+    ca_crt = os.path.join(tmpdir, "ca.crt")
+    srv_key = os.path.join(tmpdir, "srv.key")
+    srv_csr = os.path.join(tmpdir, "srv.csr")
+    srv_crt = os.path.join(tmpdir, "srv.crt")
+    ext_cfg = os.path.join(tmpdir, "ext.cnf")
+    with open(ext_cfg, "w", encoding="utf-8") as f:
+        f.write(
+            "basicConstraints=CA:FALSE\n"
+            "keyUsage=critical,digitalSignature\n"
+            "extendedKeyUsage=serverAuth\n"
+            "subjectKeyIdentifier=hash\n"
+            "authorityKeyIdentifier=keyid,issuer\n"
+            "subjectAltName=DNS:localhost,IP:127.0.0.1\n"
+        )
+    subprocess.check_call(
+        [
+            "openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+            "-nodes", "-keyout", ca_key, "-out", ca_crt, "-days", "2",
+            "-subj", "/CN=bloodkey-test-ca",
+            "-addext", "basicConstraints=critical,CA:TRUE",
+            "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+            "-addext", "subjectKeyIdentifier=hash",
+        ],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    subprocess.check_call(
+        [
+            "openssl", "req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+            "-nodes", "-keyout", srv_key, "-out", srv_csr,
+            "-subj", "/CN=localhost",
+        ],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    subprocess.check_call(
+        [
+            "openssl", "x509", "-req", "-in", srv_csr, "-CA", ca_crt, "-CAkey", ca_key,
+            "-CAcreateserial", "-out", srv_crt, "-days", "2", "-extfile", ext_cfg,
+        ],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    return ca_crt, srv_crt, srv_key
+
+
+def test_tls_13_modes(binary: str) -> list[tuple[str, bool, str]]:
+    out: list[tuple[str, bool, str]] = []
+    tmpdir = tempfile.mkdtemp(prefix="bk_tls_")
+    try:
+        ca_crt, srv_crt, srv_key = make_ephemeral_tls_certs(tmpdir)
+        for label, shards_flag, tls_port, plain_port in [
+            ("TLS 1.3 (single-core, RESP2 + RESP3, VerifyFull + Pub/Sub + Lua)", ["--shards", "1"], 16589, 16590),
+            ("TLS 1.3 (multi-core --shards 4, RESP2 + RESP3, VerifyFull)", ["--shards", "4"], 16591, 0),
+        ]:
+            cmd = [
+                binary,
+                "--port", str(plain_port),
+                "--tls-port", str(tls_port),
+                "--tls-cert-file", srv_crt,
+                "--tls-key-file", srv_key,
+            ] + shards_flag
+            proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                wait_port(tls_port)
+                for proto in (2, 3):
+                    c = valkey.Valkey(
+                        host="localhost",
+                        port=tls_port,
+                        protocol=proto,
+                        decode_responses=True,
+                        ssl=True,
+                        ssl_ca_certs=ca_crt,
+                        ssl_cert_reqs="required",
+                        ssl_check_hostname=True,
+                    )
+                    try:
+                        assert c.ping() is True
+                        c.set(f"tls:p{proto}", "encrypted-ok")
+                        assert c.get(f"tls:p{proto}") == "encrypted-ok"
+                        pipe = c.pipeline()
+                        for k in range(32):
+                            pipe.incr(f"tls:cnt:{proto}")
+                        res = pipe.execute()
+                        assert res[-1] == 32
+                        # Large payload (> 2 TLS records = 40 KB) to exercise multi-record seal/open
+                        big = "B" * 40_000
+                        c.set("tls:big", big)
+                        assert c.get("tls:big") == big
+                        if shards_flag == ["--shards", "1"]:
+                            assert c.eval("return redis.call('GET', KEYS[1])", 1, f"tls:p{proto}") == "encrypted-ok"
+                            sub_c = valkey.Valkey(
+                                host="localhost",
+                                port=tls_port,
+                                protocol=proto,
+                                decode_responses=True,
+                                ssl=True,
+                                ssl_ca_certs=ca_crt,
+                                ssl_cert_reqs="required",
+                                ssl_check_hostname=True,
+                            )
+                            try:
+                                ps = sub_c.pubsub()
+                                ps.subscribe("tls:ch")
+                                _ = ps.get_message(timeout=1.0)
+                                assert c.publish("tls:ch", "secret-msg") == 1
+                                msg = ps.get_message(timeout=1.0)
+                                assert msg is not None and msg["data"] == "secret-msg"
+                                ps.close()
+                            finally:
+                                sub_c.close()
+                    finally:
+                        c.close()
+                # Also verify dual-port plaintext works alongside TLS when plain_port > 0
+                if plain_port > 0:
+                    cp = valkey.Valkey(host="127.0.0.1", port=plain_port, protocol=3, decode_responses=True)
+                    try:
+                        assert cp.get("tls:p3") == "encrypted-ok"
+                    finally:
+                        cp.close()
+                # Also verify bloodkey-cli --tls --cacert against live TLS 1.3 server
+                cli_bin = os.path.join(os.path.dirname(binary), "bloodkey-cli")
+                if os.path.exists(cli_bin):
+                    cli_out = subprocess.check_output(
+                        [cli_bin, "--tls", "--cacert", ca_crt, "-h", "localhost", "-p", str(tls_port), "PING"],
+                        stderr=subprocess.STDOUT, timeout=5.0,
+                    )
+                    assert b"PONG" in cli_out, f"unexpected bloodkey-cli TLS output: {cli_out!r}"
+                out.append((label, True, ""))
+            except Exception as exc:
+                out.append((label, False, repr(exc)))
+            finally:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+    finally:
+        for fn in os.listdir(tmpdir):
+            try:
+                os.unlink(os.path.join(tmpdir, fn))
+            except OSError:
+                pass
+        try:
+            os.rmdir(tmpdir)
+        except OSError:
+            pass
+    return out
+
+
 def main() -> int:
     if len(sys.argv) < 2:
         print("usage: valkey_py_suite.py <bloodkey-bin>")
@@ -619,6 +770,7 @@ def main() -> int:
     all_results.append(test_sighup_reload(binary))
     all_results.append(test_shutdown_graceful(binary))
     all_results.extend(test_persistence_modes(binary))
+    all_results.extend(test_tls_13_modes(binary))
 
     passed = 0
     failed = 0

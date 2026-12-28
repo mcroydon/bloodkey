@@ -1,13 +1,14 @@
 Package {
     name: "server"
     version: "0.1.0"
-    caps: [.Clock, .Fs, .Net, .Process, .Scheduler]
-    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Scheduler]
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
     deps: [
         Dep { name: "resp" }
         Dep { name: "config", caps: [.Fs] }
         Dep { name: "store", caps: [.Clock] }
         Dep { name: "dispatch", caps: [.Clock] }
         Dep { name: "persist", caps: [.Clock, .Fs] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
     ]
 }

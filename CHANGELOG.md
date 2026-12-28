@@ -5,6 +5,32 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.6.0] — 2026-12-28
+
+Pure-Blood, zero-FFI **TLS 1.3 (`rediss://`)** transport across both single-core and multi-core sharded reactors, plus deep security & performance hardening (**48/48** security probes, **45/45** `valkey-py` suites, **41/41** Blood tests, **2.48M ops/sec over TLS 1.3**, and **+36% `HSET`** / **5.00M `ZADD`** plaintext wins).
+
+### Added
+- **Pure-Blood Sans-IO TLS 1.3 Server (`pkg/server/tls_conn.blood`, `pkg/server/server.blood`, `pkg/server/sharded.blood`)**:
+  - Built directly on Blood's zero-FFI `pkg/tls` (`tls.TlsServer`, `tls.ServerHandshake`, `tls.Session`) — no OpenSSL/FFI, no blocking threads, zero overhead on plaintext slots.
+  - Supports simultaneous dual-port (`--port 6379 --tls-port 6380`) and TLS-only (`--port 0 --tls-port 6380`) modes across both `--shards 1` and multi-core `--shards N|auto` (parallel per-worker TLS handshakes & AEAD crypto).
+  - Auto-extracts SubjectAltName `dNSName` entries from the leaf certificate via `tls.DerReader` for SNI matching with `fallback: Some(0)` for IP / non-SNI clients.
+  - Full Pub/Sub, Blocking ops (`BLPOP`/`XREAD BLOCK`), `MONITOR`, Lua 5.1, and multi-record (>32 KB) pipelines over TLS 1.3.
+- **Multi-Format TLS Config & `bloodkey-cli` TLS (`pkg/config/config.blood`, `app/bloodkey/main.blood`, `app/bloodkey-cli/main.blood`)**:
+  - Added `tls_port`/`tls-port`, `tls_cert_file`/`tls-cert-file`, `tls_key_file`/`tls-key-file` across `.toml`, `.yaml`/`.yml`, `.json`, and `.conf`, plus `--tls-port`, `--tls-cert-file`, `--tls-key-file` CLI flags.
+  - Added `--tls`, `--cacert <PATH>`, `--insecure`, and `-u`/`--uri <redis://|rediss://>` to `bloodkey-cli`.
+
+### Security
+- **TLS 1.3 Hardening (`pkg/server/tls_conn.blood`, `pkg/server/server.blood`, `pkg/server/sharded.blood`)**:
+  - Structural plaintext-leak guard in `flush_slot_tx` ensuring TLS slots never transmit raw unencrypted bytes (all fan-out traffic encrypts via `ev.writable` → `flush_slot_io`).
+  - Strict 256 KB pre-handshake `wire_rx` cap inside `recv_upto`, 10s handshake timeout sweep, 64-record per-wake decrypt budget, in-loop plaintext/ciphertext amplification caps, and immediate PEM private key byte zeroization after `TlsServer` construction.
+- **Valkey Functions Hardening (`pkg/dispatch/function_cmds.blood`)**:
+  - Capped functions per library at `256`, rejected duplicate function names within a single library, validated `FUNCTION RESTORE` mode tokens, and pre-validated the entire `BKFN0001` envelope before `FLUSH` so corrupt dumps never wipe existing libraries.
+- **Security Probe Suite (`tools/conformance/security_probe.py`)**: Expanded from 41 to **48/48** passing probes (fail-fast bad PEM, plaintext/HTTP rejected on TLS port, malformed ClientHello, >256 KB pre-handshake TLS flood, protected `CONFIG SET tls-key-file`/`tls-cert-file`, duplicate/>256 `FUNCTION LOAD`, and atomic `FUNCTION RESTORE FLUSH`).
+
+### Performance
+- **Zero-Alloc Large-Hash `HSET`/`HGET` & `ZADD` (`pkg/store/fast_ops.blood`)**: Replaced `Key.from_slice` + `Map.insert` heap churn with raw FNV-1a `std.Map.find` + `with_value_mut` in-place overwrites on large hashes (`>16` fields) and sorted sets, boosting **`HSET` (`r=100k`) by +36%** (`2.16M → 2.95M ops/sec`, **2.03x** Valkey 1t) and **`ZADD` to 5.00M ops/sec** (**3.50x** Valkey 1t).
+- **TLS 1.3 Record Buffering & Multi-Record Pipeline Drain**: Pre-sized TLS `wire_rx`/`wire_tx` buffers to full 16 KB TLS 1.3 records and added pending `wire_rx` drain on `has_pending_rx`, achieving **2.48M ops/sec `PING`**, **2.33M `SET`**, and **2.27M `GET`** over verified TLS 1.3 (faster than plaintext Valkey 8.1.0).
+
 ## [0.5.3] — 2026-12-27
 
 Added live end-to-end compatibility testing against Blood's built-in `pkg/redis` client.

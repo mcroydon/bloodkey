@@ -171,8 +171,18 @@ pub fn Store.fast_push_one(
     }
 }
 
+/// Raw FNV-1a matching `Key.hash` bit-for-bit for zero-allocation `std.Map.find` lookups.
+priv fn fnv1a_raw(v: [u8]) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325u64
+    let n = v.len()
+    for i in 0u64..n {
+        h = (h ^ v[i].to_u64()).wrapping_mul(0x0000_0100_0000_01b3u64)
+    }
+    h
+}
+
 /// Zero-alloc single-field `HSET key field val` using inline small-hash buffer (`<= 16` fields)
-/// for zero `malloc`/`free` overwrites under both single-core and multi-core workloads!
+/// and zero-alloc `Map.find` + `with_value_mut` in-place overwrites on large hashes (`> 16` fields).
 pub fn Store.fast_hset_one(
     mut s: Store,
     db_idx: u64,
@@ -216,11 +226,31 @@ pub fn Store.fast_hset_one(
                 let _ = h.fields.insert(Key.from_slice(field_bytes), move val)
                 1i64
             }
+        } else if h.expires.len() == 0u64 {
+            // Large hash with no field TTLs: zero-alloc in-place overwrite via Map.find + with_value_mut
+            let fh = fnv1a_raw(field_bytes)
+            let found_fi: Option<u64> = try {
+                .Some(h.fields.find(fh, |k: Key| bytes_eq_slice(k.raw.view_of(), field_bytes))?)
+            } catch {
+                std.NotFound { .. } => .None
+            }
+            if found_fi is .Some(fi) {
+                h.fields.with_value_mut(fi) { mut v =>
+                    v.clear()
+                    v.push_bytes(val_bytes)
+                }
+                0i64
+            } else {
+                let val = std.bytes.Bytes.with_capacity(val_bytes.len())
+                val.push_bytes(val_bytes)
+                let _ = h.fields.insert(Key.from_slice(field_bytes), move val)
+                1i64
+            }
         } else {
             let val = std.bytes.Bytes.with_capacity(val_bytes.len())
             val.push_bytes(val_bytes)
             let fk = Key.from_slice(field_bytes)
-            let expired = if h.expires.len() > 0u64 { hash_prune_field(mut h, fk, now_ms) } else { false }
+            let expired = hash_prune_field(mut h, fk, now_ms)
             let len_before = h.fields.len()
             let _ = h.fields.insert(move fk, move val)
             if expired || h.fields.len() > len_before { 1i64 } else { 0i64 }
@@ -290,9 +320,14 @@ pub fn Store.fast_hget_into(
                 }
                 return 0u8
             }
-            let fk = Key.from_slice(field_bytes)
-            if obj.fields.get_cloned(fk) is .Some(b) {
-                let v = b.view_of()
+            let fh = fnv1a_raw(field_bytes)
+            let found_fi: Option<u64> = try {
+                .Some(obj.fields.find(fh, |k: Key| bytes_eq_slice(k.raw.view_of(), field_bytes))?)
+            } catch {
+                std.NotFound { .. } => .None
+            }
+            if found_fi is .Some(fi) {
+                let v = obj.fields.values_view()[fi].view_of()
                 out.push_byte(36u8)
                 out.push_u64(v.len())
                 out.push_str("\r\n")
@@ -326,17 +361,24 @@ pub fn Store.fast_zadd_one(
             .ZSet { obj } => move obj
             _ => ZSetObj.new()
         }
-        let mk = Key.from_slice(member_bytes)
+        let mh = fnv1a_raw(member_bytes)
+        let found_zi: Option<u64> = try {
+            .Some(z.dict.find(mh, |k: Key| bytes_eq_slice(k.raw.view_of(), member_bytes))?)
+        } catch {
+            std.NotFound { .. } => .None
+        }
         let added: i64 = 0i64
         let changed = false
-        if z.dict.get_cloned(mk) is .Some(cur_score) {
+        if found_zi is .Some(zi) {
+            let cur_score = z.dict.values_view()[zi]
             if norm != cur_score {
                 let _ = zset_sl_delete(mut z, cur_score, member_bytes)
-                zset_sl_insert(mut z, norm, mk.clone())
-                let _ = z.dict.insert(move mk, norm)
+                zset_sl_insert(mut z, norm, Key.from_slice(member_bytes))
+                z.dict.with_value_mut(zi) { mut sc => sc = norm }
                 changed = true
             }
         } else {
+            let mk = Key.from_slice(member_bytes)
             zset_sl_insert(mut z, norm, mk.clone())
             let _ = z.dict.insert(move mk, norm)
             added = 1i64

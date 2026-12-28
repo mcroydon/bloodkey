@@ -36,3 +36,27 @@ test "all four config formats parse identically" {
     assert c_conf.bind == "0.0.0.0" && c_conf.port == 6380u16 && c_conf.databases == 8u32
     assert c_conf.proto_max_bulk_len == 536_870_912u64
 }
+
+test "TLS 1.3 config options parse and validate across all four formats" {
+    let toml_src = "port = 0\ntls_port = 6380\ntls_cert_file = \"server.crt\"\ntls_key_file = \"server.key\"\n"
+    let yaml_src = "port: 0\ntls_port: 6380\ntls_cert_file: server.crt\ntls_key_file: server.key\n"
+    let json_src = "{\"port\":0,\"tls_port\":6380,\"tls_cert_file\":\"server.crt\",\"tls_key_file\":\"server.key\"}"
+    let conf_src = "port 0\ntls-port 6380\ntls-cert-file server.crt\ntls-key-file server.key\n"
+
+    let a = parse_str(toml_src, .Toml)?
+    let b = parse_str(yaml_src, .Yaml)?
+    let c = parse_str(json_src, .Json)?
+    let d = parse_str(conf_src, .Conf)?
+    assert a.port == 0u16 && a.tls_port == .Some(6380u16) && a.tls_cert_file == .Some("server.crt") && a.tls_key_file == .Some("server.key")
+    assert b.tls_port == .Some(6380u16) && c.tls_port == .Some(6380u16) && d.tls_port == .Some(6380u16)
+
+    // Missing cert/key rejected
+    let bad_missing = try { let _ = parse_str("tls_port = 6380\n", .Toml)?; false } catch { Error { .. } => true }
+    assert bad_missing
+    // Same port for plain and TLS rejected
+    let bad_same = try {
+        let _ = parse_str("port = 6380\ntls_port = 6380\ntls_cert_file = \"a.crt\"\ntls_key_file = \"a.key\"\n", .Toml)?
+        false
+    } catch { Error { .. } => true }
+    assert bad_same
+}
