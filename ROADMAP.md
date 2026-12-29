@@ -63,10 +63,12 @@
 - **Optimization pass**: zero-alloc Cluster steady-state fast path (**11.90M** 3-primary `CLUSTER GET` **+61%**, **10.39M** `CLUSTER SET` **+49%**) + 8 new zero-alloc fast commands (`SADD` **5.88M**, `LPOP` **6.15M**, `SREM`, `RPOP`, `EXISTS`, `DEL`, `STRLEN`, `ZSCORE`) + **2.98M** TLS 1.3 `SET`
 - **Final security pass**: **57/57** adversarial probes (Sentinel `NOAUTH`, command allowlist, script-injection refusal, CRLF/epoch-overflow/runid bounds), **52/52** Blood tests, `0` lint findings
 
+## v0.9.2 — Blood 0.0.26 & OpenTelemetry OTLP/HTTP Tracing ✅ (Current)
+- Pure-Blood `pkg/otel` integration (`pkg/server/otel.blood`, `OTEL_EXPORTER_OTLP_ENDPOINT` / `OTEL_SERVICE_NAME`, `db.system=valkey`, zero overhead when disabled so single-core/cluster fast paths stay untouched).
+
 ## Road to v1.0.0
 - Production soak testing & 1.0 stability guarantee
-- **OpenTelemetry observability (`pkg/otel` — Backlog):** Optional OTLP traces & metrics (per-command latency histograms, hit/miss ratios, replication lag, slowlog spans, and cluster slot health)
-- mTLS client-certificate authentication (`--tls-auth-clients`) once Blood's `pkg/tls` exposes server-side `CertificateRequest` verification
+- Wire-level TLS 1.3 `CertificateRequest` mTLS (`--tls-auth-clients`) once Blood's `pkg/tls` exposes RFC 8446 client-certificate handshake messages natively
 - Cluster TLS bus & multi-shard cluster mode
 
 ## Blood Edge Workers State Layer (`bloodkey` + `petard` + `bloodbal`)
