@@ -15,7 +15,7 @@ priv fn out_ln(s: str) needs { std.sys.Stdio } {
 }
 
 priv fn print_help() needs { std.sys.Stdio } {
-    out_ln("bloodkey-cli 0.9.0 (powered by Blood pkg/redis)")
+    out_ln("bloodkey-cli 0.9.1 (powered by Blood pkg/redis)")
     out_ln("")
     out_ln("Usage: bloodkey-cli [OPTIONS] [COMMAND [ARGS...]]")
     out_ln("")

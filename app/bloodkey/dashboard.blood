@@ -258,7 +258,7 @@ pub fn render_sparkline(samples: [u64], max_bars: u64) -> str {
     std.text.from_utf8_lossy(out.view_of())
 }
 
-priv fn draw_kpi(mut v: tui.View<DashMsg>, label: str, value: str, fg: tui.Color) {
+priv fn draw_kpi(mut v: tui.View<DashMsg>, label: str, value: str, fg: ui.tokens.PackedColor) {
     let th = v.theme()
     v.col(tui.Box { width: .Fill }) { mut v =>
         v.text(label, tui.TextOptions { foreground: th.quiet.foreground })

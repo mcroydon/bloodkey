@@ -5,6 +5,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.9.1] — 2026-12-28
+
+Built and verified on **Blood `0.0.26`**.
+
+### Changed
+- **Blood `0.0.26` toolchain & dependency upgrade**: Updated `workspace.blood`, all 12 locked dependencies in `package.lock`, and SHA-pinned `setup-blood` workflows (`ci.yml`, `release.yml`, `blood-bump.yml`) to Blood `0.0.26` (`5e39bf1df33b6f948a10ad29dc8060682bf0233d`).
+- **TUI API update (`app/bloodkey/dashboard.blood`)**: Updated `tui.Color` to `ui.tokens.PackedColor` for Blood `0.0.26` compatibility (`52/52` tests passing, `0` lint findings).
+
 ## [0.9.0] — 2026-12-28
 
 **`243 / 243` (100.0%) top-level Valkey 8.1 API parity — all 17 of 17 command groups at 100%!** Adds the standalone **Valkey Sentinel (`--sentinel`)** HA daemon, a major **Valkey Cluster + fast-path optimization pass** (**11.90M ops/sec** 3-primary `CLUSTER GET` / **+61%**, **10.39M** `CLUSTER SET` / **+49%**, **6.15M** `LPOP`, **5.88M** `SADD`, **2.98M** TLS 1.3 `SET`), and a **final security pass** (**57/57** adversarial probes, **52/52** Blood tests, **4/4** 3-Sentinel HA failover & `valkey-py` `Sentinel` suites).
