@@ -469,6 +469,14 @@ pub fn run(args: Vec<str>) -> u8 needs {
             cfg.sentinel_monitors[mi].down_after_ms = dms
         }
     }
+    if cfg.otel_endpoint is .None {
+        if std.sys.Env.var("OTEL_EXPORTER_OTLP_ENDPOINT") is .Some(ep) && !ep.trim().is_empty() {
+            cfg.otel_endpoint = .Some(ep)
+        }
+    }
+    if std.sys.Env.var("OTEL_SERVICE_NAME") is .Some(sn) && !sn.trim().is_empty() {
+        cfg.otel_service_name = sn
+    }
     let valid = try { config.validate(cfg)?; true } catch {
         e => {
             std.sys.Stdio.eprintln("bloodkey: ${e.detail}")

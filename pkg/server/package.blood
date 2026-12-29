@@ -1,7 +1,7 @@
 Package {
     name: "server"
     version: "0.1.0"
-    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
     test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
     deps: [
         Dep { name: "resp" }
@@ -10,5 +10,6 @@ Package {
         Dep { name: "dispatch", caps: [.Clock] }
         Dep { name: "persist", caps: [.Clock, .Fs] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "otel", source: .Blood, caps: [.Clock, .Env, .Random] }
     ]
 }

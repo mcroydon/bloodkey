@@ -391,6 +391,7 @@ priv fn process_slot_rx(
     mut active_monitors: u32,
     mut blocked_clients: u32,
     mut stop_requested: bool,
+    mut otel_rt: OtelRuntime,
 ) -> (bool, bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
     // Returns (ok_to_keep_open, woken_other_has_rx)
     let processed: u32 = 0u32
@@ -403,7 +404,7 @@ priv fn process_slot_rx(
         && (slots[sidx].blocked is .None)
     {
         // Fast zero-allocation span parse + direct dispatch (both standalone AND steady-state Valkey Cluster primaries!)
-        if active_monitors == 0u32 && !sentinel.enabled && primary.connected_replicas == 0u32 && !primary.backlog.active && !link.enabled && !primary.failover_active {
+        if active_monitors == 0u32 && !otel_rt.enabled && !sentinel.enabled && primary.connected_replicas == 0u32 && !primary.backlog.active && !link.enabled && !primary.failover_active {
             let fp = resp.parse_command_spans(slots[sidx].rx.view_of(), slots[sidx].rx_off, limits, mut spans)
             match fp {
                 .Incomplete => break
@@ -691,6 +692,7 @@ priv fn process_slot_rx(
                 } else {
                     []
                 }
+                let otel_sp = otel_start_cmd(mut otel_rt, cmd, db_before)
                 let tx_before = slots[sidx].tx.len()
                 let may_wake = dispatch.execute_with_mutation(
                     mut st,
@@ -701,6 +703,7 @@ priv fn process_slot_rx(
                 )
                 processed = processed + 1u32
                 let ok_reply = slots[sidx].tx.len() > tx_before && slots[sidx].tx.view_of()[tx_before] != 45u8
+                otel_finish_cmd(mut otel_rt, move otel_sp, ok_reply, now_ms)
                 if ok_reply {
                     if !was_in_multi && is_repl_write_cmd(cmd) {
                         if aof.enabled && persist.is_aof_write_command(cmd) {
@@ -898,6 +901,7 @@ pub fn serve_bounded_with_ports(
         let _ = persist.load_snapshot(mut st, opts.dir, opts.dbfilename, boot_ms)
     }
     let aof = persist.AofWriter.new(opts.appendonly, opts.dir, opts.appendfilename, opts.appendfsync, boot_ms)
+    let otel_rt = otel_from_config(initial_config.otel_endpoint, initial_config.otel_service_name, dispatch.SERVER_VERSION)
     let slots: Vec<ClientSlot> = []
     let tls_slots = Vec.new_linear<SlotTls>()
     let free_slots: Vec<u64> = []
@@ -1072,7 +1076,7 @@ pub fn serve_bounded_with_ports(
                     }
                     let before = slots[sidx].rx.len() - slots[sidx].rx_off
                     if before > 0u64 && !slots[sidx].closing {
-                        let (_, woken_rx) = process_slot_rx(mut st, mut opts, mut aof, mut primary, mut repl_link, mut repl_tls, mut cluster, mut sentinel, limits, mut slots, sidx, mut poller, now_ms, mut block_seq, mut active_monitors, mut blocked_clients, mut stop_requested)
+                        let (_, woken_rx) = process_slot_rx(mut st, mut opts, mut aof, mut primary, mut repl_link, mut repl_tls, mut cluster, mut sentinel, limits, mut slots, sidx, mut poller, now_ms, mut block_seq, mut active_monitors, mut blocked_clients, mut stop_requested, mut otel_rt)
                         if woken_rx { has_pending_rx = true }
                     }
                     let drop_c = !flush_slot_io(mut slots[sidx], mut tls_slots[sidx])
@@ -1258,7 +1262,7 @@ pub fn serve_bounded_with_ports(
                             } else if !slot_tls_is_handshaking(tls_slots[sidx]) {
                                 let before_rx = slots[sidx].rx.len() - slots[sidx].rx_off
                                 if before_rx > 0u64 {
-                                    let (_, woken_rx) = process_slot_rx(mut st, mut opts, mut aof, mut primary, mut repl_link, mut repl_tls, mut cluster, mut sentinel, limits, mut slots, sidx, mut poller, now_ms, mut block_seq, mut active_monitors, mut blocked_clients, mut stop_requested)
+                                    let (_, woken_rx) = process_slot_rx(mut st, mut opts, mut aof, mut primary, mut repl_link, mut repl_tls, mut cluster, mut sentinel, limits, mut slots, sidx, mut poller, now_ms, mut block_seq, mut active_monitors, mut blocked_clients, mut stop_requested, mut otel_rt)
                                     if woken_rx { has_pending_rx = true }
                                     let after_rx = slots[sidx].rx.len() - slots[sidx].rx_off
                                     if after_rx > 0u64 && after_rx < before_rx && !slots[sidx].closing && (slots[sidx].blocked is .None) {
@@ -1306,7 +1310,7 @@ pub fn serve_bounded_with_ports(
                             drop_conn = true
                         } else {
                             let before_rx = slots[sidx].rx.len() - slots[sidx].rx_off
-                            let (_, woken_rx) = process_slot_rx(mut st, mut opts, mut aof, mut primary, mut repl_link, mut repl_tls, mut cluster, mut sentinel, limits, mut slots, sidx, mut poller, now_ms, mut block_seq, mut active_monitors, mut blocked_clients, mut stop_requested)
+                            let (_, woken_rx) = process_slot_rx(mut st, mut opts, mut aof, mut primary, mut repl_link, mut repl_tls, mut cluster, mut sentinel, limits, mut slots, sidx, mut poller, now_ms, mut block_seq, mut active_monitors, mut blocked_clients, mut stop_requested, mut otel_rt)
                             if woken_rx { has_pending_rx = true }
                             let after_rx = slots[sidx].rx.len() - slots[sidx].rx_off
                             if after_rx > 0u64 && after_rx < before_rx && !slots[sidx].closing && (slots[sidx].blocked is .None) {
@@ -1371,10 +1375,13 @@ pub fn serve_bounded_with_ports(
             sync_repl_runtime_opts(mut opts, primary, repl_link, slots.view_of(), now_ms)
             sync_cluster_runtime_opts(mut opts, cluster)
             sync_sentinel_runtime_opts(mut opts, sentinel, now_ms)
+            otel_flush(mut otel_rt, if now_ms > 0i64 { now_ms.to_u64() } else { 0u64 }, false)
         }
     }
 
     // Clean shutdown: disconnect upstream replica link, cleanup sentinel sockets, flush AOF, and close sockets
+    let end_ms = store.now_wall_ms()
+    otel_flush(mut otel_rt, if end_ms > 0i64 { end_ms.to_u64() } else { 0u64 }, true)
     sentinel_cleanup(mut sentinel, mut poller)
     repl_link_disconnect(mut poller, mut repl_link, mut repl_tls, store.now_wall_ms())
     aof.flush(store.now_wall_ms())

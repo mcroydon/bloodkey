@@ -88,6 +88,9 @@ pub struct Config {
     pub sentinel_mode: bool = false
     pub sentinel_myid: Option<str> = .None
     pub sentinel_announce_ip: Option<str> = .None
+    // OpenTelemetry OTLP/HTTP JSON tracing (v0.9.2, pkg/otel)
+    pub otel_endpoint: Option<str> = .None
+    pub otel_service_name: str = "bloodkey"
     pub sentinel_announce_port: u16 = 0u16
     pub sentinel_auth_user: Option<str> = .None
     pub sentinel_auth_pass: Option<str> = .None
