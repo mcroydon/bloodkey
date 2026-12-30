@@ -479,7 +479,7 @@ priv fn repl_link_update_interest(mut poller: std.sys.Poller, mut link: ReplicaL
     if ok { link.interest = want }
 }
 
-priv fn close_client_tls_direct(move st: ClientTls) {
+priv fn close_client_tls_direct(move st: ClientTls) needs { tls.Tls } {
     let d = std.bytes.Bytes.new()
     client_tls_close(move st, mut d, false)
 }
@@ -498,7 +498,7 @@ priv fn repl_link_disconnect(
     mut link: ReplicaLink,
     mut repl_tls: ClientTls,
     now_ms: i64,
-) needs { std.sys.Fs, std.sys.Poll } {
+) needs { std.sys.Fs, std.sys.Poll, tls.Tls } {
     let dummy_tx = std.bytes.Bytes.new()
     client_tls_replace(mut repl_tls, ClientTls.Plain, mut dummy_tx, false)
     if link.fd >= 0i32 {
@@ -521,7 +521,7 @@ priv fn repl_link_disconnect(
     link.next_reconnect_ms = now_ms + REPL_RECONNECT_BACKOFF_MS
 }
 
-priv fn repl_link_flush_io(mut link: ReplicaLink, mut repl_tls: ClientTls) -> bool needs { std.sys.Net } {
+priv fn repl_link_flush_io(mut link: ReplicaLink, mut repl_tls: ClientTls) -> bool needs { std.sys.Net, tls.Tls } {
     if link.fd < 0i32 { return false }
     if link.use_tls {
         if client_tls_is_active(repl_tls) && link.tx_off < link.tx.len() {
@@ -594,7 +594,7 @@ priv fn repl_link_start_connect(
     mut link: ReplicaLink,
     mut repl_tls: ClientTls,
     now_ms: i64,
-) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
     if !link.enabled || link.fd >= 0i32 { return }
     let connect_host = if link.master_host == "localhost" { "127.0.0.1" } else { link.master_host.clone() }
     let addr_res: Result<std.sys.SocketAddr, Error> = try {
@@ -993,7 +993,7 @@ priv fn repl_link_on_event(
     mut poller: std.sys.Poller,
     limits: resp.Limits,
     now_ms: i64,
-) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
     if !link.enabled || link.fd < 0i32 { return }
     if ev.error {
         repl_link_disconnect(mut poller, mut link, mut repl_tls, now_ms)
@@ -1113,7 +1113,7 @@ priv fn repl_periodic_tick(
     mut slots: Vec<ClientSlot>,
     mut opts: dispatch.RuntimeOptions,
     now_ms: i64,
-) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
     // Sync dynamic CONFIG SET changes
     link.master_auth = opts.repl_master_auth.clone()
     if primary.backlog.capacity != opts.repl_backlog_size {
@@ -1185,7 +1185,7 @@ priv fn promote_to_primary(
     mut repl_tls: ClientTls,
     mut primary: ReplPrimaryState,
     now_ms: i64,
-) needs { std.sys.Fs, std.sys.Poll, std.sys.Random } {
+) needs { std.sys.Fs, std.sys.Poll, std.sys.Random, tls.Tls } {
     if link.enabled {
         // Save previous primary's replid into replid2 for seamless partial resync of sibling replicas
         if link.master_replid != "?" && link.master_replid.len() == 40u64 {
@@ -1237,7 +1237,7 @@ priv fn try_handle_repl_cmd(
     now_ms: i64,
     mut block_seq: u64,
     mut blocked_clients: u32,
-) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
     if !slots[sidx].session.authed || slots[sidx].session.in_multi || slots[sidx].session.is_subscribed() {
         return false
     }
@@ -1556,7 +1556,7 @@ priv fn remote_send_recv_resp_cmds(
     cmds: [Vec<std.bytes.Bytes>],
     timeout_ms: i64,
     now_ms: i64,
-) -> Result<Vec<std.bytes.Bytes>, str> needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.TlsRoots } {
+) -> Result<Vec<std.bytes.Bytes>, str> needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
     let connect_host = if host == "localhost" { "127.0.0.1" } else { host.clone() }
     let addr = try { parse_socket_addr(connect_host, port)? } catch {
         e => return .Err("IOERR invalid target address: ${e.detail}")
@@ -1680,7 +1680,7 @@ priv fn read_n_resp_lines_tls(
     mut plain_rx: std.bytes.Bytes,
     mut wire_tx: std.bytes.Bytes,
     count: u64,
-) -> Result<Vec<std.bytes.Bytes>, str> needs { std.sys.Net } {
+) -> Result<Vec<std.bytes.Bytes>, str> needs { std.sys.Net, tls.Tls } {
     let out: Vec<std.bytes.Bytes> = []
     let pos: u64 = 0u64
     while out.len() < count {
@@ -1714,7 +1714,7 @@ priv fn send_remote_replicaof_no_one(
     use_tls: bool,
     ca_cert_file: Option<str>,
     now_ms: i64,
-) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.TlsRoots } {
+) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
     let cmds: Vec<Vec<std.bytes.Bytes>> = []
     if pass_opt is .Some(pw) {
         cmds.push(make_str_cmd(["AUTH", pw.clone()]))
@@ -1739,7 +1739,7 @@ priv fn handle_migrate_cmd(
     mut poller: std.sys.Poller,
     args: [std.bytes.Bytes],
     now_ms: i64,
-) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
     if args.len() < 6u64 {
         resp.encode_error(mut slots[sidx].tx, "ERR wrong number of arguments for 'migrate' command")
         return

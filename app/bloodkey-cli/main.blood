@@ -414,7 +414,8 @@ pub fn main() -> u8 {
         std.sys.Random.Live,
         std.sys.SystemStdio,
         std.sys.TlsRoots.Live,
-        tls.Unaudited,
+        tls.awslc.Sys,
+        tls.awslc.Live,
     } {
         run(std.os.args())
     }

@@ -1,6 +1,6 @@
 Package {
     name: "bloodkey_cli"
-    version: "0.9.3"
+    version: "0.9.4"
     entry: "bloodkey_cli.main"
     caps: [.Clock, .Env, .Fs, .Net, .Random, .Stdio]
     test_caps: [.Clock, .Env, .Fs, .Net, .Random, .Stdio]
@@ -8,5 +8,6 @@ Package {
         Dep { name: "resp" }
         Dep { name: "redis", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls.awslc", source: .Blood, caps: [.Fs, .Random], allow_ffi: true }
     ]
 }

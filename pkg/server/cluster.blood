@@ -662,7 +662,7 @@ priv fn cluster_bus_on_accept(
     mut repl_tls: ClientTls,
     mut primary: ReplPrimaryState,
     now_ms: i64,
-) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random } {
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls } {
     if !c.enabled || c.bus_fd < 0i32 { return }
     let lfd = std.os.from_raw(c.bus_fd)
     let replies: Vec<str> = []
@@ -710,7 +710,7 @@ priv fn cluster_claim_master_slots_and_promote(
     mut repl_tls: ClientTls,
     mut primary: ReplPrimaryState,
     now_ms: i64,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random } {
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls } {
     let old_mid = c.master_id.clone()
     let old_code: i32 = match cluster_find_peer_idx(c, old_mid) {
         .Some(idx) => (idx + 1u64).to_i32()
@@ -739,7 +739,7 @@ priv fn cluster_periodic_tick(
     mut repl_tls: ClientTls,
     mut primary: ReplPrimaryState,
     now_ms: i64,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random } {
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls } {
     if !c.enabled { return }
     if (now_ms - c.last_gossip_ms) < CLUSTER_GOSSIP_INTERVAL_MS { return }
     c.last_gossip_ms = now_ms
@@ -1105,7 +1105,7 @@ priv fn try_handle_cluster_cmd(
     cmd: str,
     args: [std.bytes.Bytes],
     now_ms: i64,
-) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
     if !slots[sidx].session.authed || slots[sidx].session.in_multi || slots[sidx].session.is_subscribed() {
         return false
     }

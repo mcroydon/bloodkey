@@ -538,13 +538,13 @@ priv fn run_shard_worker(
     wake_rx_raw: i32,
     opts: dispatch.RuntimeOptions,
     max_resp_depth: u32,
-    tls_box: std.sync.Mutex<Option<tls.TlsServer>>,
+    tls_box: std.sync.Mutex<Option<tls.Server>>,
     stop_flag: std.sync.Atomic<bool>,
     total_cmds: std.sync.Atomic<u64>,
     active_clients: std.sync.Atomic<u64>,
     next_client_id: std.sync.Atomic<u64>,
-) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random } {
-    let tls_srv_opt: Option<tls.TlsServer> = tls_box.with { mut o =>
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls } {
+    let tls_srv_opt: Option<tls.Server> = tls_box.with { mut o =>
         std.mem.replace(mut o, .None)
     }
     defer { close_tls_server_opt(move tls_srv_opt) }
@@ -655,7 +655,17 @@ priv fn run_shard_worker(
                                 let _ = active_clients.fetch_sub(1u64, .Relaxed)
                                 continue
                             }
-                            SlotTls.Handshaking { hs: ts.handshake(seed), started_ms: now_ms }
+                            let acc_res: Result<tls.Conn, tls.Error> = try {
+                                .Ok(tls.Tls.accept(ts, seed)?)
+                            } catch { e => .Err(e) }
+                            match move acc_res {
+                                .Ok(conn) => SlotTls.Handshaking { conn: move conn, started_ms: now_ms }
+                                .Err(_) => {
+                                    close_raw_fd(ac.fd)
+                                    let _ = active_clients.fetch_sub(1u64, .Relaxed)
+                                    continue
+                                }
+                            }
                         } else {
                             close_raw_fd(ac.fd)
                             let _ = active_clients.fetch_sub(1u64, .Relaxed)
@@ -912,10 +922,10 @@ pub fn serve_sharded_bounded(
     max_ticks: u64,
     on_bound: |u16|,
 ) needs {
-    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.Unix, std.tasks.Tasks
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.Unix, std.tasks.Tasks, tls.Tls
 } fails { Error } {
     // Build per-worker TLS 1.3 server instances up-front and immediately zeroize raw PEM key bytes
-    let tls_boxes = Vec.new_linear<std.sync.Mutex<Option<tls.TlsServer>>>()
+    let tls_boxes = Vec.new_linear<std.sync.Mutex<Option<tls.Server>>>()
     match initial_config.tls_port {
         .Some(_) => {
             let .Some(cert_path) = initial_config.tls_cert_file else {
@@ -940,7 +950,7 @@ pub fn serve_sharded_bounded(
             }
             let build_err: Option<Error> = .None
             for _ in 0u64..worker_count {
-                let res: Result<tls.TlsServer, Error> = try {
+                let res: Result<tls.Server, Error> = try {
                     .Ok(build_tls_server_from_pem_opts(
                         cp.view_of(),
                         kp.view_of(),

@@ -529,7 +529,8 @@ pub fn main() -> u8 needs {
 } {
     provide {
         std.tasks.PoolTasks,
-        tls.Unaudited,
+        tls.awslc.Sys,
+        tls.awslc.Live,
         terminal.HostSys,
         terminal.TermWakeCtlSys,
         std.os.Libc,
