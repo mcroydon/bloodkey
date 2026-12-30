@@ -1,7 +1,7 @@
 Workspace {
-    toolchain: "0.0.26"
+    toolchain: "0.0.28"
     members: ["pkg/*", "app/*"]
     grants: [
-        Grant { via: ["redis", "tls.io"], caps: [.Fs, .Net] }
+        Grant { via: ["redis", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
     ]
 }

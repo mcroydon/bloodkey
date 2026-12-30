@@ -433,7 +433,7 @@ priv fn poll_bloodkey_metrics(
     port: u16,
     password: str,
     now_ms: u64,
-) needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+) needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
     let cfg = redis.Config {
         host: host.clone()
         port
@@ -487,7 +487,7 @@ priv fn poll_bloodkey_metrics(
 
 pub fn run_tui_dashboard(host: str, port: u16, password: str) -> u8 needs {
     std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random,
-    std.sys.Stdio, std.sys.TlsRoots, terminal.HostSys, terminal.TermWakeCtlSys,
+    std.sys.Stdio, std.sys.TlsRoots, tls.Tls, terminal.HostSys, terminal.TermWakeCtlSys,
     std.os.Libc, std.os.ExitCleanup
 } {
     let run_cfg = tui.RunConfig {

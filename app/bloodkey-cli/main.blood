@@ -154,7 +154,7 @@ priv fn split_repl_line(line: str) -> Vec<str> {
 }
 
 pub fn run(args: Vec<str>) -> u8 needs {
-    std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots
+    std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, tls.Tls
 } {
     let host = "127.0.0.1"
     let port: u16 = 6379u16
@@ -414,6 +414,7 @@ pub fn main() -> u8 {
         std.sys.Random.Live,
         std.sys.SystemStdio,
         std.sys.TlsRoots.Live,
+        tls.Unaudited,
     } {
         run(std.os.args())
     }
