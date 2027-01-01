@@ -554,7 +554,7 @@ priv fn cluster_bus_send_oneway(
     bus_port: u16,
     payload: [u8],
     timeout_ms: i64,
-) -> bool needs { std.sys.Fs, std.sys.Net } {
+) -> bool needs { std.sys.Fs, std.sys.Net, std.os.Libc } {
     if bus_port == 0u16 { return false }
     let connect_ip = if ip == "localhost" { "127.0.0.1" } else { ip.clone() }
     let addr_res: Result<std.sys.SocketAddr, Error> = try { .Ok(parse_socket_addr(connect_ip, bus_port)?) } catch { e => .Err(e) }
@@ -575,7 +575,7 @@ priv fn cluster_bus_send_oneway(
     sent
 }
 
-priv fn cluster_broadcast_frame(mut c: ClusterState, msg_type: str) needs { std.sys.Fs, std.sys.Net } {
+priv fn cluster_broadcast_frame(mut c: ClusterState, msg_type: str) needs { std.sys.Fs, std.sys.Net, std.os.Libc } {
     let frame = cluster_encode_gossip_frame(c, msg_type)
     for i in 0u64..c.peers.len() {
         let p = c.peers[i]
@@ -586,7 +586,7 @@ priv fn cluster_broadcast_frame(mut c: ClusterState, msg_type: str) needs { std.
     }
 }
 
-priv fn cluster_broadcast_fail(mut c: ClusterState, failed_id: str) needs { std.sys.Fs, std.sys.Net } {
+priv fn cluster_broadcast_fail(mut c: ClusterState, failed_id: str) needs { std.sys.Fs, std.sys.Net, std.os.Libc } {
     let frame = resp.bytes_from_str("BKCL1 FAIL ${failed_id}\nEND\n")
     for i in 0u64..c.peers.len() {
         let p = c.peers[i]
@@ -598,7 +598,7 @@ priv fn cluster_broadcast_fail(mut c: ClusterState, failed_id: str) needs { std.
 }
 
 /// Dispatch an outbound one-way reply returned by `cluster_merge_gossip_frame` ("SEND <ip> <bus> <payload>").
-priv fn cluster_dispatch_reply(reply_cmd: str) needs { std.sys.Fs, std.sys.Net } {
+priv fn cluster_dispatch_reply(reply_cmd: str) needs { std.sys.Fs, std.sys.Net, std.os.Libc } {
     if reply_cmd.len() < 6u64 { return }
     // Parse "SEND <ip> <bus> <rest>"
     let p1: u64 = 5u64
@@ -622,7 +622,7 @@ priv fn cluster_dispatch_reply(reply_cmd: str) needs { std.sys.Fs, std.sys.Net }
 }
 
 /// Read one bounded cluster bus frame with a tight non-blocking Poll deadline (never blocks reactor).
-priv fn cluster_bus_read_frame_bounded(raw_fd: i32, max_wait_ms: i64) -> std.bytes.Bytes needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+priv fn cluster_bus_read_frame_bounded(raw_fd: i32, max_wait_ms: i64) -> std.bytes.Bytes needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.os.Libc } {
     let rx = std.bytes.Bytes.with_capacity(512u64)
     let end_needle = resp.bytes_from_str("END\n")
     let deadline = store.now_wall_ms() + max_wait_ms
@@ -662,7 +662,7 @@ priv fn cluster_bus_on_accept(
     mut repl_tls: ClientTls,
     mut primary: ReplPrimaryState,
     now_ms: i64,
-) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls } {
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls, std.os.Libc } {
     if !c.enabled || c.bus_fd < 0i32 { return }
     let lfd = std.os.from_raw(c.bus_fd)
     let replies: Vec<str> = []
@@ -710,7 +710,7 @@ priv fn cluster_claim_master_slots_and_promote(
     mut repl_tls: ClientTls,
     mut primary: ReplPrimaryState,
     now_ms: i64,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls } {
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls, std.os.Libc } {
     let old_mid = c.master_id.clone()
     let old_code: i32 = match cluster_find_peer_idx(c, old_mid) {
         .Some(idx) => (idx + 1u64).to_i32()
@@ -739,7 +739,7 @@ priv fn cluster_periodic_tick(
     mut repl_tls: ClientTls,
     mut primary: ReplPrimaryState,
     now_ms: i64,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls } {
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls, std.os.Libc } {
     if !c.enabled { return }
     if (now_ms - c.last_gossip_ms) < CLUSTER_GOSSIP_INTERVAL_MS { return }
     c.last_gossip_ms = now_ms
@@ -1105,7 +1105,7 @@ priv fn try_handle_cluster_cmd(
     cmd: str,
     args: [std.bytes.Bytes],
     now_ms: i64,
-) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.os.Libc } {
     if !slots[sidx].session.authed || slots[sidx].session.in_multi || slots[sidx].session.is_subscribed() {
         return false
     }

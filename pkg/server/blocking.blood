@@ -505,7 +505,7 @@ priv fn wake_blocked_waiters(
     mut slots: Vec<ClientSlot>,
     mut poller: std.sys.Poller,
     now_ms: i64,
-) -> bool needs { std.sys.Net, std.sys.Poll } {
+) -> bool needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     let any_pending_rx = false
     let min_seq: u64 = 0u64
     loop {
@@ -556,7 +556,7 @@ priv fn expire_blocked_waiters(
     mut slots: Vec<ClientSlot>,
     mut poller: std.sys.Poller,
     now_ms: i64,
-) -> bool needs { std.sys.Net, std.sys.Poll } {
+) -> bool needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     let any_pending_rx = false
     for i in 0u64..slots.len() {
         if !slots[i].active || slots[i].closing { continue }

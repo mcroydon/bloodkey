@@ -157,7 +157,7 @@ priv fn is_would_block(err: std.sys.IoError) -> bool {
     err.kind is .WouldBlock
 }
 
-priv fn close_raw_fd(fd: i32) needs { std.sys.Fs } {
+priv fn close_raw_fd(fd: i32) needs { std.sys.Fs, std.os.Libc } {
     if fd < 0i32 { return }
     let _ = try {
         std.sys.Fs.close(std.os.from_raw(fd))?
@@ -191,7 +191,7 @@ priv fn update_interest(mut poller: std.sys.Poller, slot_idx: u64, mut slot: Cli
 }
 
 priv fn close_slot(mut poller: std.sys.Poller, mut slot: ClientSlot, mut active_clients: u32) needs {
-    std.sys.Poll, std.sys.Fs
+    std.sys.Poll, std.sys.Fs, std.os.Libc
 } {
     if !slot.active { return }
     let fd = slot.fd
@@ -235,7 +235,7 @@ priv fn close_slot_with_tls(
     mut slot: ClientSlot,
     mut tls_state: SlotTls,
     mut active_clients: u32,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, tls.Tls } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, tls.Tls, std.os.Libc } {
     if slot.is_tls {
         let taken = std.mem.replace(mut tls_state, SlotTls.Plain)
         slot_tls_close(move taken, mut slot.wire_tx, true)
@@ -253,7 +253,7 @@ priv fn close_slot_with_tls(
     close_slot(mut poller, mut slot, mut active_clients)
 }
 
-priv fn flush_slot_io(mut slot: ClientSlot, mut tls_state: SlotTls) -> bool needs { std.sys.Net, tls.Tls } {
+priv fn flush_slot_io(mut slot: ClientSlot, mut tls_state: SlotTls) -> bool needs { std.sys.Net, tls.Tls, std.os.Libc } {
     if !slot.is_tls {
         return flush_slot_tx(mut slot)
     }
@@ -297,7 +297,7 @@ priv fn flush_slot_io(mut slot: ClientSlot, mut tls_state: SlotTls) -> bool need
     ok
 }
 
-priv fn flush_slot_tx(mut slot: ClientSlot) -> bool needs { std.sys.Net } {
+priv fn flush_slot_tx(mut slot: ClientSlot) -> bool needs { std.sys.Net, std.os.Libc } {
     // Structural invariant: TLS slots must only be sealed and flushed by `flush_slot_io`
     // (armed via `update_interest`), never written raw as plaintext.
     if slot.is_tls {
@@ -392,7 +392,7 @@ priv fn process_slot_rx(
     mut blocked_clients: u32,
     mut stop_requested: bool,
     mut otel_rt: OtelRuntime,
-) -> (bool, bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+) -> (bool, bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.os.Libc } {
     // Returns (ok_to_keep_open, woken_other_has_rx)
     let processed: u32 = 0u32
     let woken_rx = false
@@ -775,7 +775,7 @@ pub fn serve_bounded_with_config(
     max_ticks: u64,
     on_bound: |u16|,
 ) needs {
-    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.TlsRoots, tls.Tls
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.TlsRoots, tls.Tls, std.os.Libc
 } fails { Error } {
     serve_bounded_with_ports(initial_config, config_path, max_ticks, |plain_p: u16, tls_p: u16| {
         if plain_p > 0u16 { on_bound(plain_p) } else { on_bound(tls_p) }
@@ -790,7 +790,7 @@ pub fn serve_bounded_with_ports(
     max_ticks: u64,
     on_bound_ports: |u16, u16|,
 ) needs {
-    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.TlsRoots, tls.Tls
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.TlsRoots, tls.Tls, std.os.Libc
 } fails { Error } {
     // Load & validate TLS 1.3 identity before binding any ports (fail-fast on bad PEM/key)
     let tls_server_opt: Option<tls.Server> = match initial_config.tls_port {
@@ -1409,14 +1409,14 @@ pub fn serve_bounded_with_ports(
 
 /// Bind and run for `max_ticks` reactor ticks (helper for tests).
 pub fn serve_bounded(config: config.Config, max_ticks: u64, on_bound: |u16|) needs {
-    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.TlsRoots, tls.Tls
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.TlsRoots, tls.Tls, std.os.Libc
 } fails { Error } {
     serve_bounded_with_config(config, .None, max_ticks, on_bound)?
 }
 
 /// Run the server indefinitely until terminated, reloading `config_path` on `SIGHUP`.
 pub fn serve_with_config(config: config.Config, config_path: Option<str>, on_bound: |u16|) needs {
-    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.TlsRoots, tls.Tls
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.TlsRoots, tls.Tls, std.os.Libc
 } fails { Error } {
     serve_bounded_with_config(config, config_path, 0u64, on_bound)?
 }
@@ -1424,7 +1424,7 @@ pub fn serve_with_config(config: config.Config, config_path: Option<str>, on_bou
 /// Run either the lock-free single-core reactor (`shards == 1`) or the multi-core sharded reactor
 /// (`shards == 0` auto CPU width, or `shards >= 2`).
 pub fn serve_auto_with_config(config: config.Config, config_path: Option<str>, on_bound: |u16|) needs {
-    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.TlsRoots, std.sys.Unix, std.tasks.Tasks, tls.Tls
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.TlsRoots, std.sys.Unix, std.tasks.Tasks, tls.Tls, std.os.Libc
 } fails { Error } {
     let eff: u64 = if config.shards == 0u32 {
         std.tasks.Tasks.width()
@@ -1441,14 +1441,14 @@ pub fn serve_auto_with_config(config: config.Config, config_path: Option<str>, o
 
 /// Run the server indefinitely until terminated.
 pub fn serve(config: config.Config, on_bound: |u16|) needs {
-    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.TlsRoots, tls.Tls
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.TlsRoots, tls.Tls, std.os.Libc
 } fails { Error } {
     serve_bounded_with_config(config, .None, 0u64, on_bound)?
 }
 
 /// Run the server indefinitely until terminated, reporting both `(plain_port, tls_port)`.
 pub fn serve_with_ports(config: config.Config, on_bound_ports: |u16, u16|) needs {
-    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.TlsRoots, tls.Tls
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.TlsRoots, tls.Tls, std.os.Libc
 } fails { Error } {
     serve_bounded_with_ports(config, .None, 0u64, on_bound_ports)?
 }

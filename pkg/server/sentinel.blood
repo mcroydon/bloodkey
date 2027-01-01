@@ -261,7 +261,7 @@ priv fn sentinel_init(
     }
 }
 
-priv fn sentinel_cleanup(mut sentinel: SentinelState, mut poller: std.sys.Poller) needs { std.sys.Fs, std.sys.Poll } {
+priv fn sentinel_cleanup(mut sentinel: SentinelState, mut poller: std.sys.Poller) needs { std.sys.Fs, std.sys.Poll, std.os.Libc } {
     for mi in 0u64..sentinel.masters.len() {
         if sentinel.masters[mi].sub_fd >= 0i32 {
             let _ = try { std.sys.Poll.deregister(mut poller, sentinel.masters[mi].sub_fd)?; true } catch { std.sys.IoError { .. } => false }
@@ -293,7 +293,7 @@ priv fn sentinel_emit_event(
     mut poller: std.sys.Poller,
     channel: str,
     payload: str,
-) needs { std.sys.Net, std.sys.Poll } {
+) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     let ch_b = resp.bytes_from_str(channel)
     let pl_b = resp.bytes_from_str(payload)
     let ch_v = ch_b.view_of()
@@ -410,7 +410,7 @@ priv fn sentinel_data_rpc(
     pass: Option<str>,
     cmd_parts: [str],
     timeout_ms: i64,
-) -> Option<resp.Value> needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
+) -> Option<resp.Value> needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.os.Libc } {
     let addr_res: Result<std.sys.SocketAddr, Error> = try { .Ok(parse_socket_addr(host, port)?) } catch { e => .Err(e) }
     let .Ok(addr) = addr_res else { return .None }
     let ts = std.os.Timespec { sec: 0i64, nsec: timeout_ms * 1_000_000i64 }
@@ -586,7 +586,7 @@ priv fn sentinel_upsert_replica(
     now_ms: i64,
     mut slots: Vec<ClientSlot>,
     mut poller: std.sys.Poller,
-) needs { std.sys.Net, std.sys.Poll } {
+) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     if !is_valid_host_token(resp.bytes_from_str(ip).view_of()) || port == 0u16 { return }
     if ip == m.ip && port == m.port { return }
     for ri in 0u64..m.replicas.len() {
@@ -632,7 +632,7 @@ priv fn sentinel_apply_master_info(
     now_ms: i64,
     mut slots: Vec<ClientSlot>,
     mut poller: std.sys.Poller,
-) needs { std.sys.Net, std.sys.Poll } {
+) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     m.info_cache = info_text.clone()
     if info_find_field(info_text, "run_id") is .Some(rid) {
         if is_valid_cluster_id(rid) { m.runid = rid }
@@ -738,7 +738,7 @@ priv fn sentinel_handle_hello_message(
     now_ms: i64,
     mut slots: Vec<ClientSlot>,
     mut poller: std.sys.Poller,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.os.Libc } {
     if master_idx >= sentinel.masters.len() { return }
     let parts = split_csv8(msg)
     if parts.len() != 8u64 { return }
@@ -811,7 +811,7 @@ priv fn sentinel_handle_hello_message(
     }
 }
 
-priv fn sentinel_close_replica_sub(mut r: SentinelReplica, mut poller: std.sys.Poller) needs { std.sys.Fs, std.sys.Poll } {
+priv fn sentinel_close_replica_sub(mut r: SentinelReplica, mut poller: std.sys.Poller) needs { std.sys.Fs, std.sys.Poll, std.os.Libc } {
     if r.sub_fd >= 0i32 {
         let _ = try { std.sys.Poll.deregister(mut poller, r.sub_fd)?; true } catch { std.sys.IoError { .. } => false }
         close_raw_fd(r.sub_fd)
@@ -822,7 +822,7 @@ priv fn sentinel_close_replica_sub(mut r: SentinelReplica, mut poller: std.sys.P
     r.sub_tx_off = 0u64
 }
 
-priv fn sentinel_close_master_sub(mut m: SentinelMaster, mut poller: std.sys.Poller) needs { std.sys.Fs, std.sys.Poll } {
+priv fn sentinel_close_master_sub(mut m: SentinelMaster, mut poller: std.sys.Poller) needs { std.sys.Fs, std.sys.Poll, std.os.Libc } {
     if m.sub_fd >= 0i32 {
         let _ = try { std.sys.Poll.deregister(mut poller, m.sub_fd)?; true } catch { std.sys.IoError { .. } => false }
         close_raw_fd(m.sub_fd)
@@ -844,7 +844,7 @@ priv fn sentinel_switch_master_addr(
     now_ms: i64,
     mut slots: Vec<ClientSlot>,
     mut poller: std.sys.Poller,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.os.Libc } {
     let old_ip = sentinel.masters[mi].ip.clone()
     let old_port = sentinel.masters[mi].port
     let mname = sentinel.masters[mi].name.clone()
@@ -881,7 +881,7 @@ priv fn sentinel_ensure_sub_conn(
     mi: u64,
     mut poller: std.sys.Poller,
     now_ms: i64,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.os.Libc } {
     // 1. Primary __sentinel__:hello subscription (token offset: mi * 256)
     if sentinel.masters[mi].sub_fd < 0i32 && (now_ms - sentinel.masters[mi].sub_last_attempt_ms) >= 500i64 {
         sentinel.masters[mi].sub_last_attempt_ms = now_ms
@@ -1000,7 +1000,7 @@ priv fn sentinel_on_sub_event(
     mut slots: Vec<ClientSlot>,
     mut poller: std.sys.Poller,
     now_ms: i64,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.os.Libc } {
     let mi = sub_code / 256u64
     let sub_slot = sub_code % 256u64
     if mi >= sentinel.masters.len() { return }
@@ -1126,7 +1126,7 @@ priv fn sentinel_spawn_peer_req(
     epoch: u64,
     mut poller: std.sys.Poller,
     now_ms: i64,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.os.Libc } {
     let p_ip = sentinel.masters[mi].peers[pi].ip.clone()
     let p_port = sentinel.masters[mi].peers[pi].port
     let m_ip = sentinel.masters[mi].ip.clone()
@@ -1212,7 +1212,7 @@ priv fn sentinel_spawn_peer_req(
     }
 }
 
-priv fn sentinel_close_peer_req(mut req: SentinelPeerReq, mut poller: std.sys.Poller) needs { std.sys.Fs, std.sys.Poll } {
+priv fn sentinel_close_peer_req(mut req: SentinelPeerReq, mut poller: std.sys.Poller) needs { std.sys.Fs, std.sys.Poll, std.os.Libc } {
     if req.fd >= 0i32 {
         let _ = try { std.sys.Poll.deregister(mut poller, req.fd)?; true } catch { std.sys.IoError { .. } => false }
         close_raw_fd(req.fd)
@@ -1229,7 +1229,7 @@ priv fn sentinel_on_peer_event(
     mut sentinel: SentinelState,
     mut poller: std.sys.Poller,
     now_ms: i64,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.os.Libc } {
     if req_idx >= sentinel.peer_reqs.len() || !sentinel.peer_reqs[req_idx].active { return }
     if ev.error || ev.hangup {
         sentinel_close_peer_req(mut sentinel.peer_reqs[req_idx], mut poller)
@@ -1353,7 +1353,7 @@ priv fn sentinel_execute_failover(
     mut slots: Vec<ClientSlot>,
     mut poller: std.sys.Poller,
     now_ms: i64,
-) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
+) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.os.Libc } {
     if mi >= sentinel.masters.len() { return false }
     let mname = sentinel.masters[mi].name.clone()
     let old_ip = sentinel.masters[mi].ip.clone()
@@ -1452,7 +1452,7 @@ priv fn sentinel_periodic_tick(
     mut slots: Vec<ClientSlot>,
     mut poller: std.sys.Poller,
     now_ms: i64,
-) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.os.Libc } {
     if !sentinel.enabled { return }
 
     // TILT mode detection (clock jump < 0 or >= 2000ms)
@@ -1780,7 +1780,7 @@ priv fn try_handle_sentinel_cmd(
     cmd: str,
     args: [std.bytes.Bytes],
     now_ms: i64,
-) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
+) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.os.Libc } {
     if !slots[sidx].session.authed || slots[sidx].session.in_multi || slots[sidx].session.is_subscribed() {
         return false
     }

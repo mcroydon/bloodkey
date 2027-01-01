@@ -295,7 +295,7 @@ priv fn start_client_tls_handshake(
     let shared_roots = std.sync.Shared.new(move roots)
     defer { std.sync.Shared.release(move shared_roots) }
     let conn_res: Result<tls.Conn, tls.Error> = try {
-        .Ok(tls.Tls.open_client(sname, shared_roots, [], [], seed, std.sys.Clock.wall())?)
+        .Ok(tls.Tls.open_client(sname, shared_roots, [], [], [], seed, std.sys.Clock.wall())?)
     } catch { e => .Err(e) }
     match move conn_res {
         .Ok(conn) => .Ok(ClientTls.Handshaking { conn: move conn, started_ms: now_ms })

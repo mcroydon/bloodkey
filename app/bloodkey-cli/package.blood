@@ -4,6 +4,7 @@ Package {
     entry: "bloodkey_cli.main"
     caps: [.Clock, .Env, .Fs, .Net, .Random, .Stdio]
     test_caps: [.Clock, .Env, .Fs, .Net, .Random, .Stdio]
+    ffi: .Some { value: Ffi {} }
     deps: [
         Dep { name: "resp" }
         Dep { name: "redis", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }

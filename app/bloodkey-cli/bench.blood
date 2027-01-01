@@ -130,7 +130,7 @@ priv fn split_csv_upper(s: str) -> Vec<str> {
 }
 
 priv fn run_single_benchmark(cfg: BenchConfig, op: str) -> bool needs {
-    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.os.Libc
 } {
     let ip = try { std.sys.IpAddr.parse(cfg.host)? } catch {
         _ => {
@@ -354,7 +354,7 @@ priv fn run_single_benchmark(cfg: BenchConfig, op: str) -> bool needs {
 }
 
 pub fn run_benchmark_suite(cfg: BenchConfig) -> u8 needs {
-    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.os.Libc
 } {
     out_ln("bloodkey-cli --bench -> ${cfg.host}:${cfg.port} (n=${cfg.requests} c=${cfg.clients} P=${cfg.pipeline} d=${cfg.data_size}B)")
     let ops = split_csv_upper(cfg.tests)

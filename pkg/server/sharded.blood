@@ -80,7 +80,7 @@ priv fn classify_fast_bucket(buf: [u8], spans: [resp.Span; 8], argc: u64, tag: u
     store.hash_key_bytes(key_slice) & SHARD_BUCKET_MASK
 }
 
-priv fn signal_wake_fd(wake_tx_raw: i32) needs { std.sys.Net } {
+priv fn signal_wake_fd(wake_tx_raw: i32) needs { std.sys.Net, std.os.Libc } {
     let f = std.os.from_raw(wake_tx_raw)
     let ping: [u8; 1] = [1u8]
     let _ = try {
@@ -92,7 +92,7 @@ priv fn signal_wake_fd(wake_tx_raw: i32) needs { std.sys.Net } {
     let _ = std.os.into_raw(move f)
 }
 
-priv fn drain_wake_fd(wake_rx_raw: i32, mut scratch: std.bytes.Bytes) needs { std.sys.Net } {
+priv fn drain_wake_fd(wake_rx_raw: i32, mut scratch: std.bytes.Bytes) needs { std.sys.Net, std.os.Libc } {
     let f = std.os.from_raw(wake_rx_raw)
     loop {
         scratch.clear()
@@ -543,7 +543,7 @@ priv fn run_shard_worker(
     total_cmds: std.sync.Atomic<u64>,
     active_clients: std.sync.Atomic<u64>,
     next_client_id: std.sync.Atomic<u64>,
-) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls } {
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls, std.os.Libc } {
     let tls_srv_opt: Option<tls.Server> = tls_box.with { mut o =>
         std.mem.replace(mut o, .None)
     }
@@ -922,7 +922,7 @@ pub fn serve_sharded_bounded(
     max_ticks: u64,
     on_bound: |u16|,
 ) needs {
-    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.Unix, std.tasks.Tasks, tls.Tls
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.Unix, std.tasks.Tasks, tls.Tls, std.os.Libc
 } fails { Error } {
     // Build per-worker TLS 1.3 server instances up-front and immediately zeroize raw PEM key bytes
     let tls_boxes = Vec.new_linear<std.sync.Mutex<Option<tls.Server>>>()

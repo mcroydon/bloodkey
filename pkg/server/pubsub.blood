@@ -83,7 +83,7 @@ priv fn try_handle_pubsub(
     cmd: str,
     args: [std.bytes.Bytes],
     mut poller: std.sys.Poller,
-) -> bool needs { std.sys.Net, std.sys.Poll } {
+) -> bool needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     let in_sub = slots[sidx].session.is_subscribed()
     let in_multi = slots[sidx].session.in_multi
 
@@ -320,7 +320,7 @@ priv fn broadcast_monitor(
     db: u64,
     args: [std.bytes.Bytes],
     mut poller: std.sys.Poller,
-) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.os.Libc } {
     // Fast check: skip formatting unless at least one active monitor exists
     let has_mon = for i in 0u64..slots.len() {
         if slots[i].active && !slots[i].closing && slots[i].session.monitoring && i != sender_idx {
